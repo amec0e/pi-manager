@@ -41,22 +41,23 @@
     <button type="button" class="navbtn" id="navBtn" aria-label="Open the menu" aria-controls="sidenav" aria-expanded="false"><span></span></button>
     <div class="brand"><span class="logo small" aria-hidden="true"><span></span></span><span class="brand-text"><strong id="hostName">Pi-Manager</strong><small id="hostModel"></small></span></div>
     <div class="top-actions">
-      <button type="button" class="btn small ghost act-btn" id="actBtn" aria-controls="actPanel" aria-expanded="false" title="Activity: uploads and other jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h9.5"/><path d="M4 12h6.5"/><path d="M4 17.5h9.5"/><circle cx="17.5" cy="12" r="3.2"/><path d="M17.5 10.6V12l.9.8"/></svg><span class="act-l">Activity</span><span class="act-n" id="actN" hidden></span><span class="act-dot" id="actDot" hidden></span></button>
+      <button type="button" class="btn small ghost act-btn" id="actBtn" aria-controls="actPanel" aria-expanded="false" title="Notifications: messages, uploads and other jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h9.5"/><path d="M4 12h6.5"/><path d="M4 17.5h9.5"/><circle cx="17.5" cy="12" r="3.2"/><path d="M17.5 10.6V12l.9.8"/></svg><span class="act-l">Notifications</span><span class="act-n" id="actN" hidden></span><span class="act-dot" id="actDot" hidden></span></button>
       <button type="button" class="btn small ghost theme-btn" id="themeBtn" aria-label="Switch to light mode" title="Switch to light mode"></button>
       <span class="top-sep" aria-hidden="true"></span>
       <button type="button" class="btn small" id="adminBtn" hidden>Unlock admin</button>
       <button type="button" class="btn small ghost" id="logout">Sign out</button>
     </div>
   </header>
+  <div id="noteLive" class="sr-only" aria-live="polite"></div>
   <div id="actShade" class="act-shade" hidden></div>
   <section id="actPanel" class="act-panel" role="dialog" aria-labelledby="actTitle" hidden>
     <div class="act-top">
-      <strong id="actTitle">Activity</strong><span class="muted act-sum" id="actSum"></span>
-      <button type="button" class="linkbtn" id="actClear" disabled title="Dismiss every finished item. Running ones stay.">Clear all</button>
-      <button type="button" class="act-x" id="actClose" aria-label="Close Activity">&times;</button>
+      <strong id="actTitle">Notifications</strong><span class="muted act-sum" id="actSum"></span>
+      <button type="button" class="linkbtn" id="actClear" disabled title="Dismiss every message and finished job. Running ones stay.">Clear all</button>
+      <button type="button" class="act-x" id="actClose" aria-label="Close Notifications">&times;</button>
     </div>
     <div id="actList" class="act-list"></div>
-    <div id="actEmpty" class="act-empty muted">Nothing here right now. Uploads, compress, extract, copy and move show their progress here, and so do Image Writer, Ventoy, SD Imager, firewall and router changes, and installs and updates.</div>
+    <div id="actEmpty" class="act-empty muted">Nothing here right now. Messages (what worked and what didn't) show here, and so does the progress of uploads, compress, extract, copy and move show their progress here, and so do Image Writer, Ventoy, SD Imager, firewall and router changes, and installs and updates.</div>
   </section>
 
   <div class="layout">
@@ -79,10 +80,10 @@
   </nav>
   <div id="navShade" class="nav-shade" hidden></div>
   <main class="content">
-    <div id="flash" class="flashes" aria-live="polite"></div>
-
-    <!-- dashboard -->
+    <!-- dashboard: Overview (the Pi right now) and Activity (every change made from this page, kept on the Pi) -->
     <section id="dash" hidden>
+      <nav class="net-tabs" id="dashTabs" aria-label="Dashboard"><a href="#dash" id="dashTabOv">Overview</a><a href="#dash/activity" id="dashTabAct">Activity</a></nav>
+      <div id="dashOv">
       <div class="tiles">
         <article class="tile" id="tCpu">
           <div class="tile-head"><span class="label">CPU</span><span class="sub" id="cpuFreq"></span></div>
@@ -138,6 +139,31 @@
           <div id="verMissing" class="ver-missing" hidden><span id="verMissTxt"></span><button type="button" class="btn small primary" id="verInstAll">Install all</button></div>
           <div id="verFoot" class="ver-foot" hidden></div>
         </article>
+      </div>
+      </div>
+      <div id="dashAct" hidden>
+        <div class="card files alog">
+          <div class="files-head">
+            <div class="proc-title">
+              <h2 id="alogHead">Activity<span class="tip">Every change made from Pi-Manager, by anyone signed in: files saved, uploaded, moved or deleted, drives, firewall and network changes, services, installs and updates, and every sign-in, wrong password and admin unlock. It's kept on the Pi (in the state folder), so it stays after restarts and updates. The newest 5000 entries are kept. Only admin mode can clear it.</span></h2>
+              <span class="muted" id="alogSum"></span>
+            </div>
+            <div class="files-actions">
+              <label class="alog-per muted">Show <select id="alogPer" aria-label="Entries per page"><option value="25">25</option><option value="50">50</option><option value="100">100</option></select> per page</label>
+              <button type="button" class="btn small ghost" id="alogRefresh">Refresh</button>
+              <button type="button" class="btn small danger" id="alogClear" title="Empty the log. Needs admin mode.">Clear log</button>
+            </div>
+          </div>
+          <div id="alogList" class="alog-list"></div>
+          <div id="alogEmpty" class="act-empty muted" hidden>Nothing logged yet. Changes made from Pi-Manager show here.</div>
+          <div class="alog-pager" id="alogPager" hidden>
+            <button type="button" class="btn small ghost" id="alogFirst" aria-label="First page">&laquo;</button>
+            <button type="button" class="btn small ghost" id="alogPrev">Newer</button>
+            <span class="muted" id="alogPage"></span>
+            <button type="button" class="btn small ghost" id="alogNext">Older</button>
+            <button type="button" class="btn small ghost" id="alogLast" aria-label="Last page">&raquo;</button>
+          </div>
+        </div>
       </div>
     </section>
 

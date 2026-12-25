@@ -1,4 +1,4 @@
-# Pi-Manager v2.21.1
+# Pi-Manager v2.22.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -29,9 +29,13 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   images. It uses `sdimager`, which comes in the zip and is installed from the dashboard's Versions card.
 * **Services** (its own tab, under Processes): every systemd service with its state (running, failed, stopped, ran and finished) and whether it starts
   at boot. One **Filter** button picks which of those you see. See its status and recent log lines; restart, stop or start it after unlocking admin.
-* **Activity** (new in 2.18.0): the button in the top bar lists every upload and long job (compress, extract,
-  copy, move, Image Writer, Ventoy and SD Imager) with its progress and **Cancel**. Finished ones stay until you **Dismiss**
-  them, one at a time or all at once with **Clear all**, so you can leave one there to come back to. See *Activity* below.
+* **Notifications** (the top-bar button; it was called Activity before 2.22.0): every message (what worked, what
+  didn't) and every upload and long job (compress, extract, copy, move, Image Writer, Ventoy and SD Imager) with its
+  progress and **Cancel**. Nothing pops up on the page any more. Items stay until you **Dismiss** them, one at a time
+  or all at once with **Clear all**. See *Notifications* below.
+* **Activity log** (Dashboard → Activity, new in 2.22.0): a log kept on the Pi of every change made from Pi-Manager,
+  every sign-in and every wrong password: who (which device), what and when. Pages of 25, 50 or 100, with the log's
+  size. Only admin mode can clear it. See *Activity log* below.
 * **Side menu**: the tabs sit in a menu down the left, grouped as Monitor, Work and Drives. Pages with several parts (Network, SD Imager) have tabs at the top instead of more menu items. It starts folded to icons; the arrow
   at the top unfolds it to show the names (your choice is remembered). On a phone it's a drawer behind the ☰ button.
 * **Tidy menus**: each file, folder and process has a ⋯ button that opens its actions (in the middle
@@ -55,7 +59,7 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   it, so you know the copy is true), and added (i) to **Free space to leave in the image** and **Replace a backup with
   the same name**. Warnings (like ZipCrypto being weak) and live status still show in the page.
 * **Phone friendly**: in admin mode the red bar stays one line on a phone, so it never covers the top bar. The top bar has two rows. The first has the Pi's icon, name and model with
-  **Unlock admin** and **Sign out**; the second has the ☰ menu on the left and Activity and light/dark on the right,
+  **Unlock admin** and **Sign out**; the second has the ☰ menu on the left and Notifications and light/dark on the right,
   so nothing gets squashed and there's room for more later. The sign-in box sits in the middle of the screen, and text boxes don't make iPhone/iPad
   Safari zoom in when you tap them. **Sign out** asks first (and says if open terminals will close).
 
@@ -223,7 +227,8 @@ You can turn admin unlock off by re-running setup and answering No.
 
 ## Dashboard notes
 
-* The dashboard refreshes every 2 seconds while it's open, and pauses while the tab is hidden.
+* The dashboard has two tabs: **Overview** (the Pi right now) and **Notifications** (the activity log, see below).
+* Overview refreshes every 2 seconds while it's open, and pauses while the tab is hidden or you're on Activity.
   This polling doesn't keep you signed in: the 30-minute idle sign-out still applies.
 * Voltage and throttling come from `vcgencmd` (part of Raspberry Pi OS). Your user must be in the
   `video` group, which the default Pi user already is. On a Pi 5 it also shows the 5 V input.
@@ -387,11 +392,44 @@ remembered in that browser.
 * **Options** → **Show hidden files** to see them. The choice is remembered in that browser.
 * Hidden files are always included when you compress or back up a folder.
 
-## Activity (the button in the top bar)
+## Activity log (Dashboard → Activity, new in 2.22.0)
+
+The Pi keeps a log of everything changed from Pi-Manager, by anyone signed in, so you can see what was changed,
+when, and from which device.
+
+* **What's logged**: files and folders made, saved, uploaded, renamed, moved, copied, deleted, compressed or
+  extracted; permissions and owner changes; processes signalled; services started, stopped or restarted; drives
+  mounted, unmounted, ejected, partitioned, formatted or written (Image Writer, Ventoy, SD Imager); firewall and
+  router changes; installs and updates (Pi-Manager's own too); terminals opened; every sign-in and sign-out, every
+  **wrong password** (sign-in or admin) and every admin unlock. Changes made in admin mode carry an **admin** tag,
+  and wrong passwords a red **failed** tag. Things that only look (listing folders, reading files, the dashboard)
+  aren't logged.
+* **Each entry** has the date and time, what was done (with the path or drive), the browser and system it came from
+  (for example *Safari on iPhone*), and the address. Entries from the device you're using say **This device**. The
+  log never holds passwords or session tokens: a device is told apart by a short tag made from a hash.
+* **Pages**: **Show 25 / 50 / 100 per page** (25 is the default, and your choice is remembered in that browser), with
+  **Newer** / **Older** and first / last page buttons. The top shows how many entries there are and how much room
+  the log takes on the Pi.
+* **Where it's kept**: `/var/lib/pi-manager/activity.jsonl` (readable only by the service's user), so it stays
+  after restarts, updates and reloads. About the newest 5000 entries are kept: when the file passes 1 MB the oldest go.
+* **Clear log** asks first and then needs admin mode. It empties the log for everyone, and the log starts again
+  with a line saying who cleared it. Uninstalling removes it with the rest of `/var/lib/pi-manager`.
+
+## Notifications (the button in the top bar)
+
+Every message Pi-Manager has for you goes here: since 2.22.0 nothing pops up in the bottom-right corner any more.
+That's things like *Created folder "photos"*, *Deleted 3 items*, *Admin mode locked* or an error saying why something
+didn't work. A message with a next step keeps its button (for example **Unlock admin**). Messages inside a dialog,
+on the sign-in box and in the editor still show where they are. The button was called **Activity** before 2.22.0.
+
+* A new message makes the button pulse once and shows the dot (red if it's a problem). Screen readers read it out.
+* Each message shows a tick or a warning sign, the text and the time, with **Dismiss**. **Clear all** removes every
+  message and finished job. Messages stay until you dismiss them or reload the page (the 100 newest are kept).
+
+
 
 Uploads, compress, extract, copy, move, Image Writer, Ventoy, SD Imager, firewall, router and service changes,
-and installs and updates all show their progress in one place: the **Activity** button at the top, next to the
-light/dark switch. (Before 2.18.0 they were rows above the file list. Before 2.20.3 firewall changes had a box at
+and installs and updates also show their progress here, next to the light/dark switch. (Before 2.18.0 they were rows above the file list. Before 2.20.3 firewall changes had a box at
 the top of the Network page, and installs a line in the Versions card.)
 
 * It only opens when you press the button: starting or finishing something never pops it up (since 2.18.1), the
@@ -420,7 +458,7 @@ the top of the Network page, and installs a line in the Versions card.)
 
 ## Uploads
 
-* Files go up in 8 MB pieces, and each file gets an item in **Activity** with a progress bar, speed and time left.
+* Files go up in 8 MB pieces, and each file gets an item in **Notifications** with a progress bar, speed and time left.
   You can cancel any file, or drag files from your computer onto the list. While files go up you can use the other
   tabs (since 2.18.2; before, the page kept you in Files); only closing or reloading the page stops an upload.
 * If the Wi-Fi drops, each piece is retried up to 6 times, waiting a little longer each time. So are the
@@ -448,7 +486,7 @@ Choose a folder in the window (Home, `/` and any mounted USB drive are one tap a
 makes one), then **Move here**.
 
 * On the same drive it's instant, and owners, permissions and dates stay as they were.
-* To another drive (a USB stick, an external disk) each item is copied with progress in **Activity**, and the original is
+* To another drive (a USB stick, an external disk) each item is copied with progress in **Notifications**, and the original is
   deleted only once its copy is complete. Cancel, a full disk or an error leaves the original where it was and
   no half-copied item behind. Permissions and dates are kept (owners too in admin mode, where the drive can hold them).
   Links are copied as links. If something inside a folder can't be copied (no permission, a device or pipe,
@@ -457,7 +495,7 @@ makes one), then **Move here**.
   name**. A file can replace a file; folders are never replaced or merged.
 * **Copy** uses the same window and works the same way, except the originals always stay. Copies keep their
   permissions and dates (and owners in admin mode); links are copied as links. Choose the **same folder** to make a
-  duplicate, named `notes (copy).txt`, then `notes (copy 2).txt`. Copies always run in **Activity** with a progress bar you can cancel;
+  duplicate, named `notes (copy).txt`, then `notes (copy 2).txt`. Copies always run in **Notifications** with a progress bar you can cancel;
   a cancelled or failed copy leaves nothing half-made behind.
 * **Rename…** still accepts a path, as before.
 
@@ -583,7 +621,7 @@ only apply once it's on (the page says so).
 confirmation shows the commands again). They need admin unlock, run as root, and are logged
 (`journalctl -u pi-manager-admin`). If anything changed between the page showing a command and you pressing
 the button, nothing runs and the page shows the new command instead. Nothing changes unless you press one.
-While a change or fix runs, and after it ends, its progress, result and the commands' output are in **Activity**
+While a change or fix runs, and after it ends, its progress, result and the commands' output are in **Notifications**
 (since 2.20.3; before that they were a box at the top of the Network page). A short message also says when it's done.
 
 | Fix | What it runs |
@@ -618,9 +656,9 @@ While a change or fix runs, and after it ends, its progress, result and the comm
 
 ## Jobs keep running (compress, extract, move, copy)
 
-These run on the Pi, not in your browser, and their progress is in **Activity** (top bar) wherever you are in the
+These run on the Pi, not in your browser, and their progress is in **Notifications** (top bar) wherever you are in the
 app. If you close or reload the page, or the phone drops the tab, the job carries on, and when you open the file
-manager again it's back in Activity: running jobs with their progress and **Cancel**, and jobs that finished in the
+manager again it's back in Notifications: running jobs with their progress and **Cancel**, and jobs that finished in the
 last day with their result. That works from any device, also for jobs started in admin mode. **Dismiss** (or
 **Clear all**) removes an item for good, on every device. Image writes and Ventoy work the same way.
 
@@ -645,7 +683,7 @@ last day with their result. That works from any device, also for jobs started in
   date and time.
 * **Ticked several items?** ⋯ on any of the ticked rows offers **Compress N selected** and **Delete N selected**,
   the same as the buttons in the selection bar.
-* They run on the Pi in the background with their progress in **Activity**, and you can keep browsing or cancel.
+* They run on the Pi in the background with their progress in **Notifications**, and you can keep browsing or cancel.
   A finished item stays there until you press its **Dismiss** (or **Clear all**); uploads work the
   same way. Up to
   two archive jobs (making or extracting) run at once. Where the browser allows it, your phone's screen is kept
@@ -663,7 +701,7 @@ last day with their result. That works from any device, also for jobs started in
   is deleted. An existing file is never replaced.
 * What goes in: files with their permissions and dates, empty folders, and symbolic links stored *as
   links*, so a link to `/etc` doesn't pull `/etc` into your backup. Pipes, sockets and devices are left
-  out, and so is anything your user can't read. Its item in Activity lists what was left out. Unlock admin
+  out, and so is anything your user can't read. Its item in Notifications lists what was left out. Unlock admin
   first to include root-only files.
 * In a .zip, photos, videos and files that are already compressed are stored as they are instead of being
   compressed again, which saves the Pi's CPU.
@@ -688,7 +726,7 @@ last day with their result. That works from any device, also for jobs started in
   over HTTPS in the request body (never in the address, so no log keeps it), and is handed to 7-Zip on its input,
   never on its command line, where other programs could see it. The Pi doesn't keep it or log it, and the page
   doesn't remember it. **If it's forgotten, the files can't be recovered.**
-* The job's item in Activity says *(password-protected)* or *(unlocked with its password)*.
+* The job's item in Notifications says *(password-protected)* or *(unlocked with its password)*.
 
 ### Extracting (⋯ → Extract)
 
@@ -699,7 +737,7 @@ go into, which you can change.
 * **It always goes into a new folder**, next to the archive, so nothing that's already there is ever replaced.
   If the name is taken you get `name (2)`. When everything in the archive already sits in one folder (as most
   downloads do, like `hashcat-7.1.2.zip` → `hashcat-7.1.2/`), it isn't nested a second time.
-* Runs in the background, with a progress bar and Cancel in **Activity**. **A cancelled or failed extract removes what it made.**
+* Runs in the background, with a progress bar and Cancel in **Notifications**. **A cancelled or failed extract removes what it made.**
 * **Free space is checked first** against the unpacked size (plus the 256 MB always kept free), and again
   every 64 MB. A big .tar.gz is only read for 3 seconds to fill in the window (to see everything, the whole
   file has to be unpacked), so its progress is shown as a percentage of the file, and the 64 MB checks
@@ -868,9 +906,9 @@ install any that are missing. GParted itself isn't needed.
 1. **Choose the image**: type a path or Browse. `.img`, `.iso`, `.img.xz`, `.img.gz`, `.img.bz2` and a `.zip`
    holding one image work; compressed images are unpacked while writing, so no extra space is needed.
 2. **Choose the drive**: only drives that aren't protected are offered, and ones that are too small are greyed out.
-3. **Write**: type the drive's name to confirm. You see progress, speed and time left, and can Cancel, both here and in **Activity**.
+3. **Write**: type the drive's name to confirm. You see progress, speed and time left, and can Cancel, both here and in **Notifications**.
    With **Verify after writing** on (the default), it reads the drive back and compares it with
-   the image (SHA-256). The write keeps going if you close the page; come back (from any device) and Activity shows how it ended.
+   the image (SHA-256). The write keeps going if you close the page; come back (from any device) and Notifications shows how it ended.
 
 An `.iso` from a Linux distribution is written as-is, which makes a bootable USB stick. (Windows ISOs
 need a different tool, such as Rufus on a PC, or Ventoy below.)
@@ -935,7 +973,7 @@ Imager**, which copies it to `/usr/local/sbin/sdimager`. Every job needs admin u
   byte with a card (only a card it was just restored to without growing will match; a shrunk backup never
   matches the card it came from, which is why backups are compared file by file when they're made).
 
-The job's steps, time and output show on the page and in **Activity**, wherever you are. **Stop** works like
+The job's steps, time and output show on the page and in **Notifications**, wherever you are. **Stop** works like
 Ctrl-C: SD Imager deletes the unfinished image and makes the card writable again (a stopped restore leaves the
 card half-written). sdimager is your own tool: the uninstaller only removes `/usr/local/sbin/sdimager` if it's
 still the unchanged copy installed from here.

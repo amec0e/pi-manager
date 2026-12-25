@@ -111,12 +111,16 @@
   function dur(s) { var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm'; }
   function ext(n) { var i = n.lastIndexOf('.'); return i > 0 && i > n.length - 6 ? n.slice(i + 1).toUpperCase() : ''; }
 
+  // Short messages (what worked, what didn't) go to Notifications in the top bar: nothing pops up on the page.
+  // The button's dot shows there is something new (red for a problem). Messages from before Notifications is set up wait.
+  var NOTE_Q = [];
   function flash(type, msg, btn) {
-    var f = el('div', { cls: 'flash ' + type, role: 'status' }, [el('span', { text: msg }), btn || null]);
-    $('flash').appendChild(f);
-    setTimeout(function () { if (f.parentNode) f.parentNode.removeChild(f); }, type === 'error' ? 9000 : 4000);
+    if (!ACT) { NOTE_Q.push([type, msg, btn]); return; }
+    noteAdd(type, msg, btn);
   }
-  function clearFlash() { $('flash').textContent = ''; }
+  function clearFlash() {                            // after unlocking admin: the "needs admin" messages and their buttons are done with
+    if (ACT) ACT.rows.filter(function (o) { return o.kind === 'note' && o.extra; }).forEach(actRemove);
+  }
   function errorFlash(d) {
     var btn = null;
     if (d.status === 403 && S.adminAvailable && !adminLeft() && !d.adminEnded && !d.noAdmin) {
@@ -363,17 +367,79 @@
     $('tabProcs').classList.toggle('active', v === 'procs' && S.pr.view === 'procs');
     $('tabSvcs').classList.toggle('active', v === 'procs' && S.pr.view === 'svcs');
     $('tabFiles').classList.toggle('active', v === 'files' || v === 'edit');
-    if (v === 'dash') startPoll(); else stopPoll();
+    if (v === 'dash' && DS.sub === 'ov') startPoll(); else stopPoll();
+    if (v === 'dash' && DS.sub === 'act') alogLoad();
     if (v === 'procs') procStart(); else procStop();
     if (v === 'term') termShow(); else termHide();
     if (v === 'net') netShow(); else netHide();
   }
+  // ---------------------------------------------------------------- Dashboard tabs: Overview | Activity
+  // Activity is the log the Pi keeps of every change made from this page (and sign-ins). Pages of 25, 50 or 100;
+  // only admin mode can clear it.
+  var DS = { sub: 'ov' }, AL = { page: 1, pages: 1, per: 25, busy: false };
+  try { AL.per = [25, 50, 100].indexOf(+localStorage.getItem('pfm.alogPer')) >= 0 ? +localStorage.getItem('pfm.alogPer') : 25; } catch (e) { /* private mode */ }
+  $('alogPer').value = String(AL.per);
+  function dashSub(v) {
+    DS.sub = v;
+    $('dashOv').hidden = v !== 'ov'; $('dashAct').hidden = v !== 'act';
+    $('dashTabOv').classList.toggle('active', v === 'ov'); $('dashTabAct').classList.toggle('active', v === 'act');
+    $('dashTabOv').setAttribute('aria-current', v === 'ov' ? 'page' : 'false'); $('dashTabAct').setAttribute('aria-current', v === 'act' ? 'page' : 'false');
+  }
+  function fullTime(t) {
+    var d = new Date(t * 1000), z = function (n) { return (n < 10 ? '0' : '') + n; };
+    return d.getDate() + ' ' + 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getMonth()] + ' ' + d.getFullYear() + ', ' + z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds());
+  }
+  async function alogLoad(page) {
+    if (page) AL.page = page;
+    if (AL.busy) return; AL.busy = true; $('alogRefresh').disabled = true;
+    var d = await api('activity?page=' + AL.page + '&limit=' + AL.per);
+    AL.busy = false; $('alogRefresh').disabled = false;
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    if (d.page > d.pages && d.total) { alogLoad(d.pages); return; }      // the log got shorter (cleared, or trimmed)
+    var list = $('alogList'); list.textContent = '';
+    d.items.forEach(function (e) {
+      var who = el('small', { cls: 'alog-who', text: [e.who && e.who === d.me ? 'This device' : '', e.dev, e.ip].filter(Boolean).join(' \u00b7 ') });
+      var t = el('time', { cls: 'alog-t', text: fullTime(e.t) }); t.setAttribute('datetime', new Date(e.t * 1000).toISOString());
+      list.appendChild(el('div', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [t,
+        el('div', { cls: 'alog-what' }, [el('span', { cls: 'alog-txt', text: e.what }), e.admin ? el('span', { cls: 'chip', text: 'admin' }) : null,
+          e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' }), who])]));
+    });
+    $('alogEmpty').hidden = d.total > 0;
+    $('alogSum').textContent = d.total ? d.total.toLocaleString() + (d.total === 1 ? ' entry' : ' entries') + ' \u00b7 ' + fmt(d.size) + ' on the Pi' : '';
+    $('alogPager').hidden = d.pages <= 1;
+    $('alogPage').textContent = 'Page ' + d.page + ' of ' + d.pages;
+    AL.page = d.page; AL.pages = d.pages;
+    $('alogFirst').disabled = $('alogPrev').disabled = d.page <= 1;
+    $('alogNext').disabled = $('alogLast').disabled = d.page >= d.pages;
+    $('alogClear').disabled = !d.total;
+  }
+  $('alogPer').addEventListener('change', function () {
+    var first = (AL.page - 1) * AL.per;                // stay near the same entries
+    AL.per = +$('alogPer').value; try { localStorage.setItem('pfm.alogPer', AL.per); } catch (e) { /* private mode */ }
+    alogLoad(Math.floor(first / AL.per) + 1);
+  });
+  $('alogRefresh').addEventListener('click', function () { alogLoad(); });
+  $('alogFirst').addEventListener('click', function () { alogLoad(1); });
+  $('alogPrev').addEventListener('click', function () { alogLoad(Math.max(1, AL.page - 1)); });
+  $('alogNext').addEventListener('click', function () { alogLoad(AL.page + 1); });
+  $('alogLast').addEventListener('click', function () { alogLoad(AL.pages || 1); });
+  $('alogClear').addEventListener('click', async function () {
+    var a = await ask({ title: 'Clear the activity log?', input: false, ok: 'Clear log', danger: true,
+      text: 'Every entry is deleted from the Pi, for everyone. This can\u2019t be undone. The log then starts again with a line saying you cleared it.' });
+    if (a !== true) return;
+    if (!(await needAdmin('Clearing the activity log'))) return;
+    var d = await api('activity/clear', {});
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    flash('ok', 'The activity log is cleared.');
+    alogLoad(1);
+  });
+
   function route() {
     if (!S.csrf) return;
     var raw = location.hash.replace(/^#/, ''), h;
     try { h = decodeURIComponent(raw); } catch (e) { h = raw; }
-    // (uploads used to keep you in Files, where their rows were; their progress is in Activity now, on every tab)
-    if (h === '' || h === 'dash') { setView('dash'); return; }
+    // (uploads used to keep you in Files, where their rows were; their progress is in Notifications now, on every tab)
+    if (h === '' || h === 'dash' || h === 'dash/activity') { dashSub(h === 'dash/activity' ? 'act' : 'ov'); setView('dash'); return; }
     if (h === 'procs' || h === 'svcs') { setPv(h); setView('procs'); return; }
     if (h === 'term') { setView('term'); return; }
     if (h === 'net' || h === 'net/connections' || h === 'net/ports' || h === 'net/firewall' || h === 'net/rules') { netSub({ net: 'fw', 'net/connections': 'ov', 'net/ports': 'ports', 'net/firewall': 'fw', 'net/rules': 'rules' }[h]); setView('net'); return; }
@@ -1015,7 +1081,7 @@
     if (!ok) return false;
     return netRunJob('net/rule', { spec: spec, sig: p.sig });
   }
-  async function netRunJob(ep, body) {               // its progress, result and output show in Activity
+  async function netRunJob(ep, body) {               // its progress, result and output show in Notifications
     var d = await api(ep, body);
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); netLoad(true); return false; }
     var job = d.job; actOne('net', job); NT.busy = true;
@@ -2915,7 +2981,7 @@
     await verFetch().catch(function () {}); verKvPaint();
   }
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
-  async function verPoll(j) {                        // its progress, result and apt's output show in Activity
+  async function verPoll(j) {                        // its progress, result and apt's output show in Notifications
     VER.polling = true; clearTimeout(VER.back);
     if (VER.view !== 'kv' && VER.data) verPaint(); else verKvPaint();
     var misses = 0;
@@ -3785,7 +3851,7 @@
       zipItems('', d.entries.map(function (e) { return e.name; }), name, 'Back up the top folder', text + ' Hidden files are included.');
     });
   }
-  // ---------------------------------------------------------------- Activity (top bar)
+  // ---------------------------------------------------------------- Notifications (top bar; it was called Activity)
   // Every upload and long job shows its progress here: compress, extract, copy, move, Image Writer, Ventoy, SD Imager,
   // firewall / router / service changes and package installs.
   // A finished item stays until you dismiss it (or press Clear all), so you can come back to it. Jobs that run on
@@ -3833,16 +3899,40 @@
     actPaint();
   }
   function actPaint() {
-    var run = ACT.rows.filter(function (o) { return !o.finished; }).length, fin = ACT.rows.length - run;
+    var run = ACT.rows.filter(function (o) { return !o.finished; }).length;
+    var notes = ACT.rows.filter(function (o) { return o.kind === 'note'; }).length, fin = ACT.rows.length - run - notes;
     $('actN').hidden = !run; $('actN').textContent = run;
     $('actBtn').classList.toggle('busy', !!run);
     $('actDot').hidden = !ACT.unseen || ACT.open; $('actDot').classList.toggle('err', ACT.unseen === 'err');
-    var t = 'Activity: ' + (run ? run + ' running' : 'nothing running') + (fin ? ', ' + fin + ' finished' : '');
+    var parts = [run ? run + ' running' : '', fin ? fin + ' finished' : '', notes ? notes + (notes === 1 ? ' message' : ' messages') : ''].filter(Boolean);
+    var t = 'Notifications: ' + (parts.length ? parts.join(', ') : 'nothing new');
     $('actBtn').title = t; $('actBtn').setAttribute('aria-label', t);
-    $('actSum').textContent = [run ? run + ' running' : '', fin ? fin + ' finished' : ''].filter(Boolean).join(' \u00b7 ');
-    $('actClear').disabled = !fin;
+    $('actSum').textContent = parts.join(' \u00b7 ');
+    $('actClear').disabled = !(fin + notes);
   }
-  function actPlace() {                              // drops down from the top, just under the Activity button (full width on phones)
+  // A message: an icon, the text, when, and Dismiss (plus a button of its own, such as Unlock admin).
+  var NOTE_MAX = 100, noteBlink = null;
+  function noteAdd(type, msg, btn) {
+    var err = type === 'error', o = { kind: 'note', finished: true, dismiss: null, extra: btn || null };
+    o.btn = el('button', { type: 'button', cls: 'linkbtn', text: 'Dismiss' });
+    o.btn.addEventListener('click', function () { actRemove(o); });
+    var ic = el('span', { cls: 'act-ic note-ic' }), s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    s.appendChild(svg('path', { d: err ? 'M12 7.5v5.5M12 16.5v.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' : 'M7.5 12.5l3 3 6-6.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' }));
+    ic.appendChild(s);
+    o.el = el('div', { cls: 'uprow act-item act-note ' + (err ? 'err' : 'done') }, [ic,
+      el('div', { cls: 'act-names' }, [el('span', { cls: 'act-msg', text: msg }), el('small', { cls: 'act-sub', text: (err ? 'Problem' : 'Done') + ' \u00b7 ' + hm() })]),
+      o.btn, btn ? el('div', { cls: 'act-extra' }, [btn]) : null]);
+    if (btn) btn.addEventListener('click', function () { actRemove(o); });
+    actAdd(o);
+    var old = ACT.rows.filter(function (x) { return x.kind === 'note'; });
+    old.slice(0, Math.max(0, old.length - NOTE_MAX)).forEach(actRemove);
+    if (!ACT.open) ACT.unseen = ACT.unseen === 'err' || err ? 'err' : 'ok';
+    $('noteLive').textContent = msg;                   // read out by screen readers
+    var b = $('actBtn'); b.classList.remove('ping'); void b.offsetWidth; b.classList.add('ping');   // a short pulse on the button
+    clearTimeout(noteBlink); noteBlink = setTimeout(function () { b.classList.remove('ping'); }, 1400);
+    actPaint();
+  }
+  function actPlace() {                              // drops down from the top, just under the Notifications button (full width on phones)
     var r = $('actBtn').getBoundingClientRect(), p = $('actPanel');
     p.style.top = Math.round(r.bottom + 8) + 'px';
     p.style.maxHeight = 'calc(100vh - ' + Math.round(r.bottom + 20) + 'px)';
@@ -3865,6 +3955,7 @@
   $('actClear').addEventListener('click', function () {
     ACT.rows.filter(function (o) { return o.finished; }).forEach(function (o) { if (o.dismiss) o.dismiss(); else actRemove(o); });
   });
+  NOTE_Q.splice(0).forEach(function (q) { noteAdd(q[0], q[1], q[2]); });
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && ACT.open && $('modal').hidden) { actOpen(false); $('actBtn').focus(); }
   });

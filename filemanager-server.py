@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.21.1"
+VERSION = "2.22.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -317,6 +317,144 @@ def save_sessions():
     with os.fdopen(fd, "w") as fh:
         fh.write(data)
     os.replace(tmp, TOKEN_FILE)
+
+
+# ----------------------------------------------------------------------------- activity log
+# Every change made through the page (and every sign-in, wrong password and admin unlock): who, what, when.
+# Kept in the state folder, so it survives restarts and reloads; only admin mode can clear it.
+ACT_FILE = os.path.join(STATE, "activity.jsonl")
+ACT_MAX = 5000                                   # entries kept (the oldest go first)
+act_lock = threading.Lock()
+ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "net/rule/preview",
+            "admin/lock", "term/write", "term/resize", "term/close", "term/read", "activity/clear"}
+ACT_VERB = {
+    "save": "Saved", "mkdir": "Made the folder", "mkfile": "Made the file", "delete": "Deleted", "rename": "Renamed",
+    "chmod": "Changed the permissions of", "chown": "Changed the owner of", "upload/finish": "Uploaded",
+    "upload/cancel": "Cancelled an upload", "zip/start": "Compressed", "zip/cancel": "Cancelled a compress or extract",
+    "unzip/start": "Extracted", "procs/signal": "Sent a signal to a process", "services/action": "Service",
+    "storage/mount": "Mounted", "storage/unmount": "Unmounted", "storage/eject": "Ejected",
+    "disk/table": "New partition table on", "disk/create": "New partition on", "disk/delete": "Deleted a partition on",
+    "disk/format": "Formatted a partition on", "disk/flag": "Changed a partition flag on", "disk/resize": "Resized a partition on",
+    "disk/apply": "Applied partition changes to", "image/start": "Wrote an image to", "image/cancel": "Stopped writing an image",
+    "ventoy/download": "Downloaded Ventoy", "ventoy/start": "Set up a Ventoy USB on", "sdimg/start": "SD Imager",
+    "versions/refresh": "Refreshed the package lists", "versions/update": "Updated", "versions/install": "Installed",
+    "versions/sdimager": "Installed SD Imager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
+    "net/fix": "Network change", "net/rule": "Firewall change", "login": "Signed in", "logout": "Signed out",
+    "admin/unlock": "Unlocked admin mode", "term/spawn": "Opened a terminal",
+}
+
+
+def _act_path(p, name=None):
+    p = str(p or "").strip("/")
+    if name:
+        p = (p + "/" if p else "") + str(name)
+    return ("/" + p) if WHOLE else (p or "the top folder")
+
+
+def act_describe(ep, d, resp):
+    """A line for the activity log from the request and its answer (for the requests without their own)."""
+    d = d if isinstance(d, dict) else {}
+    resp = resp if isinstance(resp, dict) else {}
+    verb = ACT_VERB.get(ep) or ep
+    bits = []
+    items = d.get("items") if isinstance(d.get("items"), list) else None
+    if ep == "move":
+        verb = "Copied" if d.get("copy") else "Moved"
+    if ep == "rename" and d.get("p"):
+        return "Renamed %s to %s" % (_act_path(d.get("p")), str(d.get("to") or "")[:120])
+    if ep == "delete" and isinstance(d.get("p"), list):
+        items = d.get("p")
+    if items:
+        names = [str(x.get("name") if isinstance(x, dict) else x) for x in items]
+        bits.append(", ".join(names[:5]) + (" and %d more" % (len(names) - 5) if len(names) > 5 else ""))
+        if d.get("p") is not None and not isinstance(d.get("p"), list):
+            bits.append("in " + _act_path(d.get("p")))
+    elif "p" in d and ep not in ("procs/signal",):
+        bits.append(_act_path(d.get("p"), d.get("name") if ep in ("save", "mkdir", "mkfile") else None))
+    if d.get("dest") is not None and ep in ("move", "zip/start"):
+        bits.append("to " + _act_path(d.get("dest")))
+    if ep in ("chmod",) and d.get("mode") is not None:
+        bits.append("(%s)" % d.get("mode"))
+    if ep in ("chown",) and (d.get("owner") or d.get("group")):
+        bits.append("(%s)" % ":".join(str(x) for x in (d.get("owner") or "", d.get("group") or "")))
+    for k in ("dev", "disk"):
+        if d.get(k):
+            bits.append("/dev/" + str(d[k]).replace("/dev/", "")[:40])
+            break
+    if ep == "procs/signal":
+        bits.append("(%s to %s)" % (d.get("sig") or "term", resp.get("name") or ("PID %s" % d.get("pid"))))
+    if ep == "services/action":
+        bits.append("%s %s" % (d.get("action") or "", d.get("unit") or d.get("name") or ""))
+    if ep == "sdimg/start":
+        bits.append(str(d.get("op") or ""))
+    if ep in ("versions/update", "versions/install") and isinstance(d.get("pkgs"), list):
+        bits.append(", ".join(str(x) for x in d["pkgs"][:8]))
+    if ep in ("versions/ventoy", "versions/self") and d.get("version"):
+        bits.append(str(d["version"]))
+    if ep in ("net/fix", "net/rule"):
+        job = resp.get("job") if isinstance(resp.get("job"), dict) else {}
+        title = resp.get("title") or job.get("title")
+        if title:
+            bits.append(": " + str(title))
+    if ep == "disk/apply" and isinstance(d.get("ops"), list):
+        bits.append("(%d changes)" % len(d["ops"]))
+    if ep == "term/spawn":
+        bits.append("(root)" if d.get("root") else "")
+    txt = (verb + " " + " ".join(b for b in bits if b)).replace(" : ", ": ").strip()
+    return txt[:300]
+
+
+def _act_device(ua):
+    ua = ua or ""
+    b = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("CriOS/", "Chrome"), ("FxiOS/", "Firefox"),
+                             ("Chrome/", "Chrome"), ("Safari/", "Safari"), ("curl/", "curl")) if k in ua), "a browser")
+    o = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"),
+                             ("Mac OS X", "Mac"), ("CrOS", "ChromeOS"), ("Linux", "Linux")) if k in ua), "")
+    return b + (" on " + o if o else "")
+
+
+def act_who(csrf):
+    """A short, stable tag for one signed-in device (a hash, so the log never holds a usable token)."""
+    return hashlib.sha256(("act:" + str(csrf)).encode()).hexdigest()[:6] if csrf else ""
+
+
+def act_add(what, ip="", ua="", who="", ok=True, admin=False):
+    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "dev": _act_device(ua), "who": who, "ok": bool(ok), "admin": bool(admin)}
+    line = json.dumps(e) + "\n"
+    with act_lock:
+        try:
+            fd = os.open(ACT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a") as fh:
+                fh.write(line)
+            if os.path.getsize(ACT_FILE) > 1 << 20:          # past 1 MB (about 6000 entries): keep the newest ACT_MAX
+                with open(ACT_FILE, encoding="utf-8", errors="replace") as fh:
+                    keep = fh.readlines()[-ACT_MAX:]
+                tmp = ACT_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.writelines(keep)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, ACT_FILE)
+        except OSError as e:
+            log("activity log:", os_msg(e))
+
+
+def act_read(offset=0, limit=25):
+    """One page of the log, newest first, with the total count and the size of the file on the Pi."""
+    with act_lock:
+        try:
+            with open(ACT_FILE, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            size = os.path.getsize(ACT_FILE)
+        except OSError:
+            lines, size = [], 0
+    lines.reverse()
+    out = []
+    for l in lines[offset:offset + limit]:
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            continue
+    return out, len(lines), size
 
 
 def new_session(remember):
@@ -2704,7 +2842,10 @@ SELF_DIR = CFG.get("self_update_dir") or "/var/cache/pi-manager-update"     # ro
 
 
 def _vtuple(v):
-    return tuple(int(x) for x in v.split("."))
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (0,)
 
 
 def pm_latest():
@@ -6015,6 +6156,7 @@ class H(BaseHTTPRequestHandler):
 
     # -- helpers
     def _headers(self, code, ctype, length, extra=None, csp=CSP, cache="no-store"):
+        self._code = code
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
@@ -6027,6 +6169,8 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         if ADMIN and getattr(self, "_trk", None) and code < 300:
             self.send_header("X-PFM-Track", json.dumps(self._trk))     # for the signed-in service's file history
+        if ADMIN and getattr(self, "_act", None) and code < 300:
+            self.send_header("X-PFM-Act", json.dumps(self._act))        # its line for the activity log
         for k, v in (extra or {}).items():
             if isinstance(v, list):
                 for x in v:
@@ -6041,6 +6185,7 @@ class H(BaseHTTPRequestHandler):
         self._trk.append(ev)
 
     def _json(self, code, obj, extra=None):
+        self._resp = obj
         b = json.dumps(obj).encode()
         self._headers(code, "application/json", len(b), extra)
         if self.command != "HEAD":
@@ -6081,6 +6226,7 @@ class H(BaseHTTPRequestHandler):
             raise Fail(400, "Bad request.")
         if not isinstance(d, dict):
             raise Fail(400, "Bad request.")
+        self._act_body = d
         return d
 
     def _ip(self):
@@ -6152,6 +6298,7 @@ class H(BaseHTTPRequestHandler):
 
     def _handle(self):
         self._consumed = False
+        self._act_body = self._resp = self._act = self._code = self._sess = None
         if not self._host_ok():
             self._drain()
             return self._text(421, "This file manager doesn't answer to that host name. Use the Pi's IP address, "
@@ -6176,6 +6323,36 @@ class H(BaseHTTPRequestHandler):
             self._json(500 if e.errno not in (errno.EACCES, errno.EPERM) else 403, {"error": "Failed: " + os_msg(e) + "."})
         except (BrokenPipeError, ConnectionResetError):
             pass
+        if not ADMIN:
+            try:
+                self._activity(sub)
+            except Exception as e:  # noqa  (the log must never break a request)
+                log("activity log:", repr(e))
+
+    def _activity(self, ep):
+        """Write the request to the activity log: every change that worked, plus wrong passwords."""
+        if self.command not in ("POST", "PUT") or ep in ACT_SKIP or self._code is None:
+            return
+        ok = self._code < 400
+        if not ok and not (ep in ("login", "admin/unlock") and self._code in (401, 403, 429)):
+            return
+        if ep in ("upload/finish",) and isinstance(self._resp, dict) and self._resp.get("again"):
+            return
+        if ep in ("net/fix", "net/rule") and ok and not (isinstance(self._resp, dict) and isinstance(self._resp.get("job"), dict)):
+            return                                       # only the plan was shown (or a result dismissed): nothing changed yet
+        sess = self._sess or {}
+        if ok:
+            what = self._act or act_describe(ep, self._act_body, self._resp)
+            if ep == "admin/unlock" and isinstance(self._act_body, dict):
+                what = "Unlocked admin mode" + (" with the system drives" if self._act_body.get("system")
+                                                else " for one change" if self._act_body.get("once") else " for 10 minutes")
+        else:
+            what = {"login": "Wrong password at sign-in", "admin/unlock": "Wrong admin password"}[ep]
+            if self._code == 429:
+                what += " (locked out for a while)"
+        csrf = sess.get("csrf") or (self._resp.get("csrf") if isinstance(self._resp, dict) else "") or ""
+        act_add(what, self._ip(), self.headers.get("User-Agent", ""), act_who(csrf), ok,
+                bool(sess) and bool(elev_left(sess)) and ep not in ("admin/unlock", "login", "logout"))
 
     do_GET = do_HEAD = do_POST = do_PUT = _handle
 
@@ -6265,6 +6442,31 @@ class H(BaseHTTPRequestHandler):
             raise Fail(401, "Please sign in.", login=True)
         if write and not hmac.compare_digest(self.headers.get("X-PFM-CSRF", ""), sess["csrf"]):
             raise Fail(403, "Invalid security token. Reload the page.")
+        self._sess = sess
+
+        if ep == "activity" and m in ("GET", "HEAD"):
+            try:
+                limit = int(self._q("limit") or 25)
+                page = max(1, int(self._q("page") or 1))
+            except ValueError:
+                raise Fail(400, "Bad request.")
+            if limit not in (25, 50, 100):
+                limit = 25
+            items, total, size = act_read((page - 1) * limit, limit)
+            return self._json(200, {"items": items, "total": total, "size": size, "page": page, "limit": limit,
+                                    "pages": max(1, -(-total // limit)), "max": ACT_MAX, "me": act_who(sess["csrf"])})
+        if ep == "activity/clear" and m == "POST":
+            self._drain()
+            if not elev_left(sess):
+                raise Fail(403, "Clearing the activity log needs admin mode.")
+            with act_lock:
+                try:
+                    os.unlink(ACT_FILE)
+                except FileNotFoundError:
+                    pass
+            act_add("Cleared the activity log", self._ip(), self.headers.get("User-Agent", ""), act_who(sess["csrf"]), True, True)
+            log("activity log cleared from", self._ip())
+            return self._json(200, {"ok": True})
 
         if ep == "logout" and m == "POST":
             self._drain()
@@ -6387,14 +6589,23 @@ class H(BaseHTTPRequestHandler):
         try:
             self._consumed = True
             left = n
+            keep = self.command in ("POST", "PUT") and n <= 1 << 20 and "json" in (self.headers.get("Content-Type") or "")
+            got = []
             while left > 0:
                 b = self.rfile.read(min(1 << 20, left))
                 if not b:
                     break
                 c.send(b)
+                if keep:
+                    got.append(b)
                 left -= len(b)
             if left:
                 raise Fail(400, "The request arrived incomplete.")
+            if keep:
+                try:
+                    self._act_body = json.loads(b"".join(got) or b"{}")
+                except ValueError:
+                    pass
             try:
                 r = c.getresponse()
             except (OSError, http.client.HTTPException):
@@ -6406,8 +6617,21 @@ class H(BaseHTTPRequestHandler):
                     self._trk = [e for e in json.loads(r.getheader("X-PFM-Track")) if isinstance(e, dict)]
                 except ValueError:
                     pass
+            if r.status < 300 and r.getheader("X-PFM-Act"):
+                try:
+                    self._act = str(json.loads(r.getheader("X-PFM-Act")))[:300]
+                except ValueError:
+                    pass
             self._headers(r.status, r.getheader("Content-Type") or "application/octet-stream", length, extra)
             if self.command == "HEAD":
+                return
+            if self.command in ("POST", "PUT") and length <= 256 << 10 and "json" in (r.getheader("Content-Type") or ""):
+                b = r.read(length)                       # small answers: keep a copy for the activity log
+                self.wfile.write(b)
+                try:
+                    self._resp = json.loads(b or b"{}")
+                except ValueError:
+                    pass
                 return
             left = length
             while left > 0:
@@ -7053,7 +7277,7 @@ class H(BaseHTTPRequestHandler):
         sup, why = ventoy_support()
         pv, purl, perr = pm_latest()
         su = self_update_status()
-        if su and su.get("state") == "done" and su.get("version") == VERSION:    # it worked: nothing to say
+        if su and su.get("state") == "done" and _vtuple(str(su.get("version") or "0.0.0")) <= _vtuple(VERSION):   # it worked: nothing to say
             su = None
         return self._json(200, {"fileManager": VERSION, "self": {"latest": pv, "url": purl, "error": perr, "repo": UPDATE_REPO,
                                                                  "newer": bool(pv and _vtuple(pv) > _vtuple(VERSION)),
@@ -8148,6 +8372,7 @@ class H(BaseHTTPRequestHandler):
             if str(d.get("id") or "") in up_done:
                 return self._json(200, {"ok": True, "again": True})
         uid, u = self._job(d.get("id"))
+        self._act = "Uploaded " + _act_path("/".join(u["dir"]), u["name"])
         fd = open_dir(u["dir"])
         try:
             pname = part_name(u["name"], uid)
