@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="same-origin">
+<meta name="color-scheme" content="dark light">
+<title>Pi-Manager</title>
+<link rel="icon" href="data:,">
+<meta name="pfm-nonce" content="">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<noscript><p class="nojs">This page needs JavaScript.</p></noscript>
+
+<main id="login" class="login" hidden>
+  <div class="login-card">
+    <div class="logo" aria-hidden="true"><span></span></div>
+    <h1>Pi-Manager</h1>
+    <p class="muted" id="loginHost">Sign in to manage this Pi</p>
+    <div id="loginMsg"></div>
+    <form id="loginForm" autocomplete="on">
+      <input type="text" name="username" autocomplete="username" value="pi-manager" hidden>
+      <label class="field"><span>Password</span><input type="password" id="pw" autocomplete="current-password" required maxlength="4096"></label>
+      <label class="check"><input type="checkbox" id="remember"> Keep me signed in on this device for 30 days</label>
+      <button type="submit" class="btn primary wide" id="loginBtn">Sign in</button>
+    </form>
+    <p class="hint" id="httpHint" hidden>This connection is not encrypted. Use https:// for this page.</p>
+  </div>
+</main>
+
+<div id="app" hidden>
+  <div id="adminBar" class="adminbar" hidden role="status">
+    <span class="adminbar-dot" aria-hidden="true"></span>
+    <strong>Admin mode<b id="adminSysTxt" hidden> + system drives</b></strong>
+    <span>Changes run as root.</span>
+    <span class="adminbar-time" id="adminLeft"></span>
+    <button type="button" class="btn small ghost-light" id="adminLockBtn">Lock now</button>
+  </div>
+  <header class="topbar">
+    <button type="button" class="navbtn" id="navBtn" aria-label="Open the menu" aria-controls="sidenav" aria-expanded="false"><span></span></button>
+    <div class="brand"><span class="logo small" aria-hidden="true"><span></span></span><span class="brand-text"><strong id="hostName">Pi-Manager</strong><small id="hostModel"></small></span></div>
+    <div class="top-actions">
+      <button type="button" class="btn small ghost act-btn" id="actBtn" aria-controls="actPanel" aria-expanded="false" title="Activity: uploads and other jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h9.5"/><path d="M4 12h6.5"/><path d="M4 17.5h9.5"/><circle cx="17.5" cy="12" r="3.2"/><path d="M17.5 10.6V12l.9.8"/></svg><span class="act-l">Activity</span><span class="act-n" id="actN" hidden></span><span class="act-dot" id="actDot" hidden></span></button>
+      <button type="button" class="btn small ghost theme-btn" id="themeBtn" aria-label="Switch to light mode" title="Switch to light mode"></button>
+      <span class="top-sep" aria-hidden="true"></span>
+      <button type="button" class="btn small" id="adminBtn" hidden>Unlock admin</button>
+      <button type="button" class="btn small ghost" id="logout">Sign out</button>
+    </div>
+  </header>
+  <div id="actShade" class="act-shade" hidden></div>
+  <section id="actPanel" class="act-panel" role="dialog" aria-labelledby="actTitle" hidden>
+    <div class="act-top">
+      <strong id="actTitle">Activity</strong><span class="muted act-sum" id="actSum"></span>
+      <button type="button" class="linkbtn" id="actClear" disabled title="Dismiss every finished item. Running ones stay.">Clear all</button>
+      <button type="button" class="act-x" id="actClose" aria-label="Close Activity">&times;</button>
+    </div>
+    <div id="actList" class="act-list"></div>
+    <div id="actEmpty" class="act-empty muted">Nothing here right now. Uploads, compress, extract, copy and move show their progress here, and so do Image Writer, Ventoy, SD Imager, firewall and router changes, and installs and updates.</div>
+  </section>
+
+  <div class="layout">
+  <nav class="sidenav" id="sidenav" aria-label="Sections">
+    <div class="nav-head"><span class="logo small" aria-hidden="true"><span></span></span><strong>Pi-Manager</strong></div>
+    <button type="button" class="nav-fold" id="navFold" aria-label="Fold the menu" title="Fold the menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg><span>Fold menu</span></button>
+    <div class="nav-group">Monitor</div>
+    <a href="#dash" id="tabDash" class="tab" title="Dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 15a8.5 8.5 0 0 1 17 0"/><path d="M12 15l4.2-4.2"/><path d="M3.5 19h17"/></svg><span>Dashboard</span></a>
+    <a href="#procs" id="tabProcs" class="tab" title="Processes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg><span>Processes</span></a>
+    <a href="#svcs" id="tabSvcs" class="tab" title="Services"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.8"/><rect x="3.5" y="14" width="17" height="6" rx="1.8"/><path d="M7 7h.01"/><path d="M7 17h.01"/><path d="M11 7h5.5"/><path d="M11 17h5.5"/></svg><span>Services</span></a>
+    <a href="#net" id="tabNet" class="tab" title="Network"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.4 3.5 5.2 3.5 8.5s-1.1 6.1-3.5 8.5c-2.4-2.4-3.5-5.2-3.5-8.5s1.1-6.1 3.5-8.5z"/></svg><span>Network</span></a>
+    <div class="nav-group">Work</div>
+    <a href="#/" id="tabFiles" class="tab" title="Files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2h7.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/></svg><span>Files</span></a>
+    <a href="#term" id="tabTerm" class="tab" title="Terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7 9.5l3 2.5-3 2.5"/><path d="M12.5 15h4.5"/></svg><span>Terminal</span></a>
+    <div class="nav-group">Drives</div>
+    <a href="#storage" id="tabStorage" class="tab" title="Storage"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.2 13l2-7.5h9.6l2 7.5"/><path d="M16.5 16.5h.01"/></svg><span>Storage</span></a>
+    <a href="#parts" id="tabParts" class="tab" title="Partition Manager"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5V12h8.5"/><path d="M12 12l-6 6"/></svg><span>Partition Manager</span></a>
+    <a href="#imgw" id="tabImgw" class="tab" title="Image Writer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10"/><path d="M8 9.5l4 4 4-4"/><rect x="4" y="16" width="16" height="5" rx="1.8"/></svg><span>Image Writer</span></a>
+    <a href="#sdimg" id="tabSd" class="tab" title="SD Imager"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7.5L18 7v13.5H7z"/><path d="M10 3.5v3"/><path d="M12.5 3.5v3"/><path d="M15 4.5v2"/><path d="M10 13h5"/><path d="M10 16.5h5"/></svg><span>SD Imager</span></a>
+  </nav>
+  <div id="navShade" class="nav-shade" hidden></div>
+  <main class="content">
+    <div id="flash" class="flashes" aria-live="polite"></div>
+
+    <!-- dashboard -->
+    <section id="dash" hidden>
+      <div class="tiles">
+        <article class="tile" id="tCpu">
+          <div class="tile-head"><span class="label">CPU</span><span class="sub" id="cpuFreq"></span></div>
+          <div class="value" id="cpuVal">–</div>
+          <div class="spark" id="cpuSpark"></div>
+        </article>
+        <article class="tile" id="tTemp">
+          <div class="tile-head"><span class="label">Temperature</span><span class="chip" id="tempChip" hidden></span></div>
+          <div class="value" id="tempVal">–</div>
+          <div class="spark" id="tempSpark"></div>
+        </article>
+        <article class="tile" id="tMem">
+          <div class="tile-head"><span class="label">Memory</span><span class="sub" id="memSub"></span></div>
+          <div class="value" id="memVal">–</div>
+          <div class="meter" id="memMeter"><i></i></div>
+          <div class="sub mt" id="memSwap"></div>
+        </article>
+        <article class="tile" id="tDisk">
+          <div class="tile-head"><span class="label">Storage</span><span class="sub" id="diskSub"></span></div>
+          <div class="value" id="diskVal">–</div>
+          <div class="meter" id="diskMeter"><i></i></div>
+          <div class="sub mt" id="diskFree"></div>
+        </article>
+      </div>
+
+      <div class="cards">
+        <article class="card">
+          <h2>Processor</h2>
+          <div id="cores" class="cores"></div>
+          <dl class="kv" id="cpuKv"></dl>
+        </article>
+        <article class="card">
+          <h2>Power</h2>
+          <dl class="kv" id="powerKv"></dl>
+          <ul class="checks" id="throttle"></ul>
+        </article>
+        <article class="card">
+          <h2>Network</h2>
+          <div id="netList" class="netlist"></div>
+        </article>
+        <article class="card">
+          <h2>Disks</h2>
+          <div id="diskList" class="disklist"></div>
+        </article>
+        <article class="card wide">
+          <h2>System</h2>
+          <dl class="kv cols" id="sysKv"></dl>
+        </article>
+        <article class="card wide" id="verCard">
+          <div class="card-head"><h2>Versions</h2><div class="ver-btns"><button type="button" class="btn small" id="verInfo">Info</button><button type="button" class="btn small" id="verCheck">Check for updates</button></div></div>
+          <dl class="kv cols" id="verKv"></dl>
+          <div id="verList" class="ver-list" hidden></div>
+          <div id="verMissing" class="ver-missing" hidden><span id="verMissTxt"></span><button type="button" class="btn small primary" id="verInstAll">Install all</button></div>
+          <div id="verFoot" class="ver-foot" hidden></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- processes (task manager): only polls while this tab is open -->
+    <section id="procs" hidden>
+      <div class="card files">
+        <div class="files-head">
+          <div class="proc-title">
+            <h2 id="procHead">Processes</h2>
+            <span class="muted" id="procSum"></span>
+          </div>
+          <div class="files-actions">
+            <input type="search" id="procFilter" class="proc-filter" placeholder="Filter by name, command or user" aria-label="Filter processes" autocomplete="off">
+            <label class="sortby pv-procs">
+              <select id="procSort" aria-label="Sort processes by">
+                <option value="name">Name (A–Z)</option>
+                <option value="cpu">CPU</option>
+                <option value="rss">RAM</option>
+                <option value="mix">CPU + RAM</option>
+                <option value="user">User (A–Z)</option>
+                <option value="pid">PID</option>
+              </select>
+            </label>
+            <button type="button" class="btn small more pv-svcs" id="svcFilt" aria-haspopup="menu" aria-expanded="false" hidden><span id="svcFiltWhat">Filter: Running</span><span class="caret" aria-hidden="true"></span></button>
+            <button type="button" class="btn small" id="procPause" aria-pressed="false">Pause</button>
+          </div>
+        </div>
+        <div class="upopts">
+          <label class="check pv-procs"><input type="checkbox" id="procMine"> Only mine</label>
+          <label class="check pv-procs"><input type="checkbox" id="procKernel"> Show kernel threads</label>
+          <span class="tip" id="procHint" data-title="Processes">Updates every 3 seconds while this tab is open. CPU 100% means one whole processor core is busy.</span>
+        </div>
+        <div class="tablewrap pv-svcs" hidden>
+          <table class="ftable stable">
+            <thead><tr><th>Service</th><th>State</th><th>Starts at boot</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
+            <tbody id="svcRows"></tbody>
+          </table>
+        </div>
+        <div class="tablewrap pv-procs">
+          <table class="ftable ptable">
+            <thead><tr>
+              <th><button type="button" class="sort" data-k="name">Name</button></th>
+              <th class="num"><button type="button" class="sort" data-k="pid">PID</button></th>
+              <th><button type="button" class="sort" data-k="user">User</button></th>
+              <th class="num"><button type="button" class="sort" data-k="cpu">CPU</button></th>
+              <th class="num"><button type="button" class="sort" data-k="rss">Memory</button></th>
+              <th><button type="button" class="sort" data-k="state">State</button></th>
+              <th><button type="button" class="sort" data-k="started">Started</button></th>
+              <th class="acts-h"><span class="sr">Actions</span></th>
+            </tr></thead>
+            <tbody id="procRows"></tbody>
+          </table>
+        </div>
+        <footer class="files-foot muted" id="procFoot"></footer>
+      </div>
+    </section>
+
+    <!-- files -->
+    <section id="browse" hidden>
+      <div class="card files">
+        <div class="files-head">
+          <nav class="crumbs" id="crumbs" aria-label="Folder"></nav>
+          <div class="files-actions">
+            <button type="button" class="btn small ghost" id="homeBtn" hidden>Home</button>
+            <button type="button" class="btn small" id="selBtn" aria-pressed="false">Select</button>
+            <select id="fileSort" aria-label="Sort files by" hidden>
+              <option value="name">Name (A–Z)</option>
+              <option value="name-">Name (Z–A)</option>
+              <option value="new">Newest first</option>
+              <option value="old">Oldest first</option>
+              <option value="big">Largest first</option>
+              <option value="small">Smallest first</option>
+              <option value="type">Type (extension)</option>
+            </select>
+            <button type="button" class="btn small more" id="optBtn" aria-haspopup="menu" aria-expanded="false">Options <span class="opt-n" id="optN" hidden></span><span class="caret" aria-hidden="true"></span></button>
+            <button type="button" class="btn small more" id="moreBtn" aria-haspopup="menu" aria-expanded="false" aria-label="More actions">More <span class="kebab" aria-hidden="true"></span></button>
+            <span hidden><button type="button" id="mkdirBtn">New folder</button><button type="button" id="mkfileBtn">New file</button><button type="button" id="backupBtn">Back up</button></span>
+            <button type="button" class="btn small primary" id="upBtn">Upload</button>
+            <input type="file" id="upfiles" multiple hidden>
+          </div>
+        </div>
+        <div class="upopts">
+          <span hidden><input type="checkbox" id="showHidden"><input type="checkbox" id="overwrite"></span>
+          <span class="opt-on" id="optOn" hidden></span>
+          <span class="hint" id="upHint"></span>
+        </div>
+        <div id="selbar" class="selbar" hidden>
+          <label class="check"><input type="checkbox" id="selAll"> <span id="selCount">0 selected</span></label>
+          <div class="sel-actions">
+            <button type="button" class="btn small" id="selMove" disabled>Move</button>
+            <button type="button" class="btn small" id="selCopy" disabled>Copy</button>
+            <button type="button" class="btn small" id="selZip" disabled>Compress</button>
+            <button type="button" class="btn small danger" id="selDel" disabled>Delete</button>
+            <button type="button" class="btn small ghost" id="selDone">Done</button>
+          </div>
+        </div>
+        <div class="tablewrap" id="dropzone">
+          <table class="ftable">
+            <thead><tr><th>Name</th><th class="num">Size</th><th>Modified</th><th>Permissions</th><th>Owner</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div class="dropnote" aria-hidden="true">Drop files to upload here</div>
+        </div>
+        <footer class="files-foot muted" id="foot"></footer>
+      </div>
+    </section>
+
+    <!-- editor -->
+    <section id="term" hidden>
+      <div class="card term-card">
+        <div class="term-head">
+          <div class="term-tabs" id="termTabs" role="tablist" aria-label="Terminals"></div>
+          <div class="term-actions">
+            <button type="button" class="btn small" id="termNew">New terminal</button>
+            <button type="button" class="btn small ghost" id="termRoot" hidden>Root terminal</button>
+            <button type="button" class="btn small ghost menubtn" id="termMore" aria-label="More terminal options">&#8943;</button>
+          </div>
+        </div>
+        <div class="term-banner" id="termBanner" hidden><span id="termBannerText"></span><span class="term-banner-btns" id="termBannerBtns"></span></div>
+        <div class="term-wrap" id="termWrap"><div class="term-empty muted" id="termEmpty">Loading the terminal…</div></div>
+        <div class="term-keys" id="termKeys" aria-label="Extra keys">
+          <button type="button" data-k="esc">Esc</button><button type="button" data-k="tab">Tab</button><button type="button" data-k="ctrl" id="termCtrl" aria-pressed="false">Ctrl</button><button type="button" data-k="^c">Ctrl+C</button><button type="button" data-k="left" aria-label="Left">&#8592;</button><button type="button" data-k="up" aria-label="Up">&#8593;</button><button type="button" data-k="down" aria-label="Down">&#8595;</button><button type="button" data-k="right" aria-label="Right">&#8594;</button><button type="button" data-k="|">|</button><button type="button" data-k="~">~</button><button type="button" data-k="/">/</button><button type="button" data-k="-">-</button>
+        </div>
+        <p class="muted term-hint" id="termHint"></p>
+      </div>
+    </section>
+
+
+    <!-- storage -->
+    <section id="net" hidden>
+      <div class="sec-head">
+        <div><h2 id="netTitle">Network<span class="tip">Shows who can reach the Pi, and how. It updates every 5 seconds. The Pi can't test itself from the internet, so it looks for the usual ways a Pi ends up reachable from outside: programs listening on every address, no firewall, a public IPv6 address, and ports opened on your router. Changes need admin unlock, and each one shows its command before it runs.</span></h2><p class="muted" id="netSum">Loading…</p></div>
+        <button type="button" class="btn small ghost" id="netRefresh">Refresh</button>
+      </div>
+      <nav class="net-tabs" id="netTabs" aria-label="Network"><a href="#net" id="netTabFw">Firewall</a><a href="#net/connections" id="netTabConn">Connections</a><a href="#net/ports" id="netTabPorts">Open Ports</a><a href="#net/rules" id="netTabRules">Rules</a></nav>
+      <div id="netFwView" hidden>
+        <p class="net-intro muted">The basic setup keeps the Pi local only: incoming is blocked (apart from your own networks) and outgoing is allowed, like any good firewall.</p>
+        <div id="netAlerts" class="net-alerts"></div>
+        <div class="card net-card" id="netFwCard">
+          <div class="net-card-head"><h3>Firewall (ufw)</h3></div>
+          <div id="netFw"></div>
+        </div>
+        <div class="card net-card" id="netUpnpCard">
+          <div class="net-card-head"><h3>Router (UPnP)<span class="tip">Programs on your network can ask the router to open a port to the Pi from the internet (UPnP), without asking you. Check my router lists those ports, and you can close the ones that point at the Pi.</span></h3><button type="button" class="btn small" id="netUpnpBtn">Check my router</button></div>
+          <div id="netUpnp"></div>
+        </div>
+        <div id="netRulesWrap" hidden>
+          <p class="net-off-note" id="netRulesOff" hidden>The firewall is off, so the settings below are saved but don't apply until you turn it on.</p>
+          <div class="card net-card">
+            <div class="net-card-head"><h3>Defaults</h3><span class="tip">What happens to connections that no rule covers, coming in and going out.</span></div>
+            <div class="net-defs">
+              <label class="field"><span>Incoming (to the Pi)</span>
+                <select id="netDefIn" class="nsel"><option value="allow">Allow</option><option value="deny">Block (deny)</option><option value="reject">Refuse (reject)</option></select></label>
+              <label class="field"><span>Outgoing (from the Pi)</span>
+                <select id="netDefOut" class="nsel"><option value="allow">Allow</option><option value="deny">Block (deny)</option><option value="reject">Refuse (reject)</option></select></label>
+            </div>
+          </div>
+          <div class="card net-card net-tablecard">
+            <div class="net-card-head"><h3>Who can reach what's running</h3><span class="tip">Change as many as you like, then press Save. Nothing changes until you've seen the commands and said yes.</span></div>
+            <div class="tablewrap">
+              <table class="ntable" id="netPortsTable">
+                <thead><tr><th>Port</th><th>Program</th><th>Who can reach it</th></tr></thead>
+                <tbody id="netPorts"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="net-savebar" id="netSaveBar">
+            <span class="muted" id="netSaveTxt">No changes</span>
+            <button type="button" class="btn small ghost" id="netDiscard" disabled>Discard changes</button>
+            <button type="button" class="btn small primary" id="netSave" disabled>Save</button>
+          </div>
+        </div>
+      </div>
+      <div id="netRuleView" hidden>
+        <p class="net-off-note" id="netRuleNoUfw" hidden>Rules need the firewall (ufw). Install it on the <a href="#net">Firewall</a> tab first.</p>
+        <p class="net-off-note" id="netRuleOff" hidden>The firewall is off, so these rules are kept but don't apply until you turn it on.</p>
+        <div id="netRuleWrap" hidden>
+          <div class="card net-card">
+            <div class="net-card-head"><h3>Rules</h3><span class="tip">The firewall reads the rules from the top and uses the first one that matches, so the order matters. Press and hold a rule, then drag it to a new place, and press Save when the order is right. New blocks go to the top.</span></div>
+            <ul class="net-rules" id="netRuleList"></ul>
+            <form id="narForm" class="nar" autocomplete="off">
+              <h4>Add a rule</h4>
+              <div class="nar-grid">
+                <label class="field nar-svc"><span>Service</span><select id="narSvc" class="nsel"><option value="">Custom (type the port below)</option></select></label>
+                <label class="field"><span>Direction</span><select id="narDir" class="nsel"><option value="in">Incoming (to the Pi)</option><option value="out">Outgoing (from the Pi)</option><option value="both">Both (incoming and outgoing)</option></select></label>
+                <label class="field"><span>Action</span><select id="narAct" class="nsel"><option value="allow">Allow</option><option value="deny">Block (deny)</option><option value="reject">Refuse (reject)</option><option value="limit">Limit (slow down guessing)</option></select></label>
+                <label class="field"><span>Protocol</span><select id="narProto" class="nsel"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">Both</option></select></label>
+                <label class="field"><span>Port</span><input type="text" id="narPort" inputmode="numeric" placeholder="e.g. 22 or 8000:8010 (empty = all)"></label>
+                <label class="field"><span id="narPeerLbl">From</span><select id="narPeer" class="nsel"><option value="any">Anyone</option><option value="private">Private networks</option><option value="addr">An address or network…</option></select></label>
+                <label class="field" hidden><span>Address</span><input type="text" id="narAddr" placeholder="192.168.1.40 or 192.168.0.0/24"></label>
+                <label class="field nar-note"><span>Note (optional)</span><input type="text" id="narNote" maxlength="60" placeholder="e.g. Printer"></label>
+              </div>
+              <pre id="narPre" class="nar-pre"></pre>
+              <button type="submit" class="btn small primary" id="narGo" disabled>Add to the list</button>
+            </form>
+            <div class="net-savebar" id="netOrderBar" hidden>
+              <span class="muted" id="netOrderTxt">New order not saved yet</span>
+              <button type="button" class="btn small ghost" id="netOrderDiscard">Discard changes</button>
+              <button type="button" class="btn small primary" id="netOrderSave">Save</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="netPortsView" hidden>
+      <div class="card net-card net-tablecard">
+        <div class="net-card-head"><h3>Open ports</h3><span class="muted" id="netListenSum"></span></div>
+        <div class="net-search"><input type="search" id="netListenQ" class="proc-filter" placeholder="Filter by port, program or service" aria-label="Filter open ports" autocomplete="off" spellcheck="false"></div>
+        <div class="tablewrap">
+          <table class="ntable" id="netListenTable">
+            <thead><tr><th>Port</th><th>Program</th><th>Who can reach it</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
+            <tbody id="netListen"></tbody>
+          </table>
+        </div>
+      </div>
+      </div>
+      <div id="netOvView">
+      <div class="card net-card net-tablecard">
+        <div class="net-card-head"><h3>Connections</h3><span class="muted" id="netConnSum"></span>
+          <label class="check net-local"><input type="checkbox" id="netLocal"> Show the Pi talking to itself</label></div>
+        <div class="tablewrap">
+          <table class="ntable" id="netConnTable">
+            <thead><tr><th>Program</th><th>Direction</th><th>Other end</th><th>Where</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
+            <tbody id="netConns"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card net-card">
+        <div class="net-card-head"><h3>Interfaces</h3></div>
+        <div id="netIf" class="netlist"></div>
+      </div>
+      </div>
+    </section>
+
+    <section id="storage" hidden>
+      <div class="sec-head">
+        <div><h2>Storage<span class="tip">The drive the Pi starts from, and drives the system is using, are listed but can never be unmounted, partitioned or written to. Mounting and unmounting need admin unlock.</span></h2><p class="muted" id="stSum">Loading…</p></div>
+        <button type="button" class="btn small ghost" id="stRefresh">Refresh</button>
+      </div>
+      <div id="stDisks" class="disks"></div>
+    </section>
+
+    <!-- partition manager -->
+    <section id="parts" hidden>
+      <div class="sec-head">
+        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Like GParted, each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from open with an extra unlock, and the partitions the running system uses always stay locked.</span></h2></div>
+        <button type="button" class="btn small ghost" id="ptRefresh">Refresh</button>
+      </div>
+      <div class="card pm-card">
+        <label class="field pm-pick"><span>Drive</span><select id="ptDisk"></select></label>
+        <div class="pm-sys" id="ptSys" hidden><span id="ptSysTxt"></span><button type="button" class="btn small" id="ptSysBtn">Unlock system drives…</button></div>
+        <div id="ptInfo" class="pm-info muted"></div>
+        <div id="ptBar" class="pbar big" role="listbox" aria-label="Partitions"></div>
+        <div id="ptLegend" class="pm-legend"></div>
+        <div id="ptSel" class="pm-sel"></div>
+        <div class="pm-disk-actions"><button type="button" class="btn small ghost danger-text" id="ptTable">New partition table…</button></div>
+        <div class="pm-queue" id="ptQueue" hidden>
+          <b>Pending changes</b>
+          <ol id="ptQueueList" class="pm-qlist"></ol>
+          <p class="muted" id="ptQueueTxt"></p>
+          <div class="pm-btns"><button type="button" class="btn small ghost" id="ptUndo">Undo last</button><button type="button" class="btn small ghost" id="ptClear">Clear all</button><button type="button" class="btn small primary" id="ptApply">Apply…</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- image writer -->
+    <!-- SD Imager: sdimager (backup / restore / shrink / verify of Raspberry Pi cards) -->
+    <section id="sdimg" hidden>
+      <div class="sec-head">
+        <div><h2 id="sdH2">SD Imager</h2><span class="tip" id="sdLead" data-at="sdH2" data-title="SD Imager"></span></div>
+      </div>
+      <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/shrink" id="sdTabShrink">Shrink</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
+      <div class="card sd-inst" id="sdInst" hidden>
+        <div><b id="sdInstTitle">SD Imager isn’t installed yet.</b> <span class="tip" id="sdInstTxt" data-title="SD Imager">It comes with Pi-Manager; installing puts it in /usr/local/sbin/sdimager.</span></div>
+        <button type="button" class="btn primary" id="sdInstBtn">Install SD Imager</button>
+      </div>
+      <div class="iw-grid" id="sdBackup" hidden>
+        <div class="card iw-step">
+          <div class="iw-head"><h3><span class="stepn">1</span>Choose the card<span class="tip">Put the card in a USB reader. The backup only reads the card and never changes it. Plugged-in drives are listed; the drive the Pi runs from is offered after Unlock system drives, and is then copied live.</span></h3><button type="button" class="btn small ghost" id="sdBkRefresh">Refresh</button></div>
+          <div id="sdBkDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need about the card’s used space plus 1 GB free, on an ext4 or NTFS drive. FAT and exFAT drives don’t work for this.</span></h3>
+          <div class="iw-file"><input id="sdBkDir" placeholder="/home/pi" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="sdBkBrowse">Browse…</button></div>
+          <label class="field"><span>File name</span><input id="sdBkName" autocomplete="off" spellcheck="false" placeholder="pi-backup.img"></label>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Back up</h3>
+          <div class="cmp-set"><span class="cmp-l" id="sdBkExtraL">Free space to leave in the image</span><span class="tip" data-at="sdBkExtraL">How much empty space to keep in the image on top of your data. The shrinking happens to the image file, never the card. If the image is already about that small, it isn't shrunk any further.</span>
+            <div class="cmp-seg" id="sdBkExtra">
+              <label><input type="radio" name="sdbkextra" value="512"><span>512 MB</span></label>
+              <label><input type="radio" name="sdbkextra" value="1024" checked><span>1 GB</span></label>
+              <label><input type="radio" name="sdbkextra" value="2048"><span>2 GB</span></label>
+              <label><input type="radio" name="sdbkextra" value="4096"><span>4 GB</span></label>
+            </div>
+          </div>
+          <div class="cmp-set"><span class="cmp-l" id="sdBkCompL">Compress</span>
+            <div class="cmp-seg" id="sdBkComp">
+              <label><input type="radio" name="sdbkcomp" value="" checked><span>No</span></label>
+              <label><input type="radio" name="sdbkcomp" value="zstd"><span>zstd</span></label>
+              <label><input type="radio" name="sdbkcomp" value="gz"><span>gzip</span></label>
+              <label><input type="radio" name="sdbkcomp" value="xz"><span>xz</span></label>
+            </div>
+            <div class="tip" data-at="sdBkCompL">Makes the backup file smaller. zstd is the fastest, gzip opens almost anywhere, and xz is the smallest but slowest. It takes longer, and the drive needs room for both files while it works.</div>
+          </div>
+          <label class="check top"><input type="checkbox" id="sdBkCompare" checked> <span><b>Verify after backing up</b><span class="tip">Compares every file in the image with the card afterwards, so you know the backup is a true copy. It's the strongest check, and it reads the card a second time.</span></span></label>
+          <label class="check"><input type="checkbox" id="sdBkAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image with another tool, like Raspberry Pi Imager: the Pi expands its main partition to use the whole card the first time it starts. Restoring here grows it anyway.</span></span></label>
+          <label class="check"><input type="checkbox" id="sdBkOver"> <span>Replace a backup with the same name<span class="tip">Overwrites an existing image that has the same file name. If this is off, the backup stops instead of overwriting it.</span></span></label>
+          <button type="button" class="btn primary" id="sdBkGo" disabled>Back up</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="sdRestore" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">.img, .img.gz, .img.xz and .img.zst all work, made here or with another tool.</span></h3>
+          <div class="iw-file"><input id="sdRsImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdRsBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Choose the card</h3>
+          <div id="sdRsDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Restore</h3>
+          <label class="check"><input type="checkbox" id="sdRsExpand" checked> <span>Grow the Pi’s system to fill the card<span class="tip">After restoring, the Pi’s main partition is expanded to use the whole card, so none of the space is wasted.</span></span></label>
+          <label class="check top"><input type="checkbox" id="sdRsVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the card back afterwards and compares it with the image, so you know the card is a true copy.</span></span></label>
+          <button type="button" class="btn primary danger-btn" id="sdRsGo" disabled>Erase and restore</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="sdShrink" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">A full-size .img, for example made with dd or Win32DiskImager. It’s shrunk in place, so the file itself gets smaller.</span></h3>
+          <div class="iw-file"><input id="sdShImg" placeholder="/home/pi/old-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdShBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">2</span>Shrink</h3>
+          <div class="cmp-set"><span class="cmp-l" id="sdShExtraL">Free space to leave in the image</span><span class="tip" data-at="sdShExtraL">How much empty space to keep in the image on top of its data. If the image is already about that small, it isn't shrunk any further.</span>
+            <div class="cmp-seg" id="sdShExtra">
+              <label><input type="radio" name="sdshextra" value="512"><span>512 MB</span></label>
+              <label><input type="radio" name="sdshextra" value="1024" checked><span>1 GB</span></label>
+              <label><input type="radio" name="sdshextra" value="2048"><span>2 GB</span></label>
+              <label><input type="radio" name="sdshextra" value="4096"><span>4 GB</span></label>
+            </div>
+          </div>
+          <label class="check"><input type="checkbox" id="sdShAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image: the Pi expands its main partition to use the whole card the first time it starts.</span></span></label>
+          <button type="button" class="btn primary" id="sdShGo" disabled>Shrink</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="sdVerify" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">Checks the image’s checksum, its filesystems and its boot settings.</span></h3>
+          <div class="iw-file"><input id="sdVfImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdVfBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Compare with a card (optional)<span class="tip">Compares byte for byte, so it only matches a card this image was just restored to, without growing it. A shrunk backup never matches the card it came from; backups are already compared file by file when they’re made.</span></h3>
+          <div id="sdVfDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Verify<span class="tip">Nothing is written: the image and the card are only read.</span></h3>
+          <button type="button" class="btn primary" id="sdVfGo" disabled>Verify</button>
+        </div>
+      </div>
+      <div class="card sd-job" id="sdJob" hidden>
+        <div class="iw-phase"><strong id="sdPhase"></strong><span id="sdTime" class="muted"></span></div>
+        <div id="sdStats" class="muted iw-stats"></div>
+        <details class="vt-log" id="sdLogBox"><summary>SD Imager’s output</summary><pre id="sdLog"></pre></details>
+        <div class="iw-job-btns"><button type="button" class="btn small ghost" id="sdCancel">Stop</button></div>
+      </div>
+    </section>
+
+    <section id="imgw" hidden>
+      <div class="sec-head">
+        <div><h2 id="iwH2">Image Writer</h2><p class="tip" id="iwLead" data-at="iwH2" data-title="Image Writer">Write a .img or .iso file to a USB stick or SD card, for example to make a bootable installer or a new Pi system card.</p></div>
+      </div>
+      <div class="cmp-seg iw-mode" id="iwMode" role="radiogroup" aria-label="What to do">
+        <label><input type="radio" name="iwmode" value="image" checked><span>Write image</span></label>
+        <label><input type="radio" name="iwmode" value="ventoy"><span>Set up Ventoy USB</span></label>
+      </div>
+      <div class="iw-grid" id="iwImg">
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the image</h3>
+          <div class="iw-file"><input id="iwPath" placeholder="/home/pi/Downloads/raspios.img.xz" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="iwBrowse">Browse…</button></div>
+          <div id="iwInfo" class="iw-info muted">.img, .iso, .img.xz, .img.gz and .zip work. Compressed images are unpacked while writing. Upload the file in Files first.</div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Choose the drive</h3>
+          <div id="iwDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Write</h3>
+          <label class="check top"><input type="checkbox" id="iwVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the drive back afterwards and compares it with the image, so you know it’s a true copy. It takes a little longer.</span></span></label>
+          <button type="button" class="btn primary danger-btn" id="iwStart" disabled>Write image</button>
+          <div id="iwJob" class="iw-job" hidden>
+            <div class="iw-phase"><strong id="iwPhase"></strong><span id="iwPct" class="muted"></span></div>
+            <div class="bar"><span id="iwBar"></span></div>
+            <div id="iwStats" class="muted iw-stats"></div>
+            <div class="iw-job-btns"><button type="button" class="btn small ghost" id="iwCancel">Cancel</button></div>
+          </div>
+        </div>
+      </div>
+      <div class="iw-grid" id="iwVt" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Ventoy on this Pi<span class="tip">Ventoy turns a USB stick into a boot stick for many ISO files: set it up once, then just copy .iso files onto it (Storage → mount, then Files). For an exact copy of one image, like a Pi system card, use Write image.</span></h3>
+          <div id="vtState" class="iw-info vt-state">Checking…</div>
+          <button type="button" class="btn" id="vtGet" hidden>Download Ventoy</button>
+          <div id="vtDl" class="iw-job" hidden><div class="bar"><span id="vtDlBar"></span></div><div id="vtDlTxt" class="muted iw-stats"></div></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Choose the USB stick</h3>
+          <div id="vtDisks" class="iw-disks"></div>
+          <div id="vtDiskInfo" class="iw-info muted" hidden></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Set up</h3>
+          <div class="vt-opts">
+            <div class="cmp-set"><span class="cmp-l" id="vtActL">Action</span>
+              <div class="cmp-seg" id="vtAct">
+                <label><input type="radio" name="vtact" value="install" checked><span>Install</span></label>
+                <label><input type="radio" name="vtact" value="update"><span>Update</span></label>
+              </div>
+              <div class="tip" id="vtActHint" data-at="vtActL"></div>
+            </div>
+            <div id="vtInstOpts" class="vt-inst">
+              <div class="cmp-set"><span class="cmp-l" id="vtStyleL">Partition style</span>
+                <div class="cmp-seg" id="vtStyle">
+                  <label><input type="radio" name="vtstyle" value="mbr" checked><span>MBR</span></label>
+                  <label><input type="radio" name="vtstyle" value="gpt"><span>GPT</span></label>
+                </div>
+                <div class="tip" id="vtStyleHint" data-at="vtStyleL"></div>
+              </div>
+              <label class="check"><input type="checkbox" id="vtSecure" checked> <span>Secure Boot support<span class="tip">Lets the stick start on PCs that have Secure Boot turned on.</span></span></label>
+              <div class="vt-row">
+                <label class="field"><span>Name of the ISO partition</span><input id="vtLabel" value="Ventoy" maxlength="15" autocomplete="off" spellcheck="false"></label>
+                <label class="field"><span>Keep free at the end (MiB)</span><input id="vtReserve" type="number" min="0" step="1" value="0" inputmode="numeric"></label>
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn primary danger-btn" id="vtStart" disabled>Install Ventoy</button>
+          <div id="vtJob" class="iw-job" hidden>
+            <div class="iw-phase"><strong id="vtPhase"></strong><span id="vtPct" class="muted"></span></div>
+            <div class="bar"><span id="vtBar"></span></div>
+            <div id="vtStats" class="muted iw-stats"></div>
+            <div id="vtNext" class="vt-next" hidden></div>
+            <details class="vt-log"><summary>Ventoy's output</summary><pre id="vtLog"></pre></details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="editor" hidden>
+      <div class="card">
+        <div class="files-head">
+          <h2 id="edTitle"></h2>
+          <div class="files-actions">
+            <span class="muted" id="edState"></span>
+            <a href="#/" class="btn small ghost" id="edCancel">Close</a>
+            <button type="button" class="btn small" id="edSave">Save</button>
+            <button type="button" class="btn small primary" id="edSaveClose">Save and close</button>
+          </div>
+        </div>
+        <div id="edWarn"></div>
+        <textarea id="edText" spellcheck="false" wrap="off" aria-label="File contents"></textarea>
+      </div>
+    </section>
+  </main>
+  </div>
+</div>
+
+<!-- one dialog for every question (rename, delete, admin password, ...) -->
+<div id="perm" class="modal" hidden>
+  <form id="permForm" class="modal-card perm-card" role="dialog" aria-modal="true" aria-labelledby="permTitle">
+    <h3 id="permTitle">Permissions and owner</h3>
+    <p id="permPath" class="muted perm-path"></p>
+    <table class="permgrid">
+      <thead><tr><th scope="col"><span class="sr">Who</span></th><th scope="col" id="phR">Read</th><th scope="col" id="phW">Change</th><th scope="col" id="phX">Run</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Owner<small id="pwOwner"></small></th><td><input type="checkbox" data-b="256" aria-label="Owner read"></td><td><input type="checkbox" data-b="128" aria-label="Owner change"></td><td><input type="checkbox" data-b="64" aria-label="Owner run"></td></tr>
+        <tr><th scope="row">Group<small id="pwGroup"></small></th><td><input type="checkbox" data-b="32" aria-label="Group read"></td><td><input type="checkbox" data-b="16" aria-label="Group change"></td><td><input type="checkbox" data-b="8" aria-label="Group run"></td></tr>
+        <tr><th scope="row">Everyone else<small>all other users</small></th><td><input type="checkbox" data-b="4" aria-label="Everyone read"></td><td><input type="checkbox" data-b="2" aria-label="Everyone change"></td><td><input type="checkbox" data-b="1" aria-label="Everyone run"></td></tr>
+      </tbody>
+    </table>
+    <ul id="permSummary" class="perm-summary"></ul>
+    <div class="perm-presets"><span class="muted">Quick choices:</span><span id="permPresets"></span></div>
+    <div class="perm-owner">
+      <label class="field"><span>Owner</span><select id="permOwner"></select></label>
+      <label class="field"><span>Group</span><select id="permGroup"></select></label>
+    </div>
+    <label class="check" id="permRecWrap"><input type="checkbox" id="permRec"> Also give everything inside this folder to the same owner and group</label>
+    <label class="check" id="permSgidWrap"><input type="checkbox" id="permSgid"> New files made inside get this folder's group</label>
+    <details class="perm-adv"><summary>Advanced: as a number <code id="permNum"></code></summary>
+      <label class="field"><span>Permissions as a number, like 644 or 755 (updates the boxes)</span><input id="permOct" inputmode="numeric" maxlength="4" autocomplete="off"></label>
+    </details>
+    <p id="permNote" class="muted perm-note"></p>
+    <div id="permErr" class="perm-err"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="permCancel">Cancel</button>
+      <button type="submit" class="btn primary" id="permSave">Save</button>
+    </div>
+  </form>
+</div>
+<div id="info" class="modal" hidden>
+  <div class="modal-card info-card" role="dialog" aria-modal="true" aria-labelledby="infoTitle">
+    <h3 id="infoTitle">Info</h3>
+    <p id="infoPath" class="muted info-path"></p>
+    <dl id="infoKv" class="kv info-kv"></dl>
+    <p id="infoNote" class="muted info-note"></p>
+    <div class="modal-actions"><button type="button" class="btn primary" id="infoClose">Close</button></div>
+  </div>
+</div>
+<div id="menuShade" class="menu-shade" hidden></div>
+<div id="dop" class="modal" hidden>
+  <form id="dopForm" class="modal-card dop-card" role="dialog" aria-modal="true" aria-labelledby="dopTitle">
+    <h3 id="dopTitle"></h3>
+    <div id="dopBody"></div>
+    <div id="dopConfirmWrap" class="dop-confirm">
+      <p id="dopWarn" class="dop-warn"></p>
+      <label class="field"><span id="dopConfirmLabel"></span><input id="dopConfirm" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    </div>
+    <div id="dopErr" class="perm-err"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="dopCancel">Cancel</button>
+      <button type="submit" class="btn primary" id="dopOk">OK</button>
+    </div>
+  </form>
+</div>
+<div id="pick" class="modal" hidden>
+  <div class="modal-card pick-card" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+    <h3 id="pickTitle">Choose an image file</h3>
+    <div class="pick-path mono" id="pickPath"></div>
+    <div class="pick-list" id="pickList"></div>
+    <div class="modal-actions"><button type="button" class="btn ghost" id="pickCancel">Cancel</button></div>
+  </div>
+</div>
+<div id="menu" class="menu" role="menu" hidden><div class="menu-title" id="menuTitle"></div><div id="menuItems"></div></div>
+<div id="mv" class="modal" hidden>
+  <div class="modal-card pick-card mv-card" role="dialog" aria-modal="true" aria-labelledby="mvTitle">
+    <h3 id="mvTitle">Move</h3>
+    <p id="mvWhat" class="muted"></p>
+    <div class="mv-places" id="mvPlaces"></div>
+    <div class="pick-path mono" id="mvPath"></div>
+    <div class="pick-list" id="mvList"></div>
+    <div class="mv-tools"><button type="button" class="linkbtn" id="mvNew">+ New folder here</button></div>
+    <label class="check"><input type="checkbox" id="mvRepl"> Replace files that have the same name</label>
+    <p class="muted mv-note" id="mvNote"></p>
+    <div id="mvErr" class="perm-err"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="mvCancel">Cancel</button>
+      <button type="button" class="btn primary" id="mvOk">Move here</button>
+    </div>
+  </div>
+</div>
+<div id="modal" class="modal" hidden>
+  <form id="modalForm" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <h3 id="modalTitle"></h3>
+    <p id="modalText" class="muted"></p>
+    <label class="field" id="modalField"><span id="modalLabel"></span><input id="modalInput" autocomplete="off" maxlength="4096"></label>
+    <pre id="modalPre" class="modal-pre" hidden></pre>
+    <label class="field" id="modalField2" hidden><span id="modalLabel2"></span><input id="modalInput2" autocomplete="off" maxlength="4096"></label>
+    <div id="modalErr"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="modalCancel">Cancel</button>
+      <button type="button" class="btn" id="modalAlt" hidden></button>
+      <button type="submit" class="btn primary" id="modalOk">OK</button>
+    </div>
+  </form>
+</div>
+<div id="cmp" class="modal" hidden>
+  <form id="cmpForm" class="modal-card cmp-card" role="dialog" aria-modal="true" aria-labelledby="cmpTitle">
+    <h3 id="cmpTitle">Compress</h3>
+    <p id="cmpWhat" class="muted"></p>
+    <fieldset class="cmp-set">
+      <legend id="cmpFmtL">Format</legend>
+      <div class="cmp-seg" id="cmpFmt">
+        <label><input type="radio" name="cmpFmt" value="zip"><span>.zip</span></label>
+        <label><input type="radio" name="cmpFmt" value="tar.gz"><span>.tar.gz</span></label>
+        <label><input type="radio" name="cmpFmt" value="7z"><span>.7z</span></label>
+      </div>
+      <p class="cmp-hint tip" id="cmpFmtHint" data-at="cmpFmtL"></p>
+    </fieldset>
+    <fieldset class="cmp-set">
+      <legend id="cmpLvL">Compression</legend>
+      <div class="cmp-seg" id="cmpLv">
+        <label><input type="radio" name="cmpLv" value="store"><span>None</span></label>
+        <label><input type="radio" name="cmpLv" value="fast"><span>Fast</span></label>
+        <label><input type="radio" name="cmpLv" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="cmpLv" value="best"><span>Best</span></label>
+      </div>
+      <p class="cmp-hint tip" id="cmpLvHint" data-at="cmpLvL"></p>
+    </fieldset>
+    <fieldset class="cmp-set" id="cmpPwSet">
+      <legend id="cmpPwL">Password <span class="muted">(optional)</span></legend>
+      <div class="pw-row"><input id="cmpPw" type="password" autocomplete="new-password" maxlength="256" spellcheck="false" autocapitalize="off" aria-label="Password (optional)" placeholder="No password">
+        <button type="button" class="btn small ghost" id="cmpPwShow" aria-pressed="false">Show</button></div>
+      <input id="cmpPw2" type="password" autocomplete="new-password" maxlength="256" spellcheck="false" autocapitalize="off" aria-label="Type the password again" placeholder="Type it again" hidden>
+      <div class="cmp-seg" id="cmpEnc" hidden>
+        <label><input type="radio" name="cmpEnc" value="aes"><span>AES-256</span></label>
+        <label><input type="radio" name="cmpEnc" value="zipcrypto"><span>ZipCrypto</span></label>
+      </div>
+      <p class="cmp-hint tip" id="cmpPwHint" data-at="cmpPwL" data-title="Password"></p>
+    </fieldset>
+    <label class="field"><span>File name</span><input id="cmpName" autocomplete="off" maxlength="255" spellcheck="false" autocapitalize="off"></label>
+    <label class="field"><span id="cmpDestL">Save in folder</span><input id="cmpDest" autocomplete="off" maxlength="4096" spellcheck="false" autocapitalize="off"></label>
+    <div id="cmpErr"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="cmpCancel">Cancel</button>
+      <button type="submit" class="btn primary" id="cmpOk">Compress</button>
+    </div>
+  </form>
+</div>
+<div id="who" class="modal" hidden>
+  <form id="whoForm" class="modal-card cmp-card who-card" role="dialog" aria-modal="true" aria-labelledby="whoTitle">
+    <h3 id="whoTitle">Who can reach</h3>
+    <p id="whoWhat" class="muted"></p>
+    <fieldset class="cmp-set">
+      <legend>Who can reach it</legend>
+      <div class="who-opts" id="whoOpts"></div>
+    </fieldset>
+    <fieldset class="cmp-set" id="whoIpsSet" hidden>
+      <legend>Addresses or networks</legend>
+      <textarea id="whoIps" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Addresses or networks"></textarea>
+      <p class="cmp-hint" id="whoIpsHint"></p>
+    </fieldset>
+    <div id="whoErr"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="whoCancel">Cancel</button>
+      <button type="submit" class="btn primary" id="whoOk">OK</button>
+    </div>
+  </form>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

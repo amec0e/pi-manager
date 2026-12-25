@@ -1,0 +1,9 @@
+# Never commit secrets or machine-specific settings
+auth.json
+*.secret
+.env
+conf/*.conf
+!conf/*.conf.example
+__pycache__/
+*.pyc
+*.zip

@@ -1,0 +1,2191 @@
+#!/usr/bin/env bash
+#
+#  sdimager - Win32DiskImager-style imaging of Raspberry Pi SD cards on Linux
+#
+#  backup  CARD  IMAGE   copy a card to an image file. ext2/3/4 partitions are
+#                        copied block-by-block but ONLY the blocks in use (free
+#                        space and deleted files are skipped). The card is set
+#                        read-only in the kernel while it is read, so nothing
+#                        can be written to it. The root filesystem in the image
+#                        is then shrunk to "used + 1 GiB" (see --extra), checked
+#                        and compared file-by-file against the card.
+#  restore IMAGE CARD    write an image to a card, read it back and compare,
+#                        optionally grow the root partition to fill the card.
+#  verify  IMAGE [CARD]  check an image (fsck, boot config, checksum), or
+#                        compare an image with a card byte-for-byte.
+#  shrink  IMAGE         shrink an existing full-size .img in place.
+#  info    CARD|IMAGE    show partitions, filesystems and used space.
+#  list                  list disks (system disks are marked).
+#  menu                  choose all of this from a menu (also: no command).
+#
+#  Run "sdimager --help" for all options.
+#
+set -Eeuo pipefail
+USER_LC_ALL=${LC_ALL:-}      # used by the menu
+export LC_ALL=C
+umask 022
+
+VERSION="1.1.1"
+PROG=${0##*/}
+SS=512                      # sector size used for cards and image files
+MiB=$((1024 * 1024))
+GiB=$((1024 * MiB))
+
+# ----------------------------------------------------------------- options --
+EXTRA=$GiB                  # free space left in the shrunk root filesystem
+NO_SHRINK=0
+NO_COMPARE=0
+COMPRESS=""
+AUTOEXPAND=0
+ALLOW_MOUNTED=0
+OVERWRITE=0
+KEEP_FAILED=0
+ASSUME_YES=0
+EXPAND=0
+NO_VERIFY=0
+FORCE=0
+POS=()
+
+# ------------------------------------------------------------------ output --
+if [[ -t 2 ]]; then
+    C_R=$'\e[1;31m' C_Y=$'\e[1;33m' C_G=$'\e[1;32m' C_B=$'\e[1m' C_0=$'\e[0m'
+else
+    C_R='' C_Y='' C_G='' C_B='' C_0=''
+fi
+WARNINGS=()
+step() { printf '\n%s== %s%s\n' "$C_B" "$*" "$C_0" >&2; }
+info() { printf '   %s\n' "$*" >&2; }
+ok()   { printf '   %sOK%s %s\n' "$C_G" "$C_0" "$*" >&2; }
+warn() { printf '%sWARNING:%s %s\n' "$C_Y" "$C_0" "$*" >&2; WARNINGS+=("$*"); }
+die()  { printf '%sERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 3; }   # 3 = handled error
+
+hsize() { numfmt --to=iec-i --suffix=B --format='%.2f' -- "$1" 2>/dev/null || echo "$1 bytes"; }
+
+# ---------------------------------------------------------------- cleanup --
+# Everything we set up is recorded here and undone on exit, also on errors
+# and Ctrl-C: our mounts, loop devices, the card's read-only flag, temp files.
+MOUNTS=()
+LOOPS=()
+RO_SAVED=()                 # "device original_ro_value"
+UDEV_RULE=""
+WORKDIR=""
+PARTIAL=""                  # unfinished output file, deleted on failure
+PARTIAL_EXTRA=()            # other unfinished files, deleted on failure
+
+restore_ro_flags() {
+    local e d v
+    for e in "${RO_SAVED[@]}"; do      # disk first, then its partitions
+        read -r d v <<<"$e"
+        [[ $v == 0 && -b $d ]] && blockdev --setrw "$d" 2>/dev/null
+    done
+    for e in "${RO_SAVED[@]}"; do
+        read -r d v <<<"$e"
+        if [[ $v == 0 && -b $d && $(blockdev --getro "$d" 2>/dev/null) != 0 ]]; then
+            echo "WARNING: could not make $d writable again (run: sudo blockdev --setrw $d)" >&2
+        fi
+    done
+    RO_SAVED=()
+    return 0
+}
+
+cleanup() {
+    local rc=$? i m d v
+    set +e
+    trap - EXIT INT TERM HUP ERR
+    for ((i = ${#MOUNTS[@]} - 1; i >= 0; i--)); do
+        m=${MOUNTS[i]}
+        if mountpoint -q -- "$m" 2>/dev/null; then
+            umount -- "$m" 2>/dev/null || umount -l -- "$m" 2>/dev/null
+        fi
+    done
+    for ((i = ${#LOOPS[@]} - 1; i >= 0; i--)); do
+        losetup -d "${LOOPS[i]}" 2>/dev/null
+    done
+    restore_ro_flags
+    allow_automount
+    if [[ -n $WORKDIR && -d $WORKDIR ]]; then
+        if grep -qF -- "$WORKDIR" <<<"$(findmnt -rn -o TARGET 2>/dev/null)"; then
+            echo "note: leaving $WORKDIR in place (something is still mounted there)" >&2
+        else
+            rm -rf --one-file-system -- "$WORKDIR"
+        fi
+    fi
+    if ((rc != 0)); then
+        if [[ -n $PARTIAL && -e $PARTIAL ]]; then
+            if ((KEEP_FAILED)); then
+                echo "Unfinished image kept (--keep-failed): $PARTIAL" >&2
+            else
+                rm -f -- "$PARTIAL"
+                echo "Unfinished image file removed." >&2
+            fi
+        fi
+        for m in "${PARTIAL_EXTRA[@]}"; do rm -f -- "$m"; done
+        printf '%s%s failed (exit code %s).%s\n' "$C_R" "$PROG" "$rc" "$C_0" >&2
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'echo >&2; warn "Interrupted."; exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'rc_=$?; ((rc_ == 3)) || printf "%s(unexpected failure, exit %s, at line %s: %s)%s\n" "$C_R" "$rc_" "$LINENO" "$BASH_COMMAND" "$C_0" >&2' ERR
+
+make_workdir() {
+    [[ -n $WORKDIR ]] && return 0
+    WORKDIR=$(mktemp -d /tmp/sdimager.XXXXXX)
+}
+
+# ------------------------------------------------------------------ checks --
+require_root() {
+    ((EUID == 0)) || die "this needs root. Run: sudo $PROG $*"
+}
+
+check_deps() {
+    local missing=() c
+    for c in "$@"; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+    if ((${#missing[@]})); then
+        die "missing programs: ${missing[*]}
+   On Raspberry Pi OS / Linux Mint / Debian / Ubuntu install them with:
+   sudo apt install util-linux fdisk e2fsprogs dosfstools coreutils findutils"
+    fi
+}
+CORE_DEPS=(lsblk blkid blockdev losetup partx sfdisk findmnt mount umount mountpoint
+           dd truncate stat sha256sum awk sed sort find xargs numfmt mktemp sync head)
+EXT_DEPS=(e2image e2fsck resize2fs dumpe2fs)
+
+confirm() { # question -> 0 if yes
+    ((ASSUME_YES)) && return 0
+    local ans
+    { : </dev/tty; } 2>/dev/null || die "cannot ask for confirmation (no terminal). Re-run with --yes if you are sure."
+    read -r -p "$1 [y/N] " ans </dev/tty || return 1
+    [[ $ans == [yY] || $ans == [yY][eE][sS] ]]
+}
+
+parse_size() { # "1G", "512M", "1.5GiB", "2048K", "0" -> bytes on stdout (binary units)
+    local s=${1^^}
+    s=${s// /}
+    [[ $s =~ ^([0-9]+(\.[0-9]+)?)([KMGT]?)(I?B)?$ ]] || return 1
+    awk -v n="${BASH_REMATCH[1]}" -v u="${BASH_REMATCH[3]}" 'BEGIN{
+        m=1; if(u=="K")m=1024; if(u=="M")m=1024^2; if(u=="G")m=1024^3; if(u=="T")m=1024^4;
+        printf "%.0f\n", n*m }'
+}
+
+settle() { command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=10 >/dev/null 2>&1; return 0; }
+
+e2fs_version() { e2fsck -V 2>&1 | awk 'NR==1{print $2; exit}'; }
+version_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; }
+
+# --------------------------------------------------------- block devices --
+# Partition device (e.g. /dev/sdb2, /dev/mmcblk0p2, /dev/loop3p1) of DISK number NR.
+part_dev() {
+    local base=${1##*/} p
+    for p in /sys/class/block/"$base"/"$base"*; do
+        [[ -r $p/partition ]] || continue
+        if [[ $(<"$p/partition") == "$2" ]]; then
+            echo "/dev/${p##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Wait until the kernel and /dev show the partitions in DISK's partition table.
+wait_partitions() {
+    local disk=$1 nr try missing p
+    local nrs
+    nrs=$(partx -g -o NR --show -- "$disk" 2>/dev/null | awk '{print $1}') || return 0
+    for ((try = 0; try < 60; try++)); do
+        missing=0
+        for nr in $nrs; do
+            p=$(part_dev "$disk" "$nr") || { missing=1; break; }
+            [[ -b $p ]] || { missing=1; break; }
+        done
+        ((missing == 0)) && return 0
+        if ((try == 10 || try == 30)); then
+            partx -a -- "$disk" >/dev/null 2>&1 || true
+            partx -u -- "$disk" >/dev/null 2>&1 || true
+        fi
+        sleep 0.2
+    done
+    die "the partitions of $disk did not show up in /dev"
+}
+
+LOOP_DEV=""
+attach_loop() { # file [ro|rw]  -> sets LOOP_DEV
+    local args=(-f -P --show)
+    [[ ${2:-rw} == ro ]] && args+=(-r)
+    [[ -n $UDEV_RULE ]] || block_automount
+    LOOP_DEV=$(losetup "${args[@]}" -- "$1") || die "could not attach $1 to a loop device"
+    LOOPS+=("$LOOP_DEV")
+    settle
+    wait_partitions "$LOOP_DEV"
+}
+
+detach_loop() {
+    local dev=$1 i try
+    settle
+    losetup -d "$dev" || die "could not detach $dev"
+    for i in "${!LOOPS[@]}"; do [[ ${LOOPS[i]} == "$dev" ]] && unset 'LOOPS[i]'; done
+    LOOPS=("${LOOPS[@]}")
+    # make sure the loop device has really let go before the file is changed
+    for ((try = 0; try < 50; try++)); do
+        [[ -z $(losetup -n -O BACK-FILE -- "$dev" 2>/dev/null) ]] && return 0
+        sleep 0.2
+    done
+    warn "$dev is still busy after detaching"
+}
+
+mount_ro() { # dev dir fstype  (read-only; ext* journal is never replayed)
+    local dev=$1 dir=$2 fs=$3 opts=ro t=$3
+    case $fs in ext2 | ext3 | ext4) opts=ro,noload t=ext4 ;; esac
+    mkdir -p -- "$dir"
+    mount -t "$t" -o "$opts" -- "$dev" "$dir" 2>/dev/null || return 1
+    MOUNTS+=("$dir")
+}
+
+mount_rw() { # dev dir fstype
+    mkdir -p -- "$2"
+    mount -t "$3" -- "$1" "$2" || return 1
+    MOUNTS+=("$2")
+}
+
+umount_dir() {
+    local dir=$1 i
+    umount -- "$dir" || die "could not unmount $dir"
+    for i in "${!MOUNTS[@]}"; do [[ ${MOUNTS[i]} == "$dir" ]] && unset 'MOUNTS[i]'; done
+    MOUNTS=("${MOUNTS[@]}")
+}
+
+fs_type() { blkid -p -o value -s TYPE -- "$1" 2>/dev/null || true; }
+is_ext() { [[ $1 == ext2 || $1 == ext3 || $1 == ext4 ]]; }
+
+# /dev/sdX of a mount source / majmin (follows LVM, LUKS, RAID down to the disk)
+disks_of_dev() {
+    local dev=$1
+    [[ -b $dev ]] || return 0
+    lsblk -nrspo NAME,TYPE -- "$dev" 2>/dev/null | awk '$2=="disk" || $2=="loop" {print $1}'
+}
+
+system_disks() {
+    local t mm src
+    {
+        for t in / /boot /boot/firmware /boot/efi /usr /var /home; do
+            mm=$(findmnt -rn -o MAJ:MIN --mountpoint "$t" 2>/dev/null | head -n1) || true
+            if [[ -n $mm && -e /sys/dev/block/$mm ]]; then
+                disks_of_dev "/dev/$(basename "$(readlink -f "/sys/dev/block/$mm")")"
+            fi
+            src=$(findmnt -rnv -o SOURCE --mountpoint "$t" 2>/dev/null | head -n1) || true
+            [[ -n $src ]] && disks_of_dev "$src"
+        done
+        if command -v swapon >/dev/null 2>&1; then
+            swapon --show=NAME --noheadings --raw 2>/dev/null | while read -r src; do disks_of_dev "$src"; done
+        fi
+    } | sort -u
+}
+
+is_system_disk() { local s; s=$(system_disks); grep -qxF -- "$1" <<<"$s"; }
+
+# disk holding the filesystem that contains PATH
+disk_of_path() {
+    local mm
+    mm=$(findmnt -rn -o MAJ:MIN -T "$1" 2>/dev/null | head -n1) || true
+    [[ -n $mm && -e /sys/dev/block/$mm ]] || return 0
+    disks_of_dev "/dev/$(basename "$(readlink -f "/sys/dev/block/$mm")")"
+}
+
+# Lines "device<TAB>mountpoint<TAB>options" for everything mounted from DISK.
+list_mounts() {
+    local d
+    lsblk -nrpo NAME -- "$1" | while read -r d; do
+        { findmnt -rn -o SOURCE,TARGET,OPTIONS -S "$d" 2>/dev/null || true; } | awk -v OFS='\t' '{print $1,$2,$3}'
+    done
+    return 0
+}
+
+check_not_busy() { # disk
+    local d t
+    while read -r d t; do
+        case $t in disk | part | loop) ;; *) die "$1 is in use by $d ($t: LVM / encryption / RAID). Stop that first." ;; esac
+    done < <(lsblk -nrpo NAME,TYPE -- "$1")
+    if command -v swapon >/dev/null 2>&1; then
+        while read -r d; do
+            [[ -z $d ]] && continue
+            grep -qxF -- "$d" <<<"$(lsblk -nrpo NAME -- "$1")" && die "$d on $1 is in use as swap (swapoff it first)"
+        done < <(swapon --show=NAME --noheadings --raw 2>/dev/null)
+    fi
+    return 0
+}
+
+mounts_have_rw() { # output of list_mounts
+    awk -F'\t' '{n=split($3,a,","); for(i=1;i<=n;i++) if(a[i]=="rw") f=1} END{exit !f}' <<<"$1"
+}
+
+unmount_disk() {
+    local d try
+    for d in $(lsblk -nrpo NAME -- "$1" | tac); do
+        for ((try = 0; try < 20; try++)); do
+            findmnt -rn -S "$d" >/dev/null 2>&1 || break
+            umount -- "$d" 2>/dev/null || { sleep 0.5; umount -- "$d" || die "could not unmount $d"; }
+        done
+    done
+    [[ -z $(list_mounts "$1") ]] || die "something on $1 is still mounted"
+}
+
+# Keep desktop auto-mounters away from the card and from the loop devices used
+# for the image while we work. New partitions appear whenever a partition table
+# is (re)read, and a desktop would mount them read-write in the middle of the
+# job. UDISKS_IGNORE hides the devices from udisks/gvfs altogether; the softer
+# UDISKS_AUTO=0 is not enough, because XFCE (thunar-volman) does not honour it.
+# The rule lives in /run only and is removed again on exit.
+udev_active() { command -v udevadm >/dev/null 2>&1 && [[ -S /run/udev/control || -S /run/udev/io.systemd.Udev ]]; }
+
+udev_refresh() { # devices: let udev (and so udisks) look at them again
+    local d
+    for d in "$@"; do [[ -b $d ]] && udevadm trigger --action=change --name-match="$d" >/dev/null 2>&1; done
+    settle
+}
+
+AUTOMOUNT_DISK=""
+block_automount() { # [disk]   (without a disk: only loop devices)
+    udev_active || return 0
+    local base=${1:-} part
+    base=${base##*/}
+    mkdir -p /run/udev/rules.d
+    UDEV_RULE=/run/udev/rules.d/99-sdimager-$$.rules
+    {
+        echo 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"'
+        if [[ -n $base ]]; then
+            part="${base}[0-9]*"
+            [[ $base == *[0-9] ]] && part="${base}p[0-9]*"
+            echo "SUBSYSTEM==\"block\", KERNEL==\"$base|$part\", ENV{UDISKS_IGNORE}=\"1\", ENV{UDISKS_AUTO}=\"0\""
+        fi
+    } >"$UDEV_RULE"
+    udevadm control --reload >/dev/null 2>&1 || true
+    if [[ -n $base ]]; then
+        AUTOMOUNT_DISK=$1
+        # shellcheck disable=SC2046
+        udev_refresh $(lsblk -nrpo NAME -- "$1")
+        sleep 1         # give udisks and the desktop a moment to drop the card
+    fi
+}
+
+allow_automount() {
+    [[ -n $UDEV_RULE ]] || return 0
+    rm -f -- "$UDEV_RULE"
+    UDEV_RULE=""
+    udevadm control --reload >/dev/null 2>&1 || true
+    if [[ -n $AUTOMOUNT_DISK && -b $AUTOMOUNT_DISK ]]; then
+        # "change", not "add": the card shows up in the file manager again but
+        # is not auto-mounted
+        # shellcheck disable=SC2046
+        udev_refresh $(lsblk -nrpo NAME -- "$AUTOMOUNT_DISK" 2>/dev/null)
+    fi
+    AUTOMOUNT_DISK=""
+    return 0
+}
+
+set_disk_readonly() { # disk: set the disk and its partitions read-only in the kernel
+    local d v devs
+    devs=$(lsblk -nrpo NAME -- "$1")
+    # remember every original value first (a partition reports read-only as
+    # soon as its disk is read-only)
+    for d in $devs; do
+        v=$(blockdev --getro "$d") || die "cannot read the read-only flag of $d"
+        RO_SAVED+=("$d $v")
+    done
+    for d in $devs; do
+        blockdev --setro "$d" || die "cannot set $d read-only"
+    done
+    for d in $(lsblk -nrpo NAME -- "$1"); do
+        [[ $(blockdev --getro "$d") == 1 ]] || die "$d did not become read-only"
+    done
+}
+
+whole_disk() { # path -> canonical whole-disk device, or die
+    local dev t
+    dev=$(readlink -f -- "$1")
+    [[ -b $dev ]] || die "$1 is not a block device"
+    t=$(lsblk -dno TYPE -- "$dev" 2>/dev/null | head -n1)
+    case $t in
+        disk | loop) ;;
+        part) die "$1 is a partition. Give the whole card, e.g. /dev/sdb or /dev/mmcblk0 (not /dev/sdb1 or /dev/mmcblk0p1)." ;;
+        *) die "$1 is a '$t' device, not a whole disk" ;;
+    esac
+    local ss
+    ss=$(blockdev --getss "$dev")
+    ((ss == SS)) || die "$dev has $ss-byte sectors; only 512-byte sectors are supported"
+    echo "$dev"
+}
+
+describe_disk() {
+    lsblk -o NAME,SIZE,TYPE,TRAN,RM,MODEL,LABEL,FSTYPE,MOUNTPOINT -- "$1" >&2 || true
+}
+
+# ------------------------------------------------------- partition table --
+PT_TYPE="" PT_ID=""
+P_NR=() P_START=() P_SIZE=() P_TYPE=() P_UUID=()
+LAST=-1                     # index (in the arrays) of the partition that ends last
+
+read_ptable() { # disk or image file
+    local dev=$1 nr start size type uuid i
+    PT_TYPE=$(blkid -p -o value -s PTTYPE -- "$dev" 2>/dev/null || true)
+    PT_ID=$(blkid -p -o value -s PTUUID -- "$dev" 2>/dev/null || true)
+    [[ $PT_TYPE == dos || $PT_TYPE == gpt ]] ||
+        die "$dev: no MBR (dos) or GPT partition table found (found: '${PT_TYPE:-nothing}')"
+    P_NR=() P_START=() P_SIZE=() P_TYPE=() P_UUID=()
+    while read -r nr start size type uuid; do
+        [[ $nr =~ ^[0-9]+$ && $start =~ ^[0-9]+$ && $size =~ ^[0-9]+$ ]] || continue
+        P_NR+=("$nr") P_START+=("$start") P_SIZE+=("$size") P_TYPE+=("$type") P_UUID+=("$uuid")
+    done < <(partx -g -o NR,START,SECTORS,TYPE,UUID --show -- "$dev" 2>/dev/null | sort -k2,2n)
+    ((${#P_NR[@]} > 0)) || die "$dev: the partition table has no partitions"
+    for i in "${!P_NR[@]}"; do
+        if [[ $PT_TYPE == dos ]]; then
+            case ${P_TYPE[i],,} in 0x5 | 0xf | 0x85 | 0x05 | 0x0f)
+                die "$dev uses extended/logical partitions (e.g. a NOOBS/PINN card). That layout is not supported." ;;
+            esac
+            ((P_NR[i] <= 4)) || die "$dev has logical partitions (NOOBS/PINN style); not supported"
+        fi
+        ((P_SIZE[i] > 0)) || die "$dev: partition ${P_NR[i]} has size 0"
+        if ((i > 0)); then
+            ((P_START[i] >= P_START[i - 1] + P_SIZE[i - 1])) ||
+                die "$dev: partitions ${P_NR[i - 1]} and ${P_NR[i]} overlap"
+        fi
+    done
+    LAST=$((${#P_NR[@]} - 1))
+    PT_END=$((P_START[LAST] + P_SIZE[LAST]))      # first sector after the last partition
+}
+
+print_ptable() {
+    local i
+    info "partition table: $PT_TYPE (disk id ${PT_ID:-?})"
+    for i in "${!P_NR[@]}"; do
+        info "$(printf 'partition %s: start %10s  size %10s sectors (%s)  type %s' \
+            "${P_NR[i]}" "${P_START[i]}" "${P_SIZE[i]}" "$(hsize $((P_SIZE[i] * SS)))" "${P_TYPE[i]}")"
+    done
+}
+
+# Size in bytes of a regular file or block device
+dev_size() {
+    if [[ -b $1 ]]; then blockdev --getsize64 "$1"; else stat -c %s -- "$1"; fi
+}
+
+# ------------------------------------------------------------------- ext --
+EXT_BS=0 EXT_BLOCKS=0 EXT_FREE=0 EXT_FEATURES="" EXT_STATE="" EXT_UUID=""
+ext_info() {
+    local out
+    out=$(dumpe2fs -h -- "$1" 2>/dev/null) || return 1
+    EXT_BS=$(awk -F': *' '/^Block size:/{print $2; exit}' <<<"$out")
+    EXT_BLOCKS=$(awk -F': *' '/^Block count:/{print $2; exit}' <<<"$out")
+    EXT_FREE=$(awk -F': *' '/^Free blocks:/{print $2; exit}' <<<"$out")
+    EXT_FEATURES=$(sed -n 's/^Filesystem features: *//p' <<<"$out")
+    EXT_STATE=$(sed -n 's/^Filesystem state: *//p' <<<"$out")
+    EXT_UUID=$(sed -n 's/^Filesystem UUID: *//p' <<<"$out")
+    [[ $EXT_BS =~ ^[0-9]+$ && $EXT_BLOCKS =~ ^[0-9]+$ && $EXT_FREE =~ ^[0-9]+$ ]]
+}
+
+check_ext_supported() { # dev label
+    local v
+    ext_info "$1" || die "cannot read the ext filesystem on $1 ($2)"
+    v=$(e2fs_version)
+    if [[ " $EXT_FEATURES " == *" FEATURE_"* ]]; then
+        die "$1 uses ext4 features this computer's e2fsprogs ($v) does not know: $EXT_FEATURES
+   Update e2fsprogs, or run $PROG on a newer system (e.g. on the Pi itself)."
+    fi
+    if [[ " $EXT_FEATURES " == *" orphan_file "* ]] && ! version_ge "$v" 1.47.0; then
+        die "$1 uses the ext4 'orphan_file' feature, which needs e2fsprogs 1.47 or newer (you have $v).
+   Run $PROG on a newer system (e.g. on the Pi itself, or Linux Mint 22 or newer)."
+    fi
+}
+
+# e2fsck that may repair (only ever used on the IMAGE, never on the card)
+fsck_ext_fix() { # dev label
+    local rc=0 log=$WORKDIR/fsck.log
+    e2fsck -fy -- "$1" >"$log" 2>&1 || rc=$?
+    case $rc in
+        0) ok "$2: filesystem check clean" ;;
+        1 | 2)
+            warn "$2: the filesystem check found and fixed problems in the IMAGE copy (the card itself was not changed).
+   This usually means the card was not shut down cleanly (journal replayed) or had small errors. Details:"
+            sed -n '1,40p' "$log" | sed 's/^/      /' >&2
+            ;;
+        *)
+            sed 's/^/      /' "$log" >&2
+            die "$2: e2fsck failed (exit $rc)"
+            ;;
+    esac
+}
+
+# read-only fsck, must be clean
+fsck_ext_check() { # dev label
+    local rc=0 log=$WORKDIR/fsck.log
+    e2fsck -fn -- "$1" >"$log" 2>&1 || rc=$?
+    if ((rc == 0)); then
+        ok "$2: ext filesystem check clean ($(tail -n1 "$log" | sed 's/^[^:]*: //'))"
+        return 0
+    fi
+    sed 's/^/      /' "$log" >&2
+    return 1
+}
+
+fsck_vfat_check() { # dev label  (read-only, never fails the run)
+    command -v fsck.fat >/dev/null 2>&1 || command -v fsck.vfat >/dev/null 2>&1 || {
+        info "$2: FAT check skipped (dosfstools not installed)"
+        return 0
+    }
+    local tool=fsck.fat rc=0 out
+    command -v fsck.fat >/dev/null 2>&1 || tool=fsck.vfat
+    out=$("$tool" -n -- "$1" 2>&1) || rc=$?
+    if ((rc == 0)); then
+        ok "$2: FAT filesystem check clean"
+    else
+        warn "$2: the FAT check reported something. The boot partition is an exact copy of the card's, so the card has
+   the same. \"Dirty bit is set\" just means the Pi was switched off without a clean shutdown; it boots fine:"
+        sed -n '1,15p' <<<"$out" | sed 's/^/      /' >&2
+    fi
+}
+
+# --------------------------------------------------------------- copying --
+DD_B=""
+detect_dd() {
+    if dd if=/dev/zero of=/dev/null bs=4096 count=8B skip=0B status=none 2>/dev/null; then DD_B=1; else DD_B=0; fi
+}
+
+# copy LEN bytes from SRC at SRC_OFF to DST at DST_OFF (zero blocks become holes)
+dd_copy() {
+    local src=$1 soff=$2 dst=$3 doff=$4 len=$5 st=none
+    ((len > 64 * MiB)) && [[ -t 2 ]] && st=progress
+    if ((DD_B)); then
+        dd if="$src" of="$dst" bs=4M iflag=fullblock skip="${soff}B" count="${len}B" \
+            seek="${doff}B" conv=notrunc,sparse status=$st
+    else
+        dd if="$src" of="$dst" bs=4M iflag=fullblock,skip_bytes,count_bytes skip="$soff" count="$len" \
+            oflag=seek_bytes seek="$doff" conv=notrunc,sparse status=$st
+    fi
+}
+
+# sha256 of the first LEN bytes of a file/device
+sha_prefix() {
+    local st=none
+    ((${2} > 256 * MiB)) && [[ -t 2 ]] && st=progress
+    if ((DD_B)); then
+        dd if="$1" bs=4M iflag=fullblock count="${2}B" status=$st | sha256sum | awk '{print $1}'
+    else
+        dd if="$1" bs=4M iflag=fullblock,count_bytes count="$2" status=$st | sha256sum | awk '{print $1}'
+    fi
+}
+
+# ---------------------------------------------------- boot config checks --
+# Checks that cmdline.txt root= and /etc/fstab refer to partitions that exist
+# (by PARTUUID / UUID / LABEL / mmcblk0pN). Returns 1 on a mismatch.
+check_boot_config() { # disk (loop or card)
+    local disk=$1 i pd fs nr bad=0 mnt cmdline="" fstab=""
+    local -A partuuid=() fsuuid=() label=() ptype=()
+    local bootdir="" rootdir=""
+    for nr in $(partx -g -o NR --show -- "$disk" | awk '{print $1}'); do
+        pd=$(part_dev "$disk" "$nr") || continue
+        fs=$(fs_type "$pd")
+        ptype[$nr]=$fs
+        partuuid[$nr]=$(blkid -p -o value -s PART_ENTRY_UUID -- "$pd" 2>/dev/null || true)
+        fsuuid[$nr]=$(blkid -p -o value -s UUID -- "$pd" 2>/dev/null || true)
+        label[$nr]=$(blkid -p -o value -s LABEL -- "$pd" 2>/dev/null || true)
+        mnt=$WORKDIR/bootcheck-$nr
+        if [[ $fs == vfat && -z $bootdir ]]; then
+            if ! mount_ro "$pd" "$mnt" vfat; then
+                warn "partition $nr could not be opened, so cmdline.txt was not checked"
+            elif [[ -f $mnt/cmdline.txt ]]; then
+                bootdir=$mnt; cmdline=$(<"$mnt/cmdline.txt")
+            else
+                umount_dir "$mnt"
+            fi
+        elif is_ext "$fs" && [[ -z $rootdir ]]; then
+            if ! mount_ro "$pd" "$mnt" "$fs"; then
+                warn "partition $nr could not be opened, so its /etc/fstab was not checked"
+            elif [[ -f $mnt/etc/fstab ]]; then
+                rootdir=$mnt; fstab=$(<"$mnt/etc/fstab")
+            else
+                umount_dir "$mnt"
+            fi
+        fi
+    done
+    [[ -n $bootdir ]] && umount_dir "$bootdir"
+    [[ -n $rootdir ]] && umount_dir "$rootdir"
+
+    resolve_ref() { # reference -> partition number, or empty
+        local ref=$1 n v
+        case $ref in
+            PARTUUID=*) v=${ref#PARTUUID=}; v=${v,,}
+                for n in "${!partuuid[@]}"; do [[ ${partuuid[$n],,} == "$v" ]] && { echo "$n"; return; }; done ;;
+            UUID=*) v=${ref#UUID=}; v=${v,,}
+                for n in "${!fsuuid[@]}"; do [[ ${fsuuid[$n],,} == "$v" ]] && { echo "$n"; return; }; done ;;
+            LABEL=*) v=${ref#LABEL=}
+                for n in "${!label[@]}"; do [[ ${label[$n]} == "$v" ]] && { echo "$n"; return; }; done ;;
+            /dev/mmcblk[0-9]p[0-9]* | /dev/sd[a-z][0-9]* | /dev/nvme[0-9]n[0-9]p[0-9]*)
+                n=${ref##*[!0-9]}
+                [[ -n ${ptype[$n]+x} ]] && echo "$n" ;;
+        esac
+        return 0
+    }
+
+    if [[ -z $cmdline ]]; then
+        info "no Raspberry Pi cmdline.txt found on a FAT partition (not a Raspberry Pi OS card?) - boot check skipped"
+    else
+        local root
+        root=$(grep -o 'root=[^ ]*' <<<"$cmdline" | head -n1 | cut -d= -f2-) || true
+        if [[ -z $root ]]; then
+            info "cmdline.txt has no root= entry"
+        else
+            nr=$(resolve_ref "$root")
+            if [[ -n $nr ]] && is_ext "${ptype[$nr]}"; then
+                ok "cmdline.txt root=$root -> partition $nr (${ptype[$nr]})"
+            elif [[ -n $nr ]]; then
+                ok "cmdline.txt root=$root -> partition $nr (${ptype[$nr]:-unknown fs})"
+            else
+                warn "cmdline.txt root=$root does not match any partition in this image!"
+                bad=1
+            fi
+        fi
+    fi
+    if [[ -n $fstab ]]; then
+        local src mp rest
+        while read -r src mp rest; do
+            [[ -z $src || $src == \#* ]] && continue
+            case $src in
+                PARTUUID=* | UUID=* | LABEL=* | /dev/mmcblk* | /dev/sd[a-z][0-9]* | /dev/nvme*)
+                    nr=$(resolve_ref "$src")
+                    if [[ -n $nr ]]; then
+                        ok "fstab: $mp <- $src (partition $nr)"
+                    else
+                        warn "fstab: $mp <- $src does not match any partition in this image!"
+                        bad=1
+                    fi
+                    ;;
+            esac
+        done <<<"$fstab"
+    fi
+    unset -f resolve_ref
+    return $bad
+}
+
+# --------------------------------------------------- file-by-file compare --
+make_manifest() { # dir outfile
+    local d=$1 o=$2
+    (
+        cd -- "$d" || exit 1
+        {
+            find . -xdev \( -type d -printf 'd %m %U:%G %T@ %p\n' \) -o \
+                \( -type l -printf 'l %U:%G %T@ %p -> %l\n' \) -o \
+                -printf '%y %m %U:%G %n %s %T@ %p\n'
+            find . -xdev \( -type b -o -type c \) -exec stat -c 'dev %F %t:%T %n' {} +
+        } | sort >"$o.meta"
+        find . -xdev -type f -print0 | xargs -0 -r sha256sum -- | sort >"$o.sha"
+        if command -v getfattr >/dev/null 2>&1; then
+            find . -xdev -print0 | sort -z | xargs -0 -r getfattr -h -d -m - -e hex -- 2>/dev/null >"$o.xattr" || true
+        fi
+        cat "$o.meta" "$o.sha" >"$o"
+        [[ -f $o.xattr ]] && cat "$o.xattr" >>"$o"
+        exit 0
+    )
+}
+
+# Compare every file (contents, size, permissions, owner, times, links, xattrs)
+# of each source partition with the same partition in the image.
+COMPARED=0
+compare_with_source() { # srcdisk image  (uses SRC_* arrays from the backup)
+    local src=$1 img=$2 i nr spd ipd fs smnt imnt existing pids rc
+    attach_loop "$img" ro
+    local lp=$LOOP_DEV
+    COMPARED=0
+    for i in "${!P_NR[@]}"; do
+        nr=${P_NR[i]}
+        fs=${SRC_FS[$nr]}
+        [[ $fs == vfat ]] || is_ext "$fs" || continue
+        if [[ ${SRC_SKIPCMP[$nr]:-} ]]; then
+            warn "partition $nr: file compare skipped (${SRC_SKIPCMP[$nr]})"
+            continue
+        fi
+        spd=${SRC_PDEV[$nr]}
+        ipd=$(part_dev "$lp" "$nr") || die "partition $nr missing in image"
+        smnt=$WORKDIR/cmp-src-$nr imnt=$WORKDIR/cmp-img-$nr
+        existing=$(findmnt -rn -o TARGET -S "$spd" 2>/dev/null | head -n1 || true)
+        if [[ -n $existing ]]; then
+            smnt=$(printf '%b' "$existing")
+        else
+            mount_ro "$spd" "$smnt" "$fs" || die "could not mount source partition $spd read-only for comparing"
+        fi
+        mount_ro "$ipd" "$imnt" "$fs" || die "could not mount image partition $nr read-only for comparing"
+        info "partition $nr ($fs): comparing every file on the card with the image..."
+        make_manifest "$smnt" "$WORKDIR/m-src-$nr" & pids=$!
+        rc=0
+        make_manifest "$imnt" "$WORKDIR/m-img-$nr" || rc=1
+        wait "$pids" || rc=1
+        ((rc == 0)) || die "could not read all files for comparing (partition $nr)"
+        [[ -z $existing ]] && umount_dir "$smnt"
+        umount_dir "$imnt"
+        if cmp -s "$WORKDIR/m-src-$nr" "$WORKDIR/m-img-$nr"; then
+            ok "partition $nr: $(wc -l <"$WORKDIR/m-src-$nr.meta") entries, $(wc -l <"$WORKDIR/m-src-$nr.sha") files - contents, sizes, permissions, owners, timestamps$([[ -f $WORKDIR/m-src-$nr.xattr ]] && echo ", xattrs") identical"
+            COMPARED=$((COMPARED + 1))
+        else
+            echo "Differences (< card, > image):" >&2
+            diff "$WORKDIR/m-src-$nr" "$WORKDIR/m-img-$nr" | head -n 40 >&2 || true
+            die "VERIFY FAILED: partition $nr in the image does not match the card"
+        fi
+    done
+    detach_loop "$lp"
+}
+
+# Move the backup GPT header/table to the (new) end of an image or card and
+# check the result. (It is expected to be missing/misplaced before this.)
+relocate_backup_gpt() {
+    sgdisk -e -- "$1" >/dev/null 2>&1 || return 1
+    grep -q "No problems found" <<<"$(sgdisk -v -- "$1" 2>&1)" || { sgdisk -v -- "$1" >&2; return 1; }
+}
+
+need_sgdisk_for_gpt() {
+    [[ $PT_TYPE != gpt ]] || command -v sgdisk >/dev/null 2>&1 ||
+        die "this card/image uses a GPT partition table; that needs sgdisk: sudo apt install gdisk"
+}
+
+# Make the kernel re-read DISK's partition table and wait for the partitions.
+reread_partitions() {
+    blockdev --rereadpt "$1" >/dev/null 2>&1 || partx -u -- "$1" >/dev/null 2>&1 || true
+    settle
+    wait_partitions "$1"
+}
+
+# ---------------------------------------------------------------- shrink --
+# When resize2fs moves inodes it rewrites the directory entries pointing at
+# them and sets those directories' modification time to "now". We record all
+# directory mtimes before shrinking and put the original ones back afterwards,
+# so the image stays identical to the card file-by-file.
+save_dir_mtimes() { # dev fstype outfile
+    local mnt=$WORKDIR/mtimes
+    mount_ro "$1" "$mnt" "$2" || return 1
+    (cd -- "$mnt" && find . -xdev -type d -printf '%p\0%T@\0') >"$3" || { umount_dir "$mnt"; return 1; }
+    umount_dir "$mnt"
+}
+
+FIXED_COUNT=0
+restore_dir_mtimes() { # dev savedfile -> sets FIXED_COUNT (must not run in a subshell: it mounts)
+    local mnt=$WORKDIR/mtimes p t n=0
+    FIXED_COUNT=0
+    local -A cur=()
+    mkdir -p -- "$mnt"
+    mount -t ext4 -o noatime -- "$1" "$mnt" || return 1
+    MOUNTS+=("$mnt")
+    while IFS= read -r -d '' p && IFS= read -r -d '' t; do
+        cur[$p]=$t
+    done < <(cd -- "$mnt" && find . -xdev -type d -printf '%p\0%T@\0')
+    while IFS= read -r -d '' p && IFS= read -r -d '' t; do
+        if [[ -n ${cur[$p]+x} && ${cur[$p]} != "$t" ]]; then
+            touch -m -d "@$t" -- "$mnt/$p" || { umount_dir "$mnt"; return 1; }
+            n=$((n + 1))
+        fi
+    done <"$2"
+    umount_dir "$mnt"
+    FIXED_COUNT=$n
+}
+
+# Check (and repair if needed) every ext filesystem of a raw image, then shrink
+# the last partition's filesystem to minimum + EXTRA, shrink the partition to
+# match and cut the file. Works only on IMAGE FILES.
+SHRUNK_INFO=""
+shrink_image() { # image do_shrink(0/1)
+    local img=$1 do_shrink=$2 i nr pd fs lp min target cur bs align newsec newend fsz
+    read_ptable "$img"
+    need_sgdisk_for_gpt
+    fsz=$(stat -c %s -- "$img")
+    ((fsz >= PT_END * SS)) || die "$img is shorter than its partition table says (truncated image?)"
+    attach_loop "$img" rw
+    lp=$LOOP_DEV
+    for i in "${!P_NR[@]}"; do
+        nr=${P_NR[i]}
+        pd=$(part_dev "$lp" "$nr") || die "partition $nr of the image not found"
+        fs=$(fs_type "$pd")
+        if is_ext "$fs"; then
+            check_ext_supported "$pd" "image partition $nr"
+            fsck_ext_fix "$pd" "image partition $nr ($fs)"
+        elif [[ $fs == vfat ]]; then
+            :   # FAT is checked (read-only) in the verify step; it is never modified
+        else
+            info "image partition $nr: ${fs:-unknown} - left as is"
+        fi
+    done
+    nr=${P_NR[LAST]}
+    pd=$(part_dev "$lp" "$nr")
+    fs=$(fs_type "$pd")
+    SHRUNK_INFO=""
+    newsec=${P_SIZE[LAST]}
+    if ((do_shrink)) && is_ext "$fs"; then
+        ext_info "$pd" || die "cannot read filesystem on image partition $nr"
+        bs=$EXT_BS cur=$EXT_BLOCKS
+        min=$(resize2fs -P -- "$pd" 2>/dev/null | awk -F': *' '/[Mm]inimum size/{print $2; exit}')
+        [[ $min =~ ^[0-9]+$ ]] || die "resize2fs could not estimate the minimum size of partition $nr"
+        align=$((MiB / bs))
+        ((align >= 1)) || align=1
+        target=$((min + (EXTRA + bs - 1) / bs))
+        target=$(((target + align - 1) / align * align))
+        if ((target < cur)); then
+            info "partition $nr: shrinking filesystem from $(hsize $((cur * bs))) to $(hsize $((target * bs))) (minimum $(hsize $((min * bs))) + $(hsize "$EXTRA") extra)"
+            local mt_saved=1
+            save_dir_mtimes "$pd" "$fs" "$WORKDIR/dir-mtimes" || mt_saved=0
+            resize2fs -p -- "$pd" "$target" >"$WORKDIR/resize.log" 2>&1 || {
+                sed 's/^/      /' "$WORKDIR/resize.log" >&2
+                die "resize2fs failed on the image (the card was not touched)"
+            }
+            fsck_ext_check "$pd" "image partition $nr after shrinking" || die "filesystem not clean after shrinking"
+            if ((mt_saved)) && restore_dir_mtimes "$pd" "$WORKDIR/dir-mtimes"; then
+                ((FIXED_COUNT == 0)) || info "partition $nr: put back the original modification time of $FIXED_COUNT director$( ((FIXED_COUNT == 1)) && echo y || echo ies) touched by resize2fs"
+                fsck_ext_check "$pd" "image partition $nr" || die "filesystem not clean after restoring directory times"
+            else
+                warn "partition $nr: could not restore directory modification times after shrinking (cosmetic: some directories will show today's date)"
+            fi
+            cur=$target
+            SHRUNK_INFO="root filesystem shrunk to $(hsize $((target * bs)))"
+        else
+            info "partition $nr: filesystem is already small ($(hsize $((cur * bs)))) - not shrinking it"
+        fi
+        newsec=$((cur * bs / SS))
+        ((newsec <= P_SIZE[LAST])) || die "internal error: filesystem larger than its partition"
+    elif ((do_shrink)); then
+        warn "the last partition (partition $nr) is '${fs:-unknown}', not ext2/3/4 - the image cannot be shrunk"
+    fi
+    detach_loop "$lp"
+
+    if ((newsec < P_SIZE[LAST])); then
+        info "partition $nr: setting partition size to $newsec sectors ($(hsize $((newsec * SS))))"
+        printf 'start=%s, size=%s\n' "${P_START[LAST]}" "$newsec" |
+            sfdisk -q --no-reread --no-tell-kernel --wipe never --wipe-partitions never -N "$nr" -- "$img" >/dev/null ||
+            die "sfdisk could not resize partition $nr in the image"
+    fi
+    newend=$((P_START[LAST] + newsec))
+    if [[ $PT_TYPE == gpt ]]; then
+        truncate -s $(((newend + 2048) * SS)) -- "$img"
+        relocate_backup_gpt "$img" || die "could not write the backup GPT at the end of the image"
+    else
+        truncate -s $((newend * SS)) -- "$img"
+    fi
+    # re-read and sanity-check what we wrote
+    local old_id=$PT_ID old_start=${P_START[LAST]} old_type=${P_TYPE[LAST]}
+    read_ptable "$img"
+    [[ $PT_ID == "$old_id" ]] || die "internal error: disk id changed ($old_id -> $PT_ID)"
+    [[ ${P_START[LAST]} == "$old_start" && ${P_TYPE[LAST]} == "$old_type" && ${P_SIZE[LAST]} == "$newsec" ]] ||
+        die "internal error: partition table not as expected after shrinking"
+}
+
+# ------------------------------------------------------------ autoexpand --
+FIRSTBOOT_SCRIPT='#!/bin/sh
+# Installed by sdimager --autoexpand. Runs at boot until it has succeeded once:
+# grows the root partition and then the root filesystem to fill the SD card,
+# then removes itself. If a step fails it logs why and tries again next boot.
+TAG=sdimager-expand
+log() { echo "$TAG: $*"; command -v logger >/dev/null 2>&1 && logger -t "$TAG" -- "$*"; return 0; }
+remove_self() {
+    [ -n "${SDIMAGER_EXPAND_TEST:-}" ] && return 0
+    systemctl disable sdimager-expand.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/multi-user.target.wants/sdimager-expand.service \
+          /etc/systemd/system/sdimager-expand.service /usr/local/sbin/sdimager-expand
+    systemctl daemon-reload >/dev/null 2>&1
+    return 0
+}
+expand() {
+    ROOT=${SDIMAGER_EXPAND_ROOT:-/}
+    majmin=$(findmnt -rn -o MAJ:MIN --mountpoint "$ROOT" | head -n1)
+    [ -n "$majmin" ] && [ -e "/sys/dev/block/$majmin" ] || { log "cannot find the root device"; return 1; }
+    part=$(basename "$(readlink -f "/sys/dev/block/$majmin")")
+    [ -r "/sys/class/block/$part/partition" ] || { log "root ($part) is not a partition - nothing to do"; return 0; }
+    nr=$(cat "/sys/class/block/$part/partition")
+    disk=$(basename "$(readlink -f "/sys/class/block/$part/..")")
+    start=$(cat "/sys/class/block/$part/start")
+    size=$(cat "/sys/class/block/$part/size")
+    total=$(cat "/sys/class/block/$disk/size")
+    for p in /sys/class/block/"$disk"/"$disk"*; do
+        [ -r "$p/start" ] || continue
+        if [ "$(cat "$p/start")" -gt "$start" ]; then log "root is not the last partition - not expanding"; return 0; fi
+    done
+    pttype=$(blkid -p -o value -s PTTYPE "/dev/$disk" 2>/dev/null)
+    limit=$total
+    if [ "$pttype" = gpt ]; then
+        command -v sgdisk >/dev/null 2>&1 || { log "GPT card but sgdisk (gdisk) is not installed - not expanding"; return 0; }
+        limit=$((total - 34))
+    fi
+    end=$((limit / 2048 * 2048))
+    newsize=$((end - start))
+    # 1) grow the partition (if there is more than 16 MiB to gain)
+    if [ "$newsize" -gt $((size + 32768)) ]; then
+        log "growing partition /dev/$part from $size to $newsize sectors"
+        if [ "$pttype" = gpt ]; then
+            sgdisk -e "/dev/$disk" >/dev/null 2>&1 || { log "sgdisk -e failed"; return 1; }
+        fi
+        if command -v sfdisk >/dev/null 2>&1; then
+            echo "start=$start, size=$newsize" | sfdisk -q --no-reread --no-tell-kernel --force \
+                --wipe never --wipe-partitions never -N "$nr" "/dev/$disk" || { log "sfdisk failed"; return 1; }
+        elif command -v parted >/dev/null 2>&1; then
+            parted -s "/dev/$disk" unit s resizepart "$nr" "$((end - 1))" || { log "parted failed"; return 1; }
+        else
+            log "neither sfdisk nor parted is installed - cannot expand"; return 0
+        fi
+        partx -u -n "$nr" "/dev/$disk" || { log "partx could not update the kernel partition size"; return 1; }
+        [ "$(cat "/sys/class/block/$part/size")" = "$newsize" ] || { log "kernel did not pick up the new partition size"; return 1; }
+    fi
+    # 2) grow the filesystem if it is smaller than its partition
+    psize=$(($(cat "/sys/class/block/$part/size") * 512))
+    bc=$(dumpe2fs -h "/dev/$part" 2>/dev/null | sed -n "s/^Block count: *//p")
+    bs=$(dumpe2fs -h "/dev/$part" 2>/dev/null | sed -n "s/^Block size: *//p")
+    [ -n "$bc" ] && [ -n "$bs" ] || { log "cannot read the root filesystem size"; return 1; }
+    if [ $((bc * bs + 67108864)) -lt "$psize" ]; then
+        log "growing the root filesystem to fill its partition"
+        resize2fs "/dev/$part" || { log "resize2fs failed"; return 1; }
+        log "done: the root filesystem now fills the card"
+    else
+        log "the root filesystem already fills the card"
+    fi
+    return 0
+}
+if expand; then
+    remove_self
+    exit 0
+fi
+log "expanding did not finish - will try again at the next boot"
+exit 1
+'
+
+FIRSTBOOT_UNIT='[Unit]
+Description=Grow the root filesystem to fill the SD card (sdimager)
+After=local-fs.target
+ConditionPathExists=/usr/local/sbin/sdimager-expand
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sdimager-expand
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+'
+
+install_autoexpand() { # image
+    local img=$1 lp pd fs mnt nr
+    read_ptable "$img"
+    nr=${P_NR[LAST]}
+    attach_loop "$img" rw
+    lp=$LOOP_DEV
+    pd=$(part_dev "$lp" "$nr")
+    fs=$(fs_type "$pd")
+    is_ext "$fs" || die "--autoexpand: the last partition is not an ext filesystem"
+    mnt=$WORKDIR/autoexpand
+    mount_rw "$pd" "$mnt" "$fs" || die "could not mount the image root filesystem"
+    [[ -d $mnt/etc/systemd/system ]] || die "--autoexpand: the root filesystem has no /etc/systemd/system (not a systemd OS?)"
+    mkdir -p "$mnt/usr/local/sbin" "$mnt/etc/systemd/system/multi-user.target.wants"
+    printf '%s' "$FIRSTBOOT_SCRIPT" >"$mnt/usr/local/sbin/sdimager-expand"
+    chmod 0755 "$mnt/usr/local/sbin/sdimager-expand"
+    chown 0:0 "$mnt/usr/local/sbin/sdimager-expand"
+    printf '%s' "$FIRSTBOOT_UNIT" >"$mnt/etc/systemd/system/sdimager-expand.service"
+    chmod 0644 "$mnt/etc/systemd/system/sdimager-expand.service"
+    ln -sfn /etc/systemd/system/sdimager-expand.service "$mnt/etc/systemd/system/multi-user.target.wants/sdimager-expand.service"
+    umount_dir "$mnt"
+    fsck_ext_check "$pd" "image partition $nr after adding auto-expand" || die "filesystem not clean"
+    detach_loop "$lp"
+    ok "first-boot auto-expand installed (runs at boot until it has succeeded once, then removes itself)"
+}
+
+# ------------------------------------------------------------- info file --
+info_get() { # file key
+    [[ -f $1 ]] || return 0
+    sed -n "s/^$2=//p" -- "$1" | head -n1
+}
+
+compress_ext() {
+    case $1 in gz) echo gz ;; xz) echo xz ;; zstd | zst) echo zst ;; *) return 1 ;; esac
+}
+
+detect_compression() { # file -> raw|gz|xz|zst
+    local magic
+    magic=$(head -c 6 -- "$1" | od -An -tx1 | tr -d ' \n')
+    case $magic in
+        1f8b*) echo gz ;;
+        fd377a585a00*) echo xz ;;
+        28b52ffd*) echo zst ;;
+        *) echo raw ;;
+    esac
+}
+
+decompress_cmd() { # type file -> prints nothing, sets DECOMP array
+    case $1 in
+        raw) DECOMP=(cat -- "$2") ;;
+        gz) if command -v pigz >/dev/null 2>&1; then DECOMP=(pigz -dc -- "$2"); else DECOMP=(gzip -dc -- "$2"); fi ;;
+        xz) DECOMP=(xz -dc -- "$2") ;;
+        zst) DECOMP=(zstd -dcq -- "$2") ;;
+    esac
+    command -v "${DECOMP[0]}" >/dev/null 2>&1 || die "${DECOMP[0]} is needed to read $2"
+}
+
+info_file_for() { # image path -> path of its .info file
+    local p=$1
+    case $p in *.gz | *.xz | *.zst | *.zstd) p=${p%.*} ;; esac
+    echo "$p.info"
+}
+
+uncompressed_size() { # type file infofile
+    local s=""
+    case $1 in
+        raw) s=$(stat -c %s -- "$2") ;;
+        xz) s=$(xz --robot -l -- "$2" 2>/dev/null | awk '$1=="totals"{print $5}') ;;
+        zst) s=$(zstd -lv -- "$2" 2>/dev/null | sed -n 's/.*Decompressed Size:.*(\([0-9]*\) B).*/\1/p' | head -n1) ;;
+    esac
+    [[ $s =~ ^[0-9]+$ ]] || s=$(info_get "$3" image_size_bytes)
+    if ! [[ $s =~ ^[0-9]+$ ]]; then
+        info "working out the uncompressed size (reads the whole file once)..." >&2
+        decompress_cmd "$1" "$2"
+        s=$("${DECOMP[@]}" | wc -c)
+    fi
+    echo "$s"
+}
+
+chown_to_user() {
+    [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]] && chown "$SUDO_UID:$SUDO_GID" -- "$@" 2>/dev/null
+    return 0
+}
+
+# ================================================================ backup ==
+declare -A SRC_FS=() SRC_PDEV=() SRC_SKIPCMP=() SRC_PARTUUID=() SRC_UUID=() SRC_LABEL=()
+
+cmd_backup() {
+    ((${#POS[@]} == 2)) || die "usage: $PROG backup CARD IMAGE.img [options]   (e.g. sudo $PROG backup /dev/sdb pi.img)"
+    require_root backup
+    check_deps "${CORE_DEPS[@]}" "${EXT_DEPS[@]}"
+    detect_dd
+    make_workdir
+    local srcarg=${POS[0]} out
+    out=$(readlink -m -- "${POS[1]}")
+    local outdir=${out%/*}
+    [[ -d $outdir ]] || die "folder $outdir does not exist"
+    case $out in *.gz | *.xz | *.zst) die "give the name of the .img; use --compress to compress it" ;; esac
+    if [[ -n $COMPRESS ]]; then compress_ext "$COMPRESS" >/dev/null || die "--compress must be gz, xz or zstd"; fi
+    local final=$out
+    [[ -n $COMPRESS ]] && final=$out.$(compress_ext "$COMPRESS")
+    for f in "$out" "$final" "$out.info"; do
+        if [[ -e $f ]]; then ((OVERWRITE)) || die "$f already exists (use --overwrite to replace it)"; fi
+    done
+
+    local src live=0 srcfile=0
+    if [[ -f $srcarg ]]; then
+        # an existing image file as the source (e.g. an old full-size backup)
+        srcfile=1
+        attach_loop "$(readlink -f -- "$srcarg")" ro
+        src=$LOOP_DEV
+        info "source is an image file, attached read-only as $src"
+    else
+        src=$(whole_disk "$srcarg")
+    fi
+
+    step "Source: $src"
+    ((srcfile)) || describe_disk "$src"
+    local outdisk
+    outdisk=$(disk_of_path "$outdir")
+    if [[ -n $outdisk ]] && grep -qxF -- "$src" <<<"$outdisk"; then
+        die "the image would be written onto the card you are backing up ($src). Save it on another disk."
+    fi
+    check_not_busy "$src"
+    read_ptable "$src"
+    need_sgdisk_for_gpt
+    print_ptable
+    local devsize
+    devsize=$(dev_size "$src")
+    ((devsize >= PT_END * SS)) || die "$src is smaller than its partition table says - is the card damaged / a fake-capacity card?"
+
+    # ---- mounted partitions?
+    if ((!srcfile)); then
+        if is_system_disk "$src"; then
+            ((ALLOW_MOUNTED)) || die "$src is the disk this computer is running from.
+   Best: put the card in a USB reader on another Linux computer and back it up there.
+   To back up the running system anyway (files changing during the copy may end up
+   inconsistent in the image), add --allow-mounted."
+            live=1
+            warn "LIVE backup of the running system: files written during the copy may be inconsistent in the image."
+        fi
+        ((live)) || block_automount "$src"
+        local mounts
+        mounts=$(list_mounts "$src")
+        if [[ -n $mounts && $live == 0 ]]; then
+            info "These partitions of $src are mounted:"
+            sed 's/^/      /' <<<"$mounts" >&2
+            if confirm "Unmount them now (recommended)?"; then
+                unmount_disk "$src"
+                ok "unmounted"
+            elif mounts_have_rw "$mounts"; then
+                die "a partition is mounted read-write - its contents could change during the copy. Unmount it first."
+            else
+                info "they are read-only, continuing"
+            fi
+        fi
+    fi
+
+    # ---- look at each partition
+    step "Checking filesystems on the card"
+    local i nr pd fs est=$((P_START[0] * SS)) used lastused=0 rwmounted
+    for i in "${!P_NR[@]}"; do
+        nr=${P_NR[i]}
+        pd=$(part_dev "$src" "$nr") || {
+            wait_partitions "$src"
+            pd=$(part_dev "$src" "$nr") || die "partition $nr of $src has no device node"
+        }
+        fs=$(fs_type "$pd")
+        SRC_FS[$nr]=$fs SRC_PDEV[$nr]=$pd
+        SRC_PARTUUID[$nr]=$(blkid -p -o value -s PART_ENTRY_UUID -- "$pd" 2>/dev/null || true)
+        SRC_UUID[$nr]=$(blkid -p -o value -s UUID -- "$pd" 2>/dev/null || true)
+        SRC_LABEL[$nr]=$(blkid -p -o value -s LABEL -- "$pd" 2>/dev/null || true)
+        rwmounted=0
+        if grep -qE '(^|,)rw(,|$)' <<<"$(findmnt -rn -o OPTIONS -S "$pd" 2>/dev/null || true)"; then rwmounted=1; fi
+        ((rwmounted)) && SRC_SKIPCMP[$nr]="mounted read-write while copying"
+        if ((i > 0)); then est=$((est + (P_START[i] - P_START[i - 1] - P_SIZE[i - 1]) * SS)); fi
+        if is_ext "$fs"; then
+            check_ext_supported "$pd" "partition $nr"
+            used=$(((EXT_BLOCKS - EXT_FREE) * EXT_BS))
+            ((EXT_BLOCKS * EXT_BS <= P_SIZE[i] * SS)) || die "partition $nr: filesystem is bigger than its partition (damaged?)"
+            if [[ " $EXT_FEATURES " == *" needs_recovery "* ]] && ((!rwmounted)); then
+                warn "partition $nr was not cleanly unmounted (card removed without shutdown?). The image copy will be
+   repaired by replaying its journal; the card itself is not touched. File compare is skipped for it."
+                SRC_SKIPCMP[$nr]="card was not cleanly unmounted - journal replayed in the image only"
+            fi
+            [[ $EXT_STATE == clean* ]] || warn "partition $nr: filesystem state is '$EXT_STATE'"
+            info "partition $nr: $fs '${SRC_LABEL[$nr]}' $(hsize $((EXT_BLOCKS * EXT_BS))), used $(hsize "$used") -> only used blocks are copied"
+            est=$((est + used))
+            ((i == LAST)) && lastused=$used
+        else
+            info "partition $nr: ${fs:-unknown} '${SRC_LABEL[$nr]}' $(hsize $((P_SIZE[i] * SS))) -> copied in full"
+            est=$((est + P_SIZE[i] * SS))
+        fi
+    done
+
+    # ---- destination checks
+    step "Checking the destination folder $outdir"
+    local dfs avail
+    dfs=$(stat -f -c %T -- "$outdir")
+    case $dfs in
+        msdos | vfat | fat | exfat)
+            die "$outdir is on a $dfs filesystem, which can't hold sparse/large image files. Use an ext4 (or NTFS) disk." ;;
+    esac
+    local t=$outdir/.sdimager-sparse-test.$$ blocks
+    PARTIAL_EXTRA+=("$t")
+    truncate -s "$GiB" -- "$t" || die "cannot create files in $outdir"
+    blocks=$(stat -c %b -- "$t")
+    rm -f -- "$t"
+    ((blocks * 512 < MiB)) || die "$outdir ($dfs) does not support sparse files. Use an ext4 (or NTFS) disk."
+    avail=$(($(stat -f -c '%a * %S' -- "$outdir")))
+    local need=$((est + EXTRA + 256 * MiB))
+    info "estimated image size: $(hsize "$est") (+ $(hsize "$EXTRA") free space in the root fs); free in $outdir: $(hsize "$avail")"
+    ((avail >= need)) || die "not enough free space in $outdir: need about $(hsize "$need"), have $(hsize "$avail")"
+    if ((NO_SHRINK == 0 && avail < need + lastused)); then
+        warn "free space is tight: shrinking can temporarily need up to $(hsize $((need + lastused))). If it runs out, the
+   backup stops with an error (the card is never affected)."
+    fi
+    if [[ -n $COMPRESS ]] && ((avail < 2 * need)); then
+        warn "compression needs room for the image and the compressed file at the same time"
+    fi
+
+    # ---- protect the card
+    if ((!srcfile)); then
+        if ((live)); then
+            warn "live backup: the card can't be set read-only while the system runs from it"
+        else
+            # last look: nothing may have been mounted read-write in the meantime
+            if mounts_have_rw "$(list_mounts "$src")"; then unmount_disk "$src"; fi
+            set_disk_readonly "$src"
+            ok "$src and its partitions are now read-only in the kernel (restored when finished)"
+        fi
+    fi
+
+    # ---- copy
+    step "Copying used data from $src to $out"
+    PARTIAL=$out.partial
+    rm -f -- "$PARTIAL"
+    local imgsize=$((PT_END * SS))
+    [[ $PT_TYPE == gpt ]] && imgsize=$(((PT_END + 2048) * SS))
+    truncate -s "$imgsize" -- "$PARTIAL" || die "cannot create $PARTIAL"
+    local pos=0 e2flags=(-ra -p)
+    ((live)) && e2flags+=(-f)
+    local t0=$SECONDS
+    for i in "${!P_NR[@]}"; do
+        nr=${P_NR[i]}
+        if ((P_START[i] > pos)); then
+            info "sectors $pos-$((P_START[i] - 1)) (partition table / boot area)"
+            dd_copy "$src" $((pos * SS)) "$PARTIAL" $((pos * SS)) $(((P_START[i] - pos) * SS))
+        fi
+        fs=${SRC_FS[$nr]}
+        if is_ext "$fs"; then
+            info "partition $nr ($fs): copying used blocks with e2image"
+            e2image "${e2flags[@]}" -O $((P_START[i] * SS)) "${SRC_PDEV[$nr]}" "$PARTIAL" ||
+                die "e2image failed copying partition $nr"
+        else
+            info "partition $nr (${fs:-unknown}): copying $(hsize $((P_SIZE[i] * SS)))"
+            dd_copy "${SRC_PDEV[$nr]}" 0 "$PARTIAL" $((P_START[i] * SS)) $((P_SIZE[i] * SS))
+        fi
+        pos=$((P_START[i] + P_SIZE[i]))
+    done
+    # e2image cuts the file at the end of the filesystem it copied; restore the full length
+    truncate -s ">$imgsize" -- "$PARTIAL"
+    (($(stat -c %s -- "$PARTIAL") == imgsize)) || die "internal error: image has the wrong size after copying"
+    sync -- "$PARTIAL"
+    ok "copied in $((SECONDS - t0))s"
+
+    # ---- check / shrink the image
+    step "Checking$( ((NO_SHRINK)) || echo " and shrinking") the image"
+    shrink_image "$PARTIAL" $((NO_SHRINK ? 0 : 1))
+    [[ -n $SHRUNK_INFO ]] && ok "$SHRUNK_INFO"
+
+    # ---- verify the image
+    step "Verifying the image"
+    verify_image_contents "$PARTIAL" || die "VERIFY FAILED: the image did not pass its checks"
+    # same disk id / partition ids / filesystem ids / labels as the card
+    attach_loop "$PARTIAL" ro
+    local lp=$LOOP_DEV ipd bad=0
+    for nr in "${!SRC_FS[@]}"; do
+        ipd=$(part_dev "$lp" "$nr") || die "partition $nr missing from the image"
+        [[ $(blkid -p -o value -s PART_ENTRY_UUID -- "$ipd" 2>/dev/null || true) == "${SRC_PARTUUID[$nr]}" ]] || { warn "partition $nr: PARTUUID differs from the card"; bad=1; }
+        [[ $(blkid -p -o value -s UUID -- "$ipd" 2>/dev/null || true) == "${SRC_UUID[$nr]}" ]] || { warn "partition $nr: filesystem UUID differs from the card"; bad=1; }
+        [[ $(blkid -p -o value -s LABEL -- "$ipd" 2>/dev/null || true) == "${SRC_LABEL[$nr]}" ]] || { warn "partition $nr: label differs from the card"; bad=1; }
+        [[ $(fs_type "$ipd") == "${SRC_FS[$nr]}" ]] || { warn "partition $nr: filesystem type differs from the card"; bad=1; }
+    done
+    detach_loop "$lp"
+    ((bad == 0)) || die "VERIFY FAILED: partition identifiers in the image differ from the card"
+    ok "disk id, PARTUUIDs, filesystem UUIDs and labels are identical to the card"
+
+    if ((NO_COMPARE)); then
+        info "file-by-file compare skipped (--no-compare)"
+    else
+        step "Comparing every file on the card with the image (reads the card once more)"
+        compare_with_source "$src" "$PARTIAL"
+    fi
+
+    # ---- release the card as early as possible
+    restore_ro_flags
+
+    if ((AUTOEXPAND)); then
+        step "Adding first-boot auto-expand to the image"
+        install_autoexpand "$PARTIAL"
+    fi
+
+    # ---- checksum, info file, compression
+    step "Finishing"
+    local sha size
+    size=$(stat -c %s -- "$PARTIAL")
+    info "calculating SHA-256 of the image..."
+    sha=$(sha_prefix "$PARTIAL" "$size")
+    local model
+    model=$( ((srcfile)) && echo "image file $(readlink -f -- "$srcarg")" || lsblk -dno MODEL,SIZE -- "$src" 2>/dev/null | xargs)
+    {
+        echo "# sdimager image information - used by '$PROG restore' and '$PROG verify'"
+        echo "format=sdimager-1"
+        echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "sdimager_version=$VERSION"
+        echo "image_file=${out##*/}"
+        echo "image_size_bytes=$size"
+        echo "image_sha256=$sha"
+        echo "source_device=$src"
+        echo "source_description=$model"
+        echo "source_size_bytes=$devsize"
+        echo "partition_table=$PT_TYPE"
+        echo "disk_id=$PT_ID"
+        for i in "${!P_NR[@]}"; do
+            nr=${P_NR[i]}
+            echo "partition_$nr=start=${P_START[i]} sectors=${P_SIZE[i]} fs=${SRC_FS[$nr]} label=${SRC_LABEL[$nr]} partuuid=${SRC_PARTUUID[$nr]} uuid=${SRC_UUID[$nr]}"
+        done
+        echo "autoexpand=$AUTOEXPAND"
+    } >"$out.info.partial"
+    PARTIAL_EXTRA+=("$out.info.partial")
+    mv -f -- "$out.info.partial" "$out.info"
+    mv -f -- "$PARTIAL" "$out"
+    PARTIAL=""
+    chown_to_user "$out" "$out.info"
+
+    if [[ -n $COMPRESS ]]; then
+        step "Compressing ($COMPRESS)"
+        local cmd=()
+        case $COMPRESS in
+            gz) if command -v pigz >/dev/null 2>&1; then cmd=(pigz -c); else cmd=(gzip -c); fi ;;
+            xz) cmd=(xz -T0 -c) ;;
+            zstd | zst) cmd=(zstd -T0 -c -q) ;;
+        esac
+        check_deps "${cmd[0]}"
+        PARTIAL=$final.partial
+        "${cmd[@]}" <"$out" >"$PARTIAL" || die "compression failed (the uncompressed $out is kept)"
+        info "checking the compressed file decompresses to the identical image..."
+        local ct
+        ct=$(detect_compression "$PARTIAL")
+        decompress_cmd "$ct" "$PARTIAL"
+        [[ $("${DECOMP[@]}" | sha256sum | awk '{print $1}') == "$sha" ]] ||
+            die "the compressed file does not decompress to the same image (the uncompressed $out is kept)"
+        mv -f -- "$PARTIAL" "$final"
+        PARTIAL=""
+        rm -f -- "$out"
+        chown_to_user "$final"
+        ok "compressed and verified"
+    fi
+
+    step "Done"
+    info "image:      $final ($(hsize "$(stat -c %s -- "$final")"); uses $(hsize $(($(stat -c %b -- "$final") * 512))) on disk)"
+    info "info file:  $out.info"
+    info "card size:  $(hsize "$devsize")   uncompressed image size: $(hsize "$size")"
+    info "SHA-256:    $sha"
+    if ((NO_COMPARE == 0)); then info "verified:   fsck clean, IDs identical, $COMPARED partition(s) compared file-by-file with the card"; fi
+    if ((AUTOEXPAND)); then info "auto-expand: the root partition will grow to fill the card on first boot"; fi
+    summary_warnings
+    info "write it to a card with:  sudo $PROG restore '$final' /dev/sdX$( ((AUTOEXPAND)) || echo " --expand")"
+}
+
+summary_warnings() {
+    if ((${#WARNINGS[@]})); then
+        printf '\n%s%s warning(s) during this run - please read them above.%s\n' "$C_Y" "${#WARNINGS[@]}" "$C_0" >&2
+    fi
+}
+
+# Read-only checks of a raw image file: fsck every partition, boot config.
+verify_image_contents() { # image
+    local img=$1 lp nr pd fs bad=0
+    read_ptable "$img"
+    (($(stat -c %s -- "$img") >= PT_END * SS)) || { warn "$img is shorter than its partition table says (truncated?)"; return 1; }
+    print_ptable
+    attach_loop "$img" ro
+    lp=$LOOP_DEV
+    for nr in "${P_NR[@]}"; do
+        pd=$(part_dev "$lp" "$nr") || { warn "partition $nr not found"; bad=1; continue; }
+        fs=$(fs_type "$pd")
+        if is_ext "$fs"; then
+            check_ext_supported "$pd" "partition $nr"
+            fsck_ext_check "$pd" "partition $nr ($fs)" || { warn "partition $nr: filesystem check FAILED"; bad=1; }
+        elif [[ $fs == vfat ]]; then
+            fsck_vfat_check "$pd" "partition $nr (vfat)"
+        else
+            info "partition $nr: ${fs:-unknown filesystem} - not checked"
+        fi
+    done
+    check_boot_config "$lp" || bad=1
+    detach_loop "$lp"
+    return $bad
+}
+
+# =============================================================== restore ==
+cmd_restore() {
+    ((${#POS[@]} == 2)) || die "usage: $PROG restore IMAGE CARD [options]   (e.g. sudo $PROG restore pi.img /dev/sdb)"
+    require_root restore
+    check_deps "${CORE_DEPS[@]}" mkfifo tee wipefs
+    detect_dd
+    make_workdir
+    local img target
+    img=$(readlink -f -- "${POS[0]}")
+    [[ -f $img ]] || die "${POS[0]} is not a file"
+    target=$(whole_disk "${POS[1]}")
+
+    local ctype infof size isha=""
+    ctype=$(detect_compression "$img")
+    infof=$(info_file_for "$img")
+    [[ -f $infof ]] || infof=$img.info
+    isha=$(info_get "$infof" image_sha256)
+    size=$(uncompressed_size "$ctype" "$img" "$infof")
+    ((size > 0)) || die "$img is empty"
+    ((size % SS == 0)) || warn "image size is not a multiple of 512 bytes - is this really a disk image?"
+    if [[ $ctype == raw ]]; then
+        local isz
+        isz=$(info_get "$infof" image_size_bytes)
+        [[ -z $isz || $isz == "$size" ]] || die "$img is $size bytes but its .info file says $isz - the file is incomplete or not the same image"
+        read_ptable "$img"
+        need_sgdisk_for_gpt
+        ((size >= PT_END * SS)) || die "$img is shorter than its own partition table (truncated?)"
+    fi
+
+    step "Target: $target"
+    describe_disk "$target"
+    is_system_disk "$target" && die "$target is a disk this computer is running from. Refusing to overwrite it."
+    local imgdisk
+    imgdisk=$(disk_of_path "$img")
+    if [[ -n $imgdisk ]] && grep -qxF -- "$target" <<<"$imgdisk"; then die "the image file is stored on $target itself"; fi
+    check_not_busy "$target"
+    local tsize tran
+    tsize=$(blockdev --getsize64 "$target")
+    tran=$(lsblk -dno TRAN -- "$target" 2>/dev/null | xargs || true)
+    ((tsize >= size)) || die "$target ($(hsize "$tsize")) is smaller than the image ($(hsize "$size")).
+   Use a bigger card, or make the image smaller (backup with a smaller --extra)."
+    if ((!FORCE)); then
+        case $tran in sata | ata | nvme | sas)
+            die "$target is a $tran disk, not an SD card / USB reader. If you are really sure, add --force." ;;
+        esac
+        ((tsize <= 2 * 1024 * GiB)) || die "$target is $(hsize "$tsize") - bigger than any normal SD card. If you are really sure, add --force."
+    fi
+    info "image: $img ($([[ $ctype == raw ]] && echo "raw" || echo "$ctype compressed"), $(hsize "$size"))"
+    [[ -n $isha ]] && info "image info file: $infof (has checksum)" || info "no .info file with a checksum found - only the read-back is verified"
+
+    block_automount "$target"
+    local mounts
+    mounts=$(list_mounts "$target")
+    if [[ -n $mounts ]]; then
+        info "These partitions of $target are mounted:"
+        sed 's/^/      /' <<<"$mounts" >&2
+        confirm "Unmount them?" || die "cannot write to a mounted card"
+        unmount_disk "$target"
+    fi
+
+    printf '\n%s!!! ALL DATA ON %s (%s, %s%s) WILL BE ERASED !!!%s\n' "$C_R" "$target" "$(hsize "$tsize")" \
+        "$(lsblk -dno MODEL -- "$target" 2>/dev/null | xargs)" "${tran:+, $tran}" "$C_0" >&2
+    if ((!ASSUME_YES)); then
+        { : </dev/tty; } 2>/dev/null || die "cannot ask for confirmation (no terminal). Re-run with --yes if you are sure."
+        local ans
+        read -r -p "Type the device name '${target##*/}' to continue: " ans </dev/tty || die "aborted"
+        [[ $ans == "${target##*/}" || $ans == "$target" ]] || die "aborted - nothing was written"
+    fi
+
+    # last look: it may have been mounted while we waited for the answer
+    [[ -z $(list_mounts "$target") ]] || unmount_disk "$target"
+    step "Writing $(hsize "$size") to $target"
+    wipefs -a -f -q -- "$target" >/dev/null 2>&1 || true
+    decompress_cmd "$ctype" "$img"
+    local fifo=$WORKDIR/hash.fifo hpid wsha t0=$SECONDS
+    mkfifo "$fifo"
+    sha256sum <"$fifo" >"$WORKDIR/hash.out" &
+    hpid=$!
+    local st=none
+    [[ -t 2 ]] && st=progress
+    local ps=()
+    "${DECOMP[@]}" | tee "$fifo" | dd of="$target" bs=4M iflag=fullblock conv=fsync status=$st || ps=("${PIPESTATUS[@]}")
+    if ((${#ps[@]})); then
+        wait "$hpid" || true
+        if ((ps[0] != 0 && ps[2] == 0)); then
+            die "could not read/decompress the image to the end - the image file is damaged or incomplete. The card is NOT usable."
+        fi
+        die "writing to $target failed (card removed, write-protected, faulty or fake card?). The card is NOT usable."
+    fi
+    wait "$hpid"
+    wsha=$(awk '{print $1}' "$WORKDIR/hash.out")
+    sync
+    ok "written in $((SECONDS - t0))s"
+    if [[ -n $isha && $wsha != "$isha" ]]; then
+        die "the image data does not match the checksum in $infof - the image file is damaged. The card is NOT usable."
+    fi
+
+    if ((NO_VERIFY)); then
+        info "read-back verify skipped (--no-verify)"
+    else
+        step "Reading the card back and comparing"
+        blockdev --flushbufs "$target" 2>/dev/null || true
+        echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+        local rsha
+        rsha=$(sha_prefix "$target" "$size")
+        [[ $rsha == "$wsha" ]] || die "VERIFY FAILED: what was read back from $target differs from the image.
+   The card or reader is faulty (or a fake-capacity card). Do not use this card."
+        ok "read-back matches the image (SHA-256 $rsha)"
+    fi
+
+    reread_partitions "$target"
+    read_ptable "$target"
+    if [[ $PT_TYPE == gpt ]]; then
+        relocate_backup_gpt "$target" || die "could not write the backup GPT at the end of the card"
+        reread_partitions "$target"
+    fi
+
+    if ((EXPAND)); then
+        step "Growing the last partition to fill the card"
+        expand_device "$target"
+    fi
+
+    step "Checking the card"
+    [[ -z $(list_mounts "$target") ]] || unmount_disk "$target"
+    local nr pd fs bad=0
+    read_ptable "$target"
+    print_ptable
+    for nr in "${P_NR[@]}"; do
+        pd=$(part_dev "$target" "$nr") || { warn "partition $nr not visible"; bad=1; continue; }
+        fs=$(fs_type "$pd")
+        if is_ext "$fs"; then
+            fsck_ext_check "$pd" "partition $nr ($fs)" || { warn "partition $nr: filesystem check FAILED"; bad=1; }
+        elif [[ $fs == vfat ]]; then
+            fsck_vfat_check "$pd" "partition $nr (vfat)"
+        fi
+    done
+    check_boot_config "$target" || bad=1
+    ((bad == 0)) || die "the card did not pass the checks"
+    sync
+    if [[ -n $UDEV_RULE ]]; then
+        # XFCE mounts a new partition 5 seconds after it appeared: let that
+        # pass while the card is still hidden, so it stays unmounted
+        sleep 7
+        allow_automount
+    fi
+    step "Done - $target is ready. You can remove it."
+    summary_warnings
+}
+
+expand_device() { # disk: grow the last partition + its ext filesystem to the end
+    local dev=$1 nr pd fs start size total limit end newsize
+    [[ -z $(list_mounts "$dev") ]] || unmount_disk "$dev"
+    read_ptable "$dev"
+    wait_partitions "$dev"
+    nr=${P_NR[LAST]} start=${P_START[LAST]} size=${P_SIZE[LAST]}
+    pd=$(part_dev "$dev" "$nr") || die "partition $nr not found"
+    fs=$(fs_type "$pd")
+    is_ext "$fs" || { warn "last partition is '${fs:-unknown}', not ext - not expanding"; return 0; }
+    total=$(blockdev --getsz "$dev")
+    limit=$total
+    [[ $PT_TYPE == gpt ]] && limit=$((total - 34))
+    end=$((limit / 2048 * 2048))
+    newsize=$((end - start))
+    if ((newsize <= size)); then info "partition $nr already fills the card"; return 0; fi
+    info "partition $nr: $(hsize $((size * SS))) -> $(hsize $((newsize * SS)))"
+    printf 'start=%s, size=%s\n' "$start" "$newsize" |
+        sfdisk -q --no-reread --no-tell-kernel --wipe never --wipe-partitions never -N "$nr" -- "$dev" >/dev/null ||
+        die "sfdisk could not grow partition $nr"
+    reread_partitions "$dev"
+    local try ksize=""
+    for ((try = 0; try < 50; try++)); do
+        if pd=$(part_dev "$dev" "$nr") && [[ -b $pd ]]; then
+            ksize=$(<"/sys/class/block/${pd##*/}/size")
+            [[ $ksize == "$newsize" ]] && break
+        fi
+        ((try == 10)) && { partx -u -n "$nr" -- "$dev" >/dev/null 2>&1 || true; }
+        sleep 0.2
+    done
+    [[ $ksize == "$newsize" ]] || die "the kernel did not pick up the new partition size (unplug and re-insert the card, then run: sudo resize2fs $pd)"
+    [[ -z $(list_mounts "$dev") ]] || unmount_disk "$dev"
+    e2fsck -fy -- "$pd" >"$WORKDIR/fsck.log" 2>&1 || { (($? < 4)) || { cat "$WORKDIR/fsck.log" >&2; die "e2fsck failed before growing"; }; }
+    resize2fs -p -- "$pd" >"$WORKDIR/resize.log" 2>&1 || { cat "$WORKDIR/resize.log" >&2; die "resize2fs failed"; }
+    ext_info "$pd"
+    ok "partition $nr now $(hsize $((newsize * SS))), filesystem $(hsize $((EXT_BLOCKS * EXT_BS)))"
+}
+
+# ================================================================ verify ==
+cmd_verify() {
+    ((${#POS[@]} == 1 || ${#POS[@]} == 2)) || die "usage: $PROG verify IMAGE [CARD]"
+    require_root verify
+    check_deps "${CORE_DEPS[@]}" "${EXT_DEPS[@]}"
+    detect_dd
+    make_workdir
+    local img ctype infof isha size sha
+    img=$(readlink -f -- "${POS[0]}")
+    [[ -f $img ]] || die "${POS[0]} is not a file"
+    ctype=$(detect_compression "$img")
+    infof=$(info_file_for "$img")
+    [[ -f $infof ]] || infof=$img.info
+    isha=$(info_get "$infof" image_sha256)
+    size=$(uncompressed_size "$ctype" "$img" "$infof")
+
+    step "Checksum of $img"
+    decompress_cmd "$ctype" "$img"
+    sha=$("${DECOMP[@]}" | sha256sum | awk '{print $1}') ||
+        die "VERIFY FAILED: could not read/decompress $img to the end - the file is damaged or incomplete"
+    if [[ -n $isha ]]; then
+        [[ $sha == "$isha" ]] || die "VERIFY FAILED: checksum differs from $infof - the image is damaged"
+        ok "SHA-256 matches the .info file ($sha)"
+    else
+        info "SHA-256 $sha (no .info file to compare with)"
+    fi
+
+    local bad=0
+    if [[ $ctype == raw ]]; then
+        step "Checking partitions and filesystems inside the image (read-only)"
+        verify_image_contents "$img" || bad=1
+    else
+        info "compressed image: filesystem checks need the uncompressed .img (decompress it, or restore and check the card)"
+    fi
+
+    if ((${#POS[@]} == 2)); then
+        local dev dsha
+        dev=$(whole_disk "${POS[1]}")
+        step "Comparing the image with $dev (read-only)"
+        (($(blockdev --getsize64 "$dev") >= size)) || die "$dev is smaller than the image"
+        mounts_have_rw "$(list_mounts "$dev")" && warn "$dev has partitions mounted read-write; if anything was written since, it will differ"
+        blockdev --flushbufs "$dev" 2>/dev/null || true
+        dsha=$(sha_prefix "$dev" "$size")
+        if [[ $dsha == "$sha" ]]; then
+            ok "the first $(hsize "$size") of $dev are identical to the image"
+        else
+            warn "$dev differs from the image (expected after the Pi has booted from it, or after --expand)"
+            bad=1
+        fi
+    fi
+    ((bad == 0)) || die "verification found problems (see above)"
+    step "Verify OK"
+    summary_warnings
+}
+
+# ================================================================ shrink ==
+cmd_shrink() {
+    ((${#POS[@]} == 1)) || die "usage: $PROG shrink IMAGE.img [--extra SIZE] [--autoexpand]"
+    require_root shrink
+    check_deps "${CORE_DEPS[@]}" "${EXT_DEPS[@]}"
+    detect_dd
+    make_workdir
+    local img before
+    img=$(readlink -f -- "${POS[0]}")
+    [[ -f $img ]] || die "${POS[0]} is not a file"
+    [[ $(detect_compression "$img") == raw ]] || die "decompress the image first"
+    [[ -n $(losetup -j "$img" 2>/dev/null) ]] && die "$img is attached to a loop device; detach it first"
+    before=$(stat -c %s -- "$img")
+    # (the Windows edition shrinks the new image it just made: no need to warn)
+    [[ ${SDIMAGER_CALLER:-} == windows ]] || warn "shrink changes $img in place. Keep a copy if it is your only backup."
+    confirm "Shrink $img now?" || die "aborted"
+    step "Checking and shrinking $img"
+    shrink_image "$img" 1
+    [[ -n $SHRUNK_INFO ]] && ok "$SHRUNK_INFO"
+    if ((AUTOEXPAND)); then
+        step "Adding first-boot auto-expand"
+        install_autoexpand "$img"
+    fi
+    step "Verifying"
+    verify_image_contents "$img" || die "the shrunk image did not pass its checks"
+    local infof
+    infof=$(info_file_for "$img")
+    if [[ -f $infof ]]; then
+        local size sha
+        size=$(stat -c %s -- "$img")
+        sha=$(sha_prefix "$img" "$size")
+        sed -i -e "s/^image_size_bytes=.*/image_size_bytes=$size/" -e "s/^image_sha256=.*/image_sha256=$sha/" -- "$infof"
+        info "updated $infof"
+    fi
+    step "Done: $(hsize "$before") -> $(hsize "$(stat -c %s -- "$img")")"
+    summary_warnings
+}
+
+# ================================================================== info ==
+cmd_info() {
+    ((${#POS[@]} == 1)) || die "usage: $PROG info CARD|IMAGE"
+    require_root info
+    check_deps "${CORE_DEPS[@]}" "${EXT_DEPS[@]}"
+    make_workdir
+    local dev=${POS[0]} i nr pd fs est=0
+    if [[ -f $dev ]]; then
+        [[ $(detect_compression "$dev") == raw ]] || die "decompress the image first"
+        attach_loop "$(readlink -f -- "$dev")" ro
+        dev=$LOOP_DEV
+    else
+        dev=$(whole_disk "$dev")
+        describe_disk "$dev"
+        is_system_disk "$dev" && info "(this is a system disk of this computer)"
+    fi
+    read_ptable "$dev"
+    print_ptable
+    est=$((P_START[0] * SS))
+    for i in "${!P_NR[@]}"; do
+        nr=${P_NR[i]}
+        pd=$(part_dev "$dev" "$nr") || continue
+        fs=$(fs_type "$pd")
+        if is_ext "$fs" && ext_info "$pd"; then
+            info "partition $nr: $fs, label '$(blkid -p -o value -s LABEL -- "$pd" 2>/dev/null || true)', size $(hsize $((EXT_BLOCKS * EXT_BS))), used $(hsize $(((EXT_BLOCKS - EXT_FREE) * EXT_BS))), features: $EXT_FEATURES"
+            if ((i == LAST)); then est=$((est + (EXT_BLOCKS - EXT_FREE) * EXT_BS + EXTRA)); else est=$((est + P_SIZE[i] * SS)); fi
+        else
+            info "partition $nr: ${fs:-unknown}, label '$(blkid -p -o value -s LABEL -- "$pd" 2>/dev/null || true)', size $(hsize $((P_SIZE[i] * SS)))"
+            est=$((est + P_SIZE[i] * SS))
+        fi
+    done
+    info "rough image size after backup (+$(hsize "$EXTRA") free): ~$(hsize "$est")"
+}
+
+cmd_list() {
+    check_deps lsblk findmnt
+    local sys
+    sys=$(system_disks 2>/dev/null || true)
+    lsblk -dpo NAME,SIZE,TYPE,TRAN,RM,MODEL -e 1,2,7,11 >&2 || lsblk -dpo NAME,SIZE,TYPE,TRAN,RM,MODEL >&2
+    [[ -n $sys ]] && printf '\nSystem disk(s) of this computer (never written to): %s\n' "$(echo $sys)" >&2
+    return 0
+}
+
+# ================================================================== menu ==
+# "sdimager" without a command opens this menu. It only collects settings:
+# every job is started as its own "sdimager backup/restore/..." run, with the
+# same checks, questions and clean-up as when the command is typed.
+SELF=$(readlink -f -- "$0")
+MENU_HOME=/root
+ANSWER=""
+CARD=""
+IMAGE=""
+LAST_DIR=""
+
+menu_traps() {
+    trap - ERR EXIT TERM HUP
+    trap 'printf "\n"; exit 130' INT
+}
+
+ask() { # prompt -> ANSWER; Ctrl-D leaves the menu
+    ANSWER=""
+    read -r -p "$1" ANSWER || { printf '\n' >&2; exit 0; }
+}
+
+ask_path() { # prompt [text to start with] -> ANSWER (Tab completes file names)
+    ANSWER=""
+    read -r -e -i "${2:-}" -p "$1" ANSWER || { printf '\n' >&2; exit 0; }
+}
+
+ask_yes() { # question -> 0 if yes
+    ask "$1 [y/N] "
+    [[ $ANSWER == [yY] || $ANSWER == [yY][eE][sS] ]]
+}
+
+flip() { [[ $1 == yes ]] && echo no || echo yes; }
+
+option() { printf '   %s%2s%s  %-37s %s\n' "$C_B" "$1" "$C_0" "$2" "${3:-}" >&2; }
+
+tidy_path() { # typed, pasted or dropped path -> full path on stdout
+    local p=$1
+    case $p in
+        \'*\') p=${p#\'}; p=${p%\'} ;;
+        \"*\") p=${p#\"}; p=${p%\"} ;;
+    esac
+    case $p in
+        "~") p=$MENU_HOME ;;
+        "~/"*) p=$MENU_HOME/${p#"~/"} ;;
+    esac
+    [[ $p == *\\* && ! -e $p ]] && p=$(sed 's/\\\(.\)/\1/g' <<<"$p")
+    readlink -m -- "$p"
+}
+
+run_job() { # sdimager arguments
+    local rc
+    printf '\n   The same job as a typed command:\n   sudo %s' "$PROG" >&2
+    printf ' %q' "$@" >&2
+    printf '\n' >&2
+    trap ':' INT            # Ctrl-C stops the job, not the menu
+    "$BASH" "$SELF" "$@"
+    rc=$?
+    menu_traps
+    case $rc in
+        0) printf '\n%sFinished without errors.%s\n' "$C_G" "$C_0" >&2 ;;
+        130) printf '\n%sStopped with Ctrl-C.%s\n' "$C_Y" "$C_0" >&2 ;;
+        *) printf '\n%sThe job did NOT finish. The reason is in the messages above.%s\n' "$C_R" "$C_0" >&2 ;;
+    esac
+    ask "Press Enter to go back to the menu. "
+    return "$rc"
+}
+
+disk_field() { lsblk -dnro "$2" -- "$1" 2>/dev/null | head -n1; }
+
+disk_line() { # disk -> one line describing it
+    local labels
+    labels=$(lsblk -nlo LABEL -- "$1" 2>/dev/null | sed 's/[[:space:]]*$//; /^$/d' | paste -sd, | sed 's/,/, /g')
+    printf '%s  %s  %s%s%s' "$1" "$(hsize "$(lsblk -dnbo SIZE -- "$1" 2>/dev/null | tr -d ' ')")" \
+        "$(lsblk -dno TRAN,MODEL -- "$1" 2>/dev/null | xargs -d '\n' | sed 's/  */ /g; s/^ //; s/ $//')" \
+        "${labels:+  [$labels]}" "$([[ -n $(list_mounts "$1") ]] && echo '  (mounted)')"
+}
+
+pick_card() { # question backup|restore|read -> CARD; returns 1 for "back"
+    local mode=$2 sys d type i devs others
+    while :; do
+        devs=() others=()
+        sys=$(system_disks)
+        while read -r d type; do
+            [[ $type == disk ]] || continue
+            case $d in /dev/zram* | /dev/ram* | /dev/nbd* | /dev/mmcblk*boot[0-9] | /dev/mmcblk*rpmb) continue ;; esac
+            [[ $(lsblk -dnbo SIZE -- "$d" 2>/dev/null | tr -d ' ') =~ ^[1-9] ]] || continue   # empty reader slot
+            if grep -qxF -- "$d" <<<"$sys"; then
+                others+=("$d (this computer's own disk)")
+            elif [[ $d == /dev/mmcblk* || $(disk_field "$d" TRAN) == usb || $(disk_field "$d" RM) == 1 ]]; then
+                devs+=("$d")
+            else
+                others+=("$d (internal drive)")
+            fi
+        done < <(lsblk -dnrpo NAME,TYPE -e 1,2,7,11 2>/dev/null)   # no RAM, floppy, loop, CD drives
+
+        step "$1"
+        for i in "${!devs[@]}"; do option "$((i + 1))" "$(disk_line "${devs[i]}")"; done
+        ((${#devs[@]})) || info "No SD card or USB disk found. Plug it in, then press r."
+        ((${#others[@]})) && info "Not offered: $(printf '%s, ' "${others[@]}" | sed 's/, $//')"
+        option r "look again"
+        option b "back"
+        ask "Number, letter, or a device name such as /dev/sdb: "
+        case $ANSWER in
+            "" | r | R) continue ;;
+            b | B) return 1 ;;
+        esac
+        if [[ $ANSWER =~ ^[0-9]{1,3}$ ]]; then
+            i=$((10#$ANSWER - 1))
+            if ((i < 0 || i >= ${#devs[@]})); then info "There is no number $ANSWER in the list."; continue; fi
+            d=${devs[i]}
+        else
+            d=$ANSWER
+            [[ $d == /* ]] || d=/dev/$d
+            d=$(readlink -m -- "$d")
+        fi
+        if [[ ! -b $d ]]; then info "$d is not a disk (was it unplugged?)."; continue; fi
+        case $(disk_field "$d" TYPE) in
+            disk | loop) ;;
+            part) info "$d is one partition. Choose the whole card: /dev/$(disk_field "$d" PKNAME)"; continue ;;
+            *) info "$d is not a whole disk."; continue ;;
+        esac
+        if grep -qxF -- "$d" <<<"$sys"; then
+            case $mode in
+                restore) info "$d is the disk this computer is running from. It can't be overwritten."; continue ;;
+                backup)
+                    info "$d is the disk this computer is running from. Files that change during the copy"
+                    info "may be damaged in the image. Backing up the card in a USB reader is safer."
+                    ask_yes "Back up the running system anyway?" || continue
+                    ;;
+            esac
+        fi
+        CARD=$d
+        return 0
+    done
+}
+
+pick_image() { # question raw|any -> IMAGE; returns 1 for "back"
+    local names=(-iname '*.img') found=() list i e size day p
+    [[ $2 == any ]] && names+=(-o -iname '*.img.gz' -o -iname '*.img.xz' -o -iname '*.img.zst')
+    while :; do
+        # newest first; the home folder and the folders directly in it, here, and the last one used
+        found=() list=()
+        mapfile -d '' -t list < <({
+            find "$MENU_HOME" -maxdepth 2 -name '.?*' -prune -o -type f \( "${names[@]}" \) -printf '%T@\t%TY-%Tm-%Td\t%s\t%p\0'
+            find "$PWD" ${LAST_DIR:+"$LAST_DIR"} -maxdepth 1 -type f \( "${names[@]}" \) -printf '%T@\t%TY-%Tm-%Td\t%s\t%p\0'
+        } 2>/dev/null | sort -zu | sort -zrn)
+        step "$1"
+        for e in "${list[@]}"; do
+            ((${#found[@]} < 15)) || break
+            IFS=$'\t' read -r -d '' _ day size p <<<"$e" || true
+            p=${p%$'\n'}
+            found+=("$p")
+            option "${#found[@]}" "$p" " $(hsize "$size"), $day"
+        done
+        ((${#found[@]})) || info "No image files found in $MENU_HOME or its folders."
+        option b "back"
+        ask_path "Number, or type the image's path (Tab completes it): "
+        case $ANSWER in
+            "") continue ;;
+            b | B) return 1 ;;
+        esac
+        if [[ $ANSWER =~ ^[0-9]{1,3}$ ]]; then
+            i=$((10#$ANSWER - 1))
+            if ((i < 0 || i >= ${#found[@]})); then info "There is no number $ANSWER in the list."; continue; fi
+            p=${found[i]}
+        else
+            p=$(tidy_path "$ANSWER")
+        fi
+        if [[ ! -f $p ]]; then info "$p is not a file."; continue; fi
+        if [[ $2 == raw && $(detect_compression "$p") != raw ]]; then
+            info "$p is compressed. Decompress it first."
+            continue
+        fi
+        IMAGE=$p
+        LAST_DIR=${p%/*}
+        return 0
+    done
+}
+
+pick_output() { # card [current path] -> IMAGE; returns 1 for "back"
+    local dir=${LAST_DIR:-$MENU_HOME} name p n=1 start=${2:-}
+    name=pi-backup-$(date +%Y-%m-%d)
+    while [[ -e $dir/$name.img || -e $dir/$name.img.gz || -e $dir/$name.img.xz || -e $dir/$name.img.zst ]]; do
+        n=$((n + 1))
+        name=pi-backup-$(date +%Y-%m-%d)-$n
+    done
+    [[ -n $start ]] || start=$dir/$name.img
+    while :; do
+        step "Where should the image be saved?"
+        info "Edit the path or press Enter to accept it. Empty = back."
+        ask_path "Image file: " "$start"
+        [[ -n $ANSWER ]] || return 1
+        p=$(tidy_path "$ANSWER")
+        [[ -d $p ]] && p=${p%/}/$name.img
+        case $p in
+            /dev/* | /proc/* | /sys/*) info "$p can't be used for an image file."; continue ;;
+            *.gz | *.xz | *.zst) p=${p%.*}; info "Compression is a separate option on the next screen." ;;
+        esac
+        [[ $p == *.img ]] || p=$p.img
+        start=$p
+        dir=${p%/*}
+        dir=${dir:-/}
+        if [[ ! -d $dir ]]; then
+            if [[ -e $dir || ! -d $(dirname -- "$dir") ]]; then info "The folder $dir does not exist."; continue; fi
+            ask_yes "The folder $dir does not exist. Create it?" || continue
+            mkdir -- "$dir" || continue
+            chown_to_user "$dir"
+        fi
+        if grep -qxF -- "$1" <<<"$(disk_of_path "$dir")"; then
+            info "$dir is on the card you are backing up. Choose a folder on another disk."
+            start=""
+            continue
+        fi
+        IMAGE=$p
+        LAST_DIR=$dir
+        return 0
+    done
+}
+
+ask_extra() { # current -> ANSWER = new size (or the current one)
+    local cur=$1 bytes
+    while :; do
+        ask "Free space to leave, such as 500M or 2G [$cur]: "
+        [[ -n $ANSWER ]] || ANSWER=$cur
+        [[ $ANSWER =~ ^[0-9]+$ && $ANSWER != 0 ]] && ANSWER+=G      # "2" means 2G here
+        if bytes=$(parse_size "$ANSWER"); then
+            info "$(hsize "$bytes")"
+            return 0
+        fi
+        info "I don't understand '$ANSWER'."
+    done
+}
+
+menu_backup() {
+    local card out extra=1G shrink=yes compare=yes compress=none auto=no args f final overwrite
+    pick_card "Which card do you want to back up?" backup || return 0
+    card=$CARD
+    pick_output "$card" || return 0
+    out=$IMAGE
+    while :; do
+        step "Back up a card to an image file"
+        option 1 "Card" "$(disk_line "$card")"
+        option 2 "Save as" "$out"
+        option 3 "Shrink the image" "$shrink"
+        option 4 "Free space left in the image" "$([[ $shrink == yes ]] && echo "$extra" || echo "- (not shrinking)")"
+        option 5 "Compare every file with the card" "$compare"
+        option 6 "Compress" "$compress"
+        option 7 "Fill the card on the Pi's first boot" "$auto"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_card "Which card do you want to back up?" backup && card=$CARD ;;
+            2) pick_output "$card" "$out" && out=$IMAGE ;;
+            3) shrink=$(flip "$shrink") ;;
+            4) if [[ $shrink == yes ]]; then ask_extra "$extra"; extra=$ANSWER; else info "Turn on 3 first."; fi ;;
+            5) compare=$(flip "$compare") ;;
+            6) case $compress in none) compress=gz ;; gz) compress=xz ;; xz) compress=zstd ;; *) compress=none ;; esac ;;
+            7) auto=$(flip "$auto") ;;
+            b | B) return 0 ;;
+            s | S)
+                overwrite=0 final=$out
+                [[ $compress != none ]] && final=$out.$(compress_ext "$compress")
+                for f in "$out" "$final" "$out.info"; do [[ -e $f ]] && overwrite=1 && break; done
+                if ((overwrite)); then ask_yes "$f already exists. Replace it?" || continue; fi
+                args=(backup)
+                if [[ $shrink == yes ]]; then args+=(--extra "$extra"); else args+=(--no-shrink); fi
+                [[ $compare == yes ]] || args+=(--no-compare)
+                [[ $compress == none ]] || args+=(--compress "$compress")
+                [[ $auto == no ]] || args+=(--autoexpand)
+                ((overwrite)) && args+=(--overwrite)
+                is_system_disk "$card" && args+=(--allow-mounted)
+                run_job "${args[@]}" -- "$card" "$out" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+menu_restore() {
+    local img card expand=yes verify=yes args
+    pick_image "Which image do you want to write to a card?" any || return 0
+    img=$IMAGE
+    pick_card "Which card should it be written to? Everything on that card is erased." restore || return 0
+    card=$CARD
+    while :; do
+        step "Write an image to a card"
+        option 1 "Image" "$img"
+        option 2 "Card (will be ERASED)" "$(disk_line "$card")"
+        option 3 "Grow the Pi's system to fill it" "$expand"
+        option 4 "Read the card back and compare" "$verify"
+        option s "START (asks once more before erasing)"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_image "Which image do you want to write to a card?" any && img=$IMAGE ;;
+            2) pick_card "Which card should it be written to? Everything on that card is erased." restore && card=$CARD ;;
+            3) expand=$(flip "$expand") ;;
+            4) verify=$(flip "$verify") ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(restore)
+                [[ $expand == yes ]] && args+=(--expand)
+                [[ $verify == yes ]] || args+=(--no-verify)
+                run_job "${args[@]}" -- "$img" "$card" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+menu_verify() {
+    local img card=""
+    pick_image "Which image do you want to check?" any || return 0
+    img=$IMAGE
+    while :; do
+        step "Check an image file"
+        option 1 "Image" "$img"
+        option 2 "Also compare with a card" "$([[ -n $card ]] && disk_line "$card" || echo no)"
+        [[ -n $card ]] && info "(only matches a card that was not expanded and has not been used since)"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_image "Which image do you want to check?" any && img=$IMAGE ;;
+            2) if [[ -n $card ]]; then card=""; elif pick_card "Which card should it be compared with?" read; then card=$CARD; fi ;;
+            b | B) return 0 ;;
+            s | S) run_job verify -- "$img" ${card:+"$card"} && return 0 ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+menu_shrink() {
+    local img extra=1G auto=no args
+    pick_image "Which image do you want to shrink?" raw || return 0
+    img=$IMAGE
+    while :; do
+        step "Shrink an existing image file (changes the file itself)"
+        option 1 "Image" "$img"
+        option 2 "Free space left in the image" "$extra"
+        option 3 "Fill the card on the Pi's first boot" "$auto"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_image "Which image do you want to shrink?" raw && img=$IMAGE ;;
+            2) ask_extra "$extra"; extra=$ANSWER ;;
+            3) auto=$(flip "$auto") ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(shrink --extra "$extra")
+                [[ $auto == no ]] || args+=(--autoexpand)
+                run_job "${args[@]}" -- "$img" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+cmd_menu() {
+    [[ -t 0 && -t 2 ]] || die "the menu needs a terminal. See $PROG --help for the commands."
+    # back to the user's own language settings, for sudo and the lines below
+    if [[ -n $USER_LC_ALL ]]; then LC_ALL=$USER_LC_ALL; else unset LC_ALL; fi
+    if ((EUID != 0)); then
+        command -v sudo >/dev/null 2>&1 || die "this needs root, and sudo is not installed. Run $PROG as root."
+        info "Reading and writing SD cards needs administrator rights, so sudo may ask for your password."
+        exec sudo -- "$BASH" "$SELF" menu
+    fi
+    # The menu itself sets up nothing that needs undoing, and a wrong answer must not end it.
+    set +eE
+    menu_traps
+    # the user's character set, so that names like "Bücher" can be typed; the rest stays "C"
+    export LC_CTYPE=${LC_ALL:-${LC_CTYPE:-${LANG:-C.UTF-8}}} LANG=C
+    unset LC_ALL LC_NUMERIC LC_COLLATE LC_TIME LC_MESSAGES
+    MENU_HOME=${HOME:-/root}
+    if [[ -n ${SUDO_USER:-} ]]; then
+        MENU_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+        [[ -d $MENU_HOME ]] || MENU_HOME=/root
+    fi
+    export HOME=$MENU_HOME      # so that Tab completes "~/" to the user's own folder
+    while :; do
+        step "$PROG $VERSION"
+        option 1 "Back up a card to an image file"
+        option 2 "Write an image to a card"
+        option 3 "Check an image file"
+        option 4 "Shrink an existing image file"
+        option 5 "Show what is on a card"
+        option 6 "Show what is in an image file"
+        option h "help"
+        option q "quit"
+        ask "Your choice: "
+        case $ANSWER in
+            1) menu_backup ;;
+            2) menu_restore ;;
+            3) menu_verify ;;
+            4) menu_shrink ;;
+            5) pick_card "Which card do you want to look at?" read && run_job info -- "$CARD" ;;
+            6) pick_image "Which image do you want to look at?" raw && run_job info -- "$IMAGE" ;;
+            h | H) usage >&2; ask "Press Enter to go back to the menu. " ;;
+            q | Q) exit 0 ;;
+            "") ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+usage() {
+    cat <<EOF
+$PROG $VERSION - Win32DiskImager-style SD card imaging for Raspberry Pi, on Linux
+
+Usage:
+       $PROG                       opens a menu for everything below
+  sudo $PROG backup  CARD IMAGE.img [--extra 1G] [--no-shrink] [--no-compare]
+                                   [--compress gz|xz|zstd] [--autoexpand] [--yes]
+  sudo $PROG restore IMAGE CARD     [--expand] [--yes] [--no-verify] [--force]
+  sudo $PROG verify  IMAGE [CARD]
+  sudo $PROG shrink  IMAGE.img      [--extra 1G] [--autoexpand]
+  sudo $PROG info    CARD|IMAGE
+       $PROG list
+
+CARD is the whole card, e.g. /dev/sdb or /dev/mmcblk0 (see '$PROG list').
+
+backup   Copies the card into IMAGE.img. Only USED blocks of ext2/3/4 partitions
+         are read and written (free space / deleted files are skipped); other
+         partitions (the FAT boot partition) are copied in full. The card is set
+         read-only in the kernel for the whole run - nothing is ever written to it.
+         The image's root filesystem is then shrunk to minimum + --extra, every
+         filesystem is checked, IDs are compared and every file on the card is
+         compared with the image.
+           --extra SIZE      free space left in the root filesystem (default 1G)
+           --no-shrink       keep the partition sizes of the card
+           --no-compare      skip the file-by-file compare (faster)
+           --compress T      also compress the image (gz, xz or zstd) and verify it
+           --autoexpand      root partition grows to fill the card on first boot
+           --allow-mounted   back up the disk this system is running from (live)
+           --overwrite       replace an existing image
+           --keep-failed     keep the unfinished image if something fails
+           --yes, -y         don't ask (unmount the card's partitions automatically)
+
+restore  Writes IMAGE (.img, .img.gz, .img.xz, .img.zst) to CARD, reads it back and
+         compares, checks the filesystems and the boot config.
+           --expand          grow the root partition/filesystem to fill the card
+           --yes, -y         don't ask for confirmation (careful!)
+           --no-verify       skip reading the card back
+           --force           allow targets that look like hard disks/SSDs
+
+verify   Checks an image (checksum, filesystems, boot config) and optionally
+         compares it byte-for-byte with a card (read-only).
+shrink   Shrinks an existing full-size .img in place (e.g. made with dd).
+EOF
+}
+
+parse_opts() {
+    POS=()
+    while (($#)); do
+        case $1 in
+            --extra) [[ $# -ge 2 ]] || die "--extra needs a size"; EXTRA=$(parse_size "$2") || die "bad size: $2"; shift 2 ;;
+            --extra=*) EXTRA=$(parse_size "${1#*=}") || die "bad size: ${1#*=}"; shift ;;
+            --no-shrink) NO_SHRINK=1; shift ;;
+            --no-compare) NO_COMPARE=1; shift ;;
+            --compress) [[ $# -ge 2 ]] || die "--compress needs gz, xz or zstd"; COMPRESS=$2; shift 2 ;;
+            --compress=*) COMPRESS=${1#*=}; shift ;;
+            --autoexpand) AUTOEXPAND=1; shift ;;
+            --allow-mounted | --live) ALLOW_MOUNTED=1; shift ;;
+            --overwrite) OVERWRITE=1; shift ;;
+            --keep-failed) KEEP_FAILED=1; shift ;;
+            -y | --yes) ASSUME_YES=1; shift ;;
+            --expand) EXPAND=1; shift ;;
+            --no-verify) NO_VERIFY=1; shift ;;
+            --force) FORCE=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            --) shift; POS+=("$@"); break ;;
+            -*) die "unknown option: $1 (see $PROG --help)" ;;
+            *) POS+=("$1"); shift ;;
+        esac
+    done
+}
+
+main() {
+    if (($# == 0)); then
+        if [[ -t 0 && -t 2 ]]; then cmd_menu; fi
+        usage
+        exit 1
+    fi
+    local sub=$1
+    shift
+    parse_opts "$@"
+    case $sub in
+        backup | read) cmd_backup ;;
+        restore | write) cmd_restore ;;
+        verify) cmd_verify ;;
+        shrink) cmd_shrink ;;
+        info) cmd_info ;;
+        list) cmd_list ;;
+        menu) cmd_menu ;;
+        -h | --help | help) usage ;;
+        -V | --version | version) echo "$PROG $VERSION" ;;
+        *) usage; die "unknown command: $sub" ;;
+    esac
+}
+
+main "$@"

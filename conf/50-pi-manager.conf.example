@@ -1,0 +1,28 @@
+# Example of what setup.sh writes in mode 1 (shared HTTPS) — for reading only; setup generates the real one
+# at /etc/lighttpd/conf-enabled/50-pi-manager.conf (a plain file, no symlink) with your networks and ports.
+
+$HTTP["url"] =~ "^/pi-manager(/|$)" {
+    server.stream-request-body  = 2
+    server.stream-response-body = 2
+
+    # LAN only: anything not from these networks is refused
+    $HTTP["remoteip"] != "192.168.1.0/24" {
+        $HTTP["remoteip"] != "127.0.0.0/8" {
+            url.access-deny = ( "" )
+        }
+    }
+
+    # Always HTTPS, even if http:// was typed (plain http never reaches the service)
+    $HTTP["scheme"] == "http" {
+        $HTTP["host"] =~ "^(\[[^]]+\]|[^:]+)" {
+            url.redirect      = ( "^/pi-manager(.*)$" => "https://%1/pi-manager$1" )
+            url.redirect-code = 301
+        }
+        else {
+            url.access-deny = ( "" )
+        }
+    }
+    else {
+        proxy.server = ( "" => ( ( "host" => "127.0.0.1", "port" => 8091 ) ) )
+    }
+}

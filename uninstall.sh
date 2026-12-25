@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Pi-Manager - uninstaller   (installed as: sudo pi-manager-uninstall)
+#
+#  Removes the services, the lighttpd confs, /var/www/html/pi-manager (the app, its settings and
+#  password hashes) and the sessions in /var/lib/pi-manager. What versions before 2.21 left under
+#  the old "filemanager" names goes too.
+#  Your files in the managed folder are KEPT unless you explicitly choose otherwise.
+# =============================================================================
+set -Euo pipefail
+
+APP_DIR="/var/www/html/pi-manager"
+PREV_APP_DIR="/var/www/html/filemanager"        # before 2.21
+ETC_DIR="$APP_DIR/conf"
+OLD_ETC_DIR="/etc/pi-filemanager"
+LIGHTTPD_DIR="/etc/lighttpd"
+GUARD_FILE="$LIGHTTPD_DIR/conf-enabled/49-pi-manager-protect.conf"
+CONF_FILE="$LIGHTTPD_DIR/conf-enabled/50-pi-manager.conf"
+# links and files older versions (or a rename by hand) left in lighttpd's folders
+LEGACY_LIGHTTPD="conf-enabled/50-pi-filemanager.conf conf-enabled/49-pi-filemanager-protect.conf
+conf-available/50-pi-filemanager.conf conf-available/49-pi-filemanager-protect.conf
+conf-available/50-pi-manager.conf conf-available/49-pi-manager-protect.conf"
+STATE_DIR="/var/lib/pi-manager"
+OLD_OPT_DIR="/opt/pi-filemanager"
+UNITS="pi-manager pi-manager-admin pi-filemanager pi-filemanager-admin"
+BIN_DIR="/usr/local/sbin"
+
+say()  { printf '==> %s\n' "$*"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+die()  { printf '  error: %s\n' "$*" >&2; exit 1; }
+yesno() {
+    local q="$1" def="${2:-N}" ans hint="[y/N]"
+    [ "$def" = "Y" ] && hint="[Y/n]"
+    while true; do
+        printf '%s %s: ' "$q" "$hint" >&2
+        IFS= read -r ans || ans=""
+        ans="${ans:-$def}"
+        case "$ans" in [Yy]|[Yy][Ee][Ss]) return 0 ;; [Nn]|[Nn][Oo]) return 1 ;; esac
+    done
+}
+has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
+restart_lighttpd() {
+    if has_systemd; then systemctl restart lighttpd && sleep 1 && systemctl is-active --quiet lighttpd
+    else
+        service lighttpd stop >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5; do pgrep -x lighttpd >/dev/null || break; sleep 1; done
+        service lighttpd start >/dev/null 2>&1 && sleep 1 && pgrep -x lighttpd >/dev/null
+    fi
+}
+
+[ "$(id -u)" -eq 0 ] || die "Please run with sudo."
+
+PFM_DATA_DIR=""; PFM_ENABLED_PROXY=0; PFM_CREATED_DATA_DIR=0; PFM_INSTALLED_PKGS=""
+# shellcheck disable=SC1091
+if [ -f "$ETC_DIR/install.env" ]; then . "$ETC_DIR/install.env"
+elif [ -f "$PREV_APP_DIR/conf/install.env" ]; then . "$PREV_APP_DIR/conf/install.env"; APP_DIR="$PREV_APP_DIR"
+elif [ -f "$OLD_ETC_DIR/install.env" ]; then . "$OLD_ETC_DIR/install.env"; fi
+
+echo "This removes Pi-Manager:"
+echo "  - services           pi-manager.service, pi-manager-admin.service"
+echo "  - the app folder     $APP_DIR (code, settings, password hashes)"
+echo "  - lighttpd confs     $CONF_FILE and $GUARD_FILE"
+echo "  - sessions           $STATE_DIR"
+echo "  - setup backups      /var/backups/pi-manager"
+echo "  - Ventoy (if added)  /usr/local/lib/pi-manager"
+echo "  - SD Imager          /usr/local/sbin/sdimager (only if it is the unchanged copy installed from here)"
+echo "  - update downloads   /var/cache/pi-manager-update"
+echo "  - helper commands    $BIN_DIR/pi-manager-{uninstall,passwd}"
+echo "  - network tweak      /etc/sysctl.d/60-pi-manager-net.conf (if present)"
+echo "  (and the same things under the old pi-filemanager names, if an older version left any)"
+echo "Your files are not touched."
+yesno "Continue?" N || { echo "Nothing changed."; exit 0; }
+
+say "Removing the lighttpd conf"
+SAVED="$(mktemp -d)"
+[ -f "$CONF_FILE" ] && mv -f "$CONF_FILE" "$SAVED/"
+for f in $LEGACY_LIGHTTPD; do
+    case "$f" in *protect*) continue ;; esac            # the guards go last, with the app folder
+    if [ -e "$LIGHTTPD_DIR/$f" ] || [ -L "$LIGHTTPD_DIR/$f" ]; then mkdir -p "$SAVED/$(dirname "$f")"; mv -f "$LIGHTTPD_DIR/$f" "$SAVED/$f"; fi
+done
+
+# lighttpd's proxy module: only turned off again if setup turned it on AND nothing else uses it
+# (other sites on this lighttpd may use it too).
+if [ "$PFM_ENABLED_PROXY" = 1 ]; then
+    # -R, not -r: other confs in conf-enabled may be symlinks, and -r skips symlinks inside a folder
+    if grep -RqsE '^[^#]*proxy\.server' "$LIGHTTPD_DIR/conf-enabled/" "$LIGHTTPD_DIR/lighttpd.conf"; then
+        echo "  Keeping lighttpd's proxy module on: other sites use it."
+    else
+        lighty-disable-mod proxy >/dev/null 2>&1 || true
+    fi
+fi
+
+say "Testing and restarting lighttpd"
+if lighttpd -tt -f "$LIGHTTPD_DIR/lighttpd.conf"; then
+    restart_lighttpd && echo "  lighttpd restarted." || warn "lighttpd did not restart cleanly: sudo systemctl status lighttpd"
+else
+    warn "lighttpd config test failed; putting the Pi-Manager conf back so the server keeps working."
+    [ -f "$SAVED/$(basename "$CONF_FILE")" ] && mv -f "$SAVED/$(basename "$CONF_FILE")" "$CONF_FILE"
+    (cd "$SAVED" && find . -mindepth 2 \( -type f -o -type l \) -print0 | while IFS= read -r -d '' f; do mv -f "$f" "${LIGHTTPD_DIR:?}/${f:?}"; done) || true
+    die "Fix the lighttpd error above, then run this again."
+fi
+rm -rf -- "${SAVED:?}"
+
+say "Stopping and removing the service"
+if has_systemd; then
+    for u in $UNITS; do systemctl disable --now "$u" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/$u.service"; done
+    systemctl daemon-reload
+else
+    for u in $UNITS; do
+        f="/run/$u.pid"; [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }
+    done
+fi
+rm -rf -- /run/pi-manager-admin /run/pi-filemanager-admin
+rm -rf -- "$STATE_DIR" /var/lib/pi-filemanager "$OLD_OPT_DIR" /var/backups/pi-manager /var/backups/pi-filemanager \
+    /usr/local/lib/pi-manager /usr/local/lib/pi-filemanager /var/cache/pi-manager-update
+rm -f "$BIN_DIR/pi-manager-passwd" "$BIN_DIR/pi-filemanager-passwd"
+for f in /etc/sysctl.d/60-pi-manager-net.conf /etc/sysctl.d/60-pi-filemanager-net.conf; do
+    if [ -f "$f" ]; then rm -f "$f"; sysctl -q -w net.ipv4.tcp_notsent_lowat=4294967295 >/dev/null 2>&1 || true; fi   # back to the Linux default
+done
+
+# Only a folder that setup itself created is ever offered for deletion (never /, never a home folder).
+case "$PFM_DATA_DIR" in ""|/|/home|/home/*|/root|/root/*) PFM_CREATED_DATA_DIR=0 ;; esac
+if [ "$PFM_CREATED_DATA_DIR" = 1 ] && [ -d "$PFM_DATA_DIR" ]; then
+    echo "Your files are still in $PFM_DATA_DIR."
+    if yesno "DELETE that folder and everything in it? This cannot be undone." N; then
+        if yesno "Really delete $PFM_DATA_DIR?" N; then rm -rf -- "$PFM_DATA_DIR"; echo "  deleted."; fi
+    fi
+fi
+if id pifiles >/dev/null 2>&1 || getent group pifiles >/dev/null 2>&1; then
+    if yesno "Remove the 'pifiles' user and group? (files keep their numeric owner/group ids)" N; then
+        userdel pifiles 2>/dev/null; groupdel pifiles 2>/dev/null; echo "  removed."
+    fi
+fi
+# the app folder goes last; only now is its "never serve these files" guard switched off too
+# SD Imager: only removed if it is the copy the file manager installed (unchanged)
+if [ -f /usr/local/sbin/sdimager ] && [ -f "$APP_DIR/tools/sdimager" ] && cmp -s "$APP_DIR/tools/sdimager" /usr/local/sbin/sdimager; then
+    rm -f /usr/local/sbin/sdimager
+fi
+for d in /var/www/html/pi-manager "$PREV_APP_DIR"; do
+    if [ -f "$d/filemanager-server.py" ]; then rm -rf -- "$d"; fi
+done
+rm -rf -- "$OLD_ETC_DIR"
+rm -f "$GUARD_FILE"
+for f in $LEGACY_LIGHTTPD; do case "$f" in *protect*) rm -f "${LIGHTTPD_DIR:?}/$f" ;; esac; done
+if lighttpd -tt -f "$LIGHTTPD_DIR/lighttpd.conf" >/dev/null 2>&1; then restart_lighttpd >/dev/null 2>&1 || true; fi
+if [ -n "$(echo $PFM_INSTALLED_PKGS)" ]; then
+    echo "Setup installed these packages; remove them yourself if nothing else needs them:"
+    echo "    sudo apt remove $PFM_INSTALLED_PKGS"
+fi
+for f in /etc/sudoers.d/zz-pi-manager-sudo-password /etc/sudoers.d/zz-pi-filemanager-sudo-password; do
+    if [ -f "$f" ]; then
+        echo "Kept your choice that sudo asks for a password ($f)."
+        echo "    To go back to password-free sudo: sudo rm $f"
+    fi
+done
+rm -f "$BIN_DIR/pi-manager-uninstall" "$BIN_DIR/pi-filemanager-uninstall"
+echo "Pi-Manager has been removed."
