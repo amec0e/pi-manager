@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.4
+# Pi-Manager v2.22.5
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -127,6 +127,14 @@ and your sign-ins are kept:
   certificate that moved), setup sets it aside and writes a fresh one. The folder can be under either name.
 * The old confs and links are removed, with copies in `/var/backups/pi-manager/<date>/lighttpd/`. If anything
   fails, setup puts the old ones back.
+* **SD Imager** (since 2.22.5) is checked against the `VERSION` file on the main branch of its own repository,
+  [amec0e/SDImager](https://github.com/amec0e/SDImager), as well as the copy that comes with Pi-Manager. When GitHub
+  has a newer one, its line says **(X available)** / **X is out** with **Update** (or **Install**) and a **Changes**
+  link. Updating needs the admin password: the Pi takes main's newest commit, downloads that commit's `sdimager`
+  script and `VERSION` file, checks each against the git checksum GitHub lists for it, and installs it only if the
+  VERSION file, the script's own `VERSION=` line and the version you chose all agree. If the repository or its
+  VERSION file isn't there yet, the line says so and the copy that comes with Pi-Manager is used as before. The
+  copy in Pi-Manager never replaces a newer one you installed from GitHub.
 * Every run of setup also sets the owners and permissions in `/var/www/html/pi-manager/` again (see the table
   under "What setup changes on the Pi"), so a `chown` or `chmod` by hand can't leave the code or the password hashes
   open to another user.

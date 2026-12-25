@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.4"
+VERSION = "2.22.5"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -391,7 +391,7 @@ def act_describe(ep, d, resp):
         bits.append(str(d.get("op") or ""))
     if ep in ("versions/update", "versions/install") and isinstance(d.get("pkgs"), list):
         bits.append(", ".join(str(x) for x in d["pkgs"][:8]))
-    if ep in ("versions/ventoy", "versions/self") and d.get("version"):
+    if ep in ("versions/ventoy", "versions/self", "versions/sdimager") and d.get("version"):
         bits.append(str(d["version"]))
     if ep in ("net/fix", "net/rule"):
         job = resp.get("job") if isinstance(resp.get("job"), dict) else {}
@@ -2882,21 +2882,22 @@ def _vtuple(v):
         return (0,)
 
 
-def pm_latest(fresh=False):
-    """The newest Pi-Manager: the VERSION file on the main branch of UPDATE_REPO
-    -> (version, page with the changes, error). Only that public file is read: nothing about this Pi is sent.
-    The page's own checks are cached for an hour. fresh (Check for updates / Check again) asks GitHub now: through
-    its API, which answers with what's on main this second (raw.githubusercontent.com keeps a copy for up to
-    5 minutes after a push, whatever the request says), and the raw file if the API doesn't answer."""
+def gh_version(repo, cache, fresh=False, what="a new version"):
+    """The VERSION file on the main branch of a GitHub repo -> (version, page with the changes, error).
+    Only that public file is read: nothing about this Pi is sent. The page's own checks are cached for an hour.
+    fresh (Check for updates / Check again) asks GitHub now: through its API, which answers with what's on main
+    this second (raw.githubusercontent.com keeps a copy for up to 5 minutes after a push, whatever the request
+    says), and the raw file if the API doesn't answer. A repo or VERSION file that isn't there yet says so."""
     now = time.time()
-    age = now - _pm_latest["t"]
-    if (age < 3600 and not fresh or age < 15 and _pm_latest.get("fresh")) and (_pm_latest["v"] or _pm_latest["err"]):
-        return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
+    age = now - cache["t"]
+    if (age < 3600 and not fresh or age < 15 and cache.get("fresh")) and (cache["v"] or cache["err"]):
+        return cache["v"], cache["url"], cache["err"]
     import urllib.request
-    v, err = None, None
-    urls = [("%s/%s/main/VERSION" % (UPDATE_RAW, UPDATE_REPO), {})]
+    import urllib.error
+    v, err, missing = None, None, 0
+    urls = [("%s/%s/main/VERSION" % (UPDATE_RAW, repo), {})]
     if fresh:
-        urls.insert(0, ("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, UPDATE_REPO), {"Accept": "application/vnd.github.raw"}))
+        urls.insert(0, ("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, repo), {"Accept": "application/vnd.github.raw"}))
     for url, hdr in urls:
         try:
             h = {"User-Agent": "pi-manager", "Cache-Control": "no-cache"}
@@ -2906,13 +2907,24 @@ def pm_latest(fresh=False):
             m = re.match(r"^v?(\d{1,3}\.\d{1,3}\.\d{1,3})$", txt)
             v = m.group(1) if m else None
             err = None if v else "its VERSION file doesn't hold a version"
+        except urllib.error.HTTPError as e:
+            missing += e.code == 404
+            err = str(e)[:120]
         except Exception as e:  # noqa
             err = str(e)[:120]
         if v:
             break
-    _pm_latest.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % UPDATE_REPO,
-                      err=None if v else ("Couldn't check GitHub for a new version (%s)." % err))
-    return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
+    if not v and missing == len(urls):
+        msg = "%s has no VERSION file on its main branch yet (or the repository isn't public yet)." % repo
+    else:
+        msg = None if v else ("Couldn't check GitHub for %s (%s)." % (what, err))
+    cache.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % repo, err=msg)
+    return cache["v"], cache["url"], cache["err"]
+
+
+def pm_latest(fresh=False):
+    """The newest Pi-Manager: the VERSION file on the main branch of UPDATE_REPO."""
+    return gh_version(UPDATE_REPO, _pm_latest, fresh)
 
 
 def ventoy_latest():
@@ -4585,16 +4597,84 @@ def sdimg_version(path):
     return m.group(1) if m else None
 
 
-def sdimg_info():
+SDIMG_REPO = str(CFG.get("sdimager_repo") or "amec0e/SDImager")    # new versions of SD Imager: the main branch of this repo
+_sd_latest = {"t": 0, "v": None, "url": None, "err": None}
+
+
+def sdimg_info(remote=False, fresh=False):
+    """What's installed, what comes with Pi-Manager, and (remote) the newest on SDIMG_REPO's main branch.
+    remote: newer on GitHub than both of the others, so Install / Update takes it from there."""
     inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
     bund = sdimg_version(SDIMG_BUNDLE)
     newer = bool(inst and bund and _vtuple(bund) > _vtuple(inst))
-    return {"installed": inst, "bundled": bund, "newer": newer, "path": SDIMG_BIN}
+    out = {"installed": inst, "bundled": bund, "newer": newer, "path": SDIMG_BIN, "repo": SDIMG_REPO}
+    if remote:
+        lv, url, err = gh_version(SDIMG_REPO, _sd_latest, fresh, "a new SD Imager")
+        best = max([_vtuple(x) for x in (inst, bund) if x] or [(0,)])
+        out.update(latest=lv, url=url, latestErr=err, remote=bool(lv and _vtuple(lv) > best))
+    return out
+
+
+def sdimg_github_run(j):
+    """Install SD Imager from the main branch of SDIMG_REPO: main's newest commit, its file list from GitHub, and
+    the sdimager script and VERSION of exactly that commit, each checked against GitHub's git checksum for it.
+    The script's own VERSION line, the VERSION file and the version you chose must all agree."""
+    v = j["version"]
+    curl = tool("curl")
+    if not curl:
+        raise Fail(501, "curl isn't installed on the Pi (sudo apt install curl).")
+    os.makedirs(SELF_DIR, 0o755, exist_ok=True)
+    os.chown(SELF_DIR, 0, 0)
+    work = tempfile.mkdtemp(prefix="x-sd-", dir=SELF_DIR)
+    try:
+        j["phase"] = "Asking GitHub for SD Imager %s…" % v
+        c = _get_json(curl, "%s/repos/%s/commits/main" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "commit"), "the newest SD Imager")
+        sha = str(c.get("sha") or "") if isinstance(c, dict) else ""
+        if not re.match(r"^[0-9a-f]{40}$", sha):
+            raise Fail(502, "GitHub didn't say which SD Imager is the newest. Try again later.")
+        t = _get_json(curl, "%s/repos/%s/git/trees/%s" % (UPDATE_API, SDIMG_REPO, sha), os.path.join(work, "tree"), "SD Imager's list of files")
+        tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)} if isinstance(t, dict) else {}
+        name = next((n for n in ("sdimager", "sdimager.sh") if tree.get(n, {}).get("type") == "blob"), None)
+        if not name or tree.get("VERSION", {}).get("type") != "blob":
+            raise Fail(502, "%s doesn't have an sdimager script and a VERSION file at the top of its main branch, so nothing was installed." % SDIMG_REPO)
+        got = {}
+        for n in (name, "VERSION"):
+            want = str(tree[n].get("sha") or "")
+            if not re.match(r"^[0-9a-f]{40}$", want):
+                raise Fail(502, "GitHub's list of SD Imager's files has no checksum for %s." % n)
+            dst = os.path.join(work, "f-" + n)
+            j["phase"] = "Downloading %s…" % n
+            ok, msg = _curl_small(curl, "%s/%s/%s/%s" % (UPDATE_RAW, SDIMG_REPO, sha, n), dst, 8 << 20)
+            if not ok:
+                raise Fail(502, "Couldn't download SD Imager's %s%s. (Is the Pi online?)" % (n, (" (" + msg + ")") if msg else ""))
+            if os.stat(dst).st_uid != 0 or not hmac.compare_digest(_git_blob_sha(dst), want):
+                raise Fail(502, "SD Imager's %s doesn't match GitHub's checksum for it, so nothing was installed." % n)
+            got[n] = dst
+        fv = open(got["VERSION"], encoding="utf-8", errors="replace").read().strip().lstrip("v")
+        sv = sdimg_version(got[name])
+        if fv != v:
+            raise Fail(409, "SD Imager on GitHub is now %s, not %s. Check again, then update." % (fv or "?", v))
+        if sv != v:
+            raise Fail(502, "SD Imager's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (fv, sv or "nothing"))
+        j["phase"] = "Installing SD Imager %s to %s…" % (v, SDIMG_BIN)
+        code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], SDIMG_BIN], timeout=60, ok=None)
+        j["log"] = (j.get("log") or "") + "From %s, commit %s (%s and VERSION checked against GitHub's checksums).\n" % (SDIMG_REPO, sha[:12], name) + out[-2000:]
+        if code != 0:
+            raise Fail(500, "Couldn't install sdimager: %s" % (out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
+        _ver_cache["t"] = 0
+    finally:
+        shutil_rmtree(work)
 
 
 def sdimg_install_run(j):
-    if not sdimg_version(SDIMG_BUNDLE):
+    bund = sdimg_version(SDIMG_BUNDLE)
+    if not bund:
         raise Fail(500, "The copy of sdimager that comes with Pi-Manager is missing. Run setup again.")
+    inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+    if inst and _vtuple(inst) > _vtuple(bund):          # a newer one from SD Imager's GitHub repo: never go back
+        if j.get("kind") == "install":
+            return
+        raise Fail(400, "SD Imager %s is installed, newer than the %s that comes with Pi-Manager, so it was kept." % (inst, bund))
     j["phase"] = "Installing SD Imager (sdimager) to %s…" % SDIMG_BIN
     code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", SDIMG_BUNDLE, SDIMG_BIN], timeout=60, ok=None)
     j["log"] = (j.get("log") or "") + out[-2000:]
@@ -7322,14 +7402,15 @@ class H(BaseHTTPRequestHandler):
         vt = ventoy_installed()
         latest, err = ventoy_latest()
         sup, why = ventoy_support()
-        pv, purl, perr = pm_latest(self._q("fresh") == "1")
+        fresh = self._q("fresh") == "1"
+        pv, purl, perr = pm_latest(fresh)
         su = self_update_status()
         if su and su.get("state") == "done" and _vtuple(str(su.get("version") or "0.0.0")) <= _vtuple(VERSION):   # it worked: nothing to say
             su = None
         return self._json(200, {"fileManager": VERSION, "self": {"latest": pv, "url": purl, "error": perr, "repo": UPDATE_REPO,
                                                                  "newer": bool(pv and _vtuple(pv) > _vtuple(VERSION)),
                                                                  "last": su and {k: su.get(k) for k in ("version", "state", "rc", "started", "ended", "log")}},
-                                "packages": pk, "listsTime": apt_lists_time(), "sdimager": sdimg_info(),
+                                "packages": pk, "listsTime": apt_lists_time(), "sdimager": sdimg_info(True, fresh),
                                 "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "supported": sup,
                                            "newer": bool(vt and latest and _vtuple(latest) > _vtuple(vt["version"]))}})
 
@@ -7380,6 +7461,14 @@ class H(BaseHTTPRequestHandler):
         return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []))
 
     def api_versions_sdimager(self, d):
+        if d.get("source") == "github":                  # a newer one on SD Imager's own GitHub repo
+            v = str(d.get("version") or "")
+            if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
+                raise Fail(400, "Bad version.")
+            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+            if inst and _vtuple(v) <= _vtuple(inst):
+                raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
+            return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v)
         return self._upd_start("sdimager", sdimg_install_run, pkgs=["sdimager"], version=sdimg_version(SDIMG_BUNDLE))
 
     def api_versions_self(self, d):

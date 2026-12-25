@@ -710,6 +710,7 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .ver-tag.up{color:var(--warning);display:inline-flex;align-items:center;gap:.4rem;flex-wrap:wrap;justify-content:flex-end}
 .ver-tag.bad{color:var(--critical)}
 .ver-fail{flex-basis:100%;color:var(--critical);font-size:.8rem}
+.ver-note{flex-basis:100%;font-size:.78rem}
 .ver-tag .btn{padding:.15rem .55rem;font-size:.78rem}
 #verKv dd>.btn,.ver-st .btn{padding:.15rem .55rem;font-size:.78rem;margin-left:.5rem}
 .ver-missing{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;margin-top:.8rem;padding:.6rem .8rem;border-radius:var(--r-sm);background:var(--surface2);font-size:.86rem}
