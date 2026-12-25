@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.3"
+VERSION = "2.22.4"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -341,7 +341,7 @@ ACT_VERB = {
     "ventoy/download": "Downloaded Ventoy", "ventoy/start": "Set up a Ventoy USB on", "sdimg/start": "SD Imager",
     "versions/refresh": "Refreshed the package lists", "versions/update": "Updated", "versions/install": "Installed",
     "versions/sdimager": "Installed SD Imager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
-    "net/fix": "Network change", "net/rule": "Firewall change", "login": "Signed in", "logout": "Signed out",
+    "net/fix": "Network change", "net/rule": "Firewall change", "login": "Successful sign-in", "logout": "Signed out",
     "admin/unlock": "Unlocked admin mode", "term/spawn": "Opened a terminal",
 }
 
@@ -5271,7 +5271,7 @@ def net_plan(dump, fw, client_ip):
                if kept else ""),
             cmds)
     if fwv is not None and fwv["ufw"] and fwv["active"]:
-        fix("fw-off", "Turn the firewall off", "Switches ufw off. Its rules are kept, so turning it on again later puts them back.",
+        fix("fw-off", "Turn the firewall off", "{!Switches ufw off.!} Its rules are kept, so turning it on again later puts them back.",
             [["ufw", "disable"]], danger=True)
     if fwv is not None and fwv["active"]:
         for a in anywhere:
@@ -5289,7 +5289,7 @@ def net_plan(dump, fw, client_ip):
             u = fid.split(":", 1)[1]
             if fid not in fixes:
                 fix(fid, "Stop %s and don't start it at boot" % u[:-8],
-                    "Stops %s now and keeps it from starting when the Pi boots. Turn it back on in Services, or with "
+                    "{!Stops %s now and keeps it from starting when the Pi boots.!} Turn it back on in Services, or with "
                     "sudo systemctl enable --now %s." % (u, u), [["systemctl", "disable", "--now", u]], danger=True, kind="svc")
     if fwv is not None and not tool("upnpc"):
         fix("upnp-install", "Install the router checker (miniupnpc)", "Installs upnpc, which asks your router which ports "
@@ -5504,11 +5504,11 @@ def net_rule_plan(spec, fw, client_ip=""):
         if not argvs:
             raise Fail(400, "Port %s already follows the firewall's main setting." % what)
         texts = {"default": "Removes this port's own rules, so the firewall's main setting decides who can reach it.",
-                 "local": "Blocks it for every other device. Programs on the Pi itself can still use it.",
+                 "local": "{!Blocks it for every other device.!} Programs on the Pi itself can still use it.",
                  "private": "Every device on a private network (your LAN, other VLANs, VPNs) can reach it; nothing from the internet can.",
                  "anyone": "Anyone who can get to the Pi can reach it. At home that's still only your network unless your router forwards the "
                            "port or the Pi has a public IPv6 address.",
-                 "ips": "Only %s can reach it; every other device is blocked." % ", ".join(srcs)}
+                 "ips": "Only %s can reach it; {!every other device is blocked.!}" % ", ".join(srcs)}
         danger = who in ("local", "ips") and port in (22, 80, 443) or who == "anyone"
         if who in ("local", "ips") and port in (80, 443):
             texts[who] += " Careful: this page uses port %d. If your device isn't allowed, you'll lose the page." % port
@@ -5570,11 +5570,11 @@ def net_rule_plan(spec, fw, client_ip=""):
             except ValueError:
                 hit = False
             if hit and (not port or port in ("80", "443")):
-                text += " Careful: this covers the device you're using, so you may lose this page."
+                text += " {!Careful: this covers the device you're using, so you may lose this page.!}"
         wide = d == "in" and act in ("allow", "limit") and peer == "any"
         if wide:
-            text += (" Careful: with no port this opens every port on the Pi to anyone, including the internet if the router forwards to it or the Pi has a public address."
-                     if not port else " Anyone means the internet too, if the router forwards this port or the Pi has a public address.")
+            text += (" {!Careful: with no port this opens every port on the Pi to anyone, including the internet if the router forwards to it or the Pi has a public address.!}"
+                     if not port else " {!Anyone means the internet too, if the router forwards this port or the Pi has a public address.!}")
         return _net_rule_out(title, text + off, argvs, danger=act in ("deny", "reject") or wide)
     if kind == "delete":
         line = str(spec.get("rule") or "")
@@ -5874,8 +5874,8 @@ def upnp_fixes(res, my_addrs):
             continue
         argv = ["upnpc", "-d", str(mp["ext"]), mp["proto"]]
         out.append({"id": "upnp-del:%s:%d" % (mp["proto"].lower(), mp["ext"]), "title": "Close port %d on the router" % mp["ext"],
-                    "text": "Asks your router to remove the forward from internet port %d (%s) to this Pi's port %d%s. The program "
-                            "that opened it may open it again when it restarts; turn UPnP off in that program, or on the router."
+                    "text": "Asks your router to remove the forward from internet port %d (%s) to this Pi's port %d%s. {!The program "
+                            "that opened it may open it again when it restarts;!} turn UPnP off in that program, or on the router."
                             % (mp["ext"], mp["proto"], mp["port"], (" (\u201c%s\u201d)" % mp["desc"]) if mp["desc"] else ""),
                     "argv": [argv], "cmds": ["sudo " + " ".join(shlex.quote(x) for x in argv)], "danger": True, "slow": False,
                     "kind": "upnp", "sig": hashlib.sha256(json.dumps([argv]).encode()).hexdigest()[:20], "mapping": mp})

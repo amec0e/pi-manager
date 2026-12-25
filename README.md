@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.3
+# Pi-Manager v2.22.4
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -414,11 +414,12 @@ when, and from which device.
   **wrong password** (sign-in or admin) and every admin unlock. Changes made in admin mode carry an **admin** tag,
   and wrong passwords a red **failed** tag. Things that only look (listing folders, reading files, the dashboard)
   aren't logged.
-* **Each entry** has the date and time, what was done (with the path or drive), the browser and system it came from
-  (for example *Safari on iPhone*), and the device's name and address, such as *my-laptop (192.168.1.23)* (since
-  2.22.3; the name comes from a reverse lookup on your network, usually your router's DNS, and only the address
-  shows when the network doesn't know a name). Entries from the device you're using say **This device**. The
-  log never holds passwords or session tokens: a device is told apart by a short tag made from a hash.
+* **Each entry** is one short row: the date and time, what was done (with the path or drive), and the device's
+  name (or address). Tap it to open the details, each on its own line: **Host name** (from a reverse lookup on your
+  network, usually your router's DNS; since 2.22.3), **IP address**, **Browser** (for example *Safari on iPhone*),
+  **Device** (*This device* for the one you're using), **Admin mode** and **Result**. Sign-ins show as
+  **Successful sign-in** (since 2.22.4). The log never holds passwords or session tokens: a device is told apart by
+  a short tag made from a hash.
 * **Pages**: **Show 25 / 50 / 100 per page** (25 is the default, and your choice is remembered in that browser), with
   **Newer** / **Older** and first / last page buttons. The top shows how many entries there are and how much room
   the log takes on the Pi.

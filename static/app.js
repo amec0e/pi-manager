@@ -20,6 +20,16 @@
     (kids || []).forEach(function (c) { if (c !== null && c !== undefined && c !== false) e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
     return e;
   }
+  // Text with warnings in it: the parts between {! and !} (the consequences and pitfalls: what's lost, what stops,
+  // what can't be undone) are shown in red; the rest as normal text. W('...') marks a part.
+  function W(t) { return '{!' + t + '!}'; }
+  function rich(node, text) {
+    node.textContent = '';
+    String(text || '').split(/\{!([\s\S]*?)!\}/).forEach(function (part, i) {
+      if (part) node.appendChild(i % 2 ? el('span', { cls: 'warn-txt', text: part }) : document.createTextNode(part));
+    });
+    return node;
+  }
   function svg(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }
 
   // ---------------------------------------------------------------- (i) info buttons
@@ -53,7 +63,7 @@
     var t = typeof b.tipText === 'function' ? b.tipText() : b.tipText;
     p.textContent = '';
     if (b.tipTitle) p.appendChild(el('b', { text: b.tipTitle }));
-    String(t || '').split('\n').forEach(function (line) { if (line) p.appendChild(el('p', { text: line })); });
+    String(t || '').split('\n').forEach(function (line) { if (line) p.appendChild(rich(el('p'), line)); });
     p.setAttribute('aria-label', b.tipTitle || 'More information');
     p.hidden = false; tipOpen = b; b.setAttribute('aria-expanded', 'true');
     // always right under the (i) that was pressed (above it only when there's no room below), with a small arrow to it
@@ -202,7 +212,7 @@
   function ask(o) {   // {title, text, label, value, type, ok, danger, input:false, alt: 'third button' (resolves 'alt'), cancel: 'label'}
     return new Promise(function (resolve) {
       if (modalDone) modalDone(null);
-      $('modalTitle').textContent = o.title; $('modalText').textContent = o.text || ''; $('modalText').hidden = !o.text;
+      $('modalTitle').textContent = o.title; rich($('modalText'), o.text); $('modalText').hidden = !o.text;
       $('modalErr').textContent = '';
       if (o.err) $('modalErr').appendChild(el('div', { cls: 'flash error', role: 'alert', text: o.err }));
       var inp = $('modalInput');
@@ -270,8 +280,8 @@
   $('logout').addEventListener('click', async function () {
     var n = TM.list.filter(function (t) { return t.alive; }).length;
     var ok = await ask({ title: 'Sign out?', input: false, ok: 'Sign out',
-      text: 'You\u2019ll need the password to sign in again.' + (n ? ' Your ' + (n === 1 ? 'open terminal' : n + ' open terminals') + ' will close.' : '') +
-        (adminLeft() ? ' Admin mode ends too.' : '') + ' Zips, extracts and image writes that are running carry on.' });
+      text: 'You\u2019ll need the password to sign in again.' + (n ? ' ' + W('Your ' + (n === 1 ? 'open terminal' : n + ' open terminals') + ' will close.') : '') +
+        (adminLeft() ? ' ' + W('Admin mode ends too.') : '') + ' Zips, extracts and image writes that are running carry on.' });
     if (!ok) return;
     if (!(await leaveOk())) return;
     termHide();                                                  // stop the terminal's reads first
@@ -393,7 +403,7 @@
   // ---------------------------------------------------------------- Activity (menu, under Dashboard)
   // The log the Pi keeps of every change made from this page (and sign-ins). Pages of 25, 50 or 100;
   // only admin mode can clear it.
-  var AL = { page: 1, pages: 1, per: 25, busy: false };
+  var AL = { page: 1, pages: 1, per: 25, busy: false, open: {} };
   try { AL.per = [25, 50, 100].indexOf(+localStorage.getItem('pfm.alogPer')) >= 0 ? +localStorage.getItem('pfm.alogPer') : 25; } catch (e) { /* private mode */ }
   $('alogPer').value = String(AL.per);
   function fullTime(t) {
@@ -408,13 +418,25 @@
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     if (d.page > d.pages && d.total) { alogLoad(d.pages); return; }      // the log got shorter (cleared, or trimmed)
     var list = $('alogList'); list.textContent = '';
+    var ACT_NAMES = { 'Signed in': 'Successful sign-in' };   // older entries, logged before the wording changed
     d.items.forEach(function (e) {
-      var where = e.host ? e.host + (e.ip ? ' (' + e.ip + ')' : '') : e.ip;   // the device's name when the network knows it
-      var who = el('small', { cls: 'alog-who', text: [e.who && e.who === d.me ? 'This device' : '', e.dev, where].filter(Boolean).join(' \u00b7 ') });
+      // a short row (when, what, where from); tap it for the details, each on its own line
+      var me = e.who && e.who === d.me, what = ACT_NAMES[e.what] || e.what, key = e.t + '|' + e.what;
       var t = el('time', { cls: 'alog-t', text: fullTime(e.t) }); t.setAttribute('datetime', new Date(e.t * 1000).toISOString());
-      list.appendChild(el('div', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [t,
-        el('div', { cls: 'alog-what' }, [el('span', { cls: 'alog-txt', text: e.what }), e.admin ? el('span', { cls: 'chip', text: 'admin' }) : null,
-          e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' }), who])]));
+      var sum = el('summary', {}, [t,
+        el('span', { cls: 'alog-what' }, [el('span', { cls: 'alog-txt', text: what }), e.admin ? el('span', { cls: 'chip', text: 'admin' }) : null,
+          e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' })]),
+        el('small', { cls: 'alog-who', text: [me ? 'This device' : '', e.host || e.ip].filter(Boolean).join(' \u00b7 ') })]);
+      var kv = el('dl', { cls: 'alog-kv' });
+      [['Host name', e.host || 'Not known on your network'], ['IP address', e.ip || '\u2014'], ['Browser', e.dev || '\u2014'],
+        ['Device', me ? 'This device (the one you\u2019re using now)' : 'Another device or browser'],
+        ['Admin mode', e.admin ? 'Yes' : 'No'], ['Result', e.ok ? 'Done' : 'Failed']].forEach(function (r) {
+        kv.appendChild(el('dt', { text: r[0] })); kv.appendChild(el('dd', { text: r[1] }));
+      });
+      var row = el('details', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [sum, kv]);
+      if (AL.open[key]) row.open = true;
+      row.addEventListener('toggle', function () { if (row.open) AL.open[key] = 1; else delete AL.open[key]; });
+      list.appendChild(row);
     });
     $('alogEmpty').hidden = d.total > 0;
     $('alogSum').textContent = d.total ? d.total.toLocaleString() + (d.total === 1 ? ' entry' : ' entries') + ' \u00b7 ' + fmt(d.size) + ' on the Pi' : '';
@@ -437,7 +459,7 @@
   $('alogLast').addEventListener('click', function () { alogLoad(AL.pages || 1); });
   $('alogClear').addEventListener('click', async function () {
     var a = await ask({ title: 'Clear the activity log?', input: false, ok: 'Clear log', danger: true,
-      text: 'Every entry is deleted from the Pi, for everyone. This can\u2019t be undone. The log then starts again with a line saying you cleared it.' });
+      text: W('Every entry is deleted from the Pi, for everyone. This can\u2019t be undone.') + ' The log then starts again with a line saying you cleared it.' });
     if (a !== true) return;
     if (!(await needAdmin('Clearing the activity log'))) return;
     var d = await api('activity/clear', {});
@@ -1306,7 +1328,7 @@
       var body = $('dopBody'); body.textContent = '';
       (o.fields || []).forEach(function (f) { body.appendChild(f); });
       $('dopConfirmWrap').hidden = !o.confirm;
-      $('dopWarn').textContent = o.warn || ''; $('dopWarn').hidden = !o.warn;
+      rich($('dopWarn'), o.warn); $('dopWarn').hidden = !o.warn;
       $('dopConfirmLabel').textContent = o.confirm ? 'Type ' + o.confirm + ' to confirm' : '';
       $('dopConfirm').value = ''; $('dopErr').textContent = '';
       $('dopOk').textContent = o.ok || 'OK'; $('dopOk').classList.toggle('danger', !!o.danger);
@@ -1466,7 +1488,7 @@
     box.hidden = !ops.length; if (!ops.length) return;
     $('ptQueueTxt').textContent = ops.length + (ops.length === 1 ? ' change' : ' changes') + ' waiting. Nothing is done to the drive until you press Apply.';
     var ol = $('ptQueueList'); ol.textContent = '';
-    ops.forEach(function (o) { ol.appendChild(el('li', { text: o.desc })); });
+    ops.forEach(function (o) { ol.appendChild(rich(el('li'), o.desc)); });
   }
   $('ptUndo').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (!k || !DV.qs[k.name]) return; DV.qs[k.name].pop(); if (!DV.qs[k.name].length) delete DV.qs[k.name]; DV.sel = { disk: k.name }; ptRender(); });
   $('ptClear').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (!k) return; delete DV.qs[k.name]; DV.sel = { disk: k.name }; ptRender(); });
@@ -1477,10 +1499,10 @@
     if (!k.protect && !(await needAdmin('Applying the changes'))) return false;
     k = diskByName(k.name) || k;
     var erase = ops.some(function (o) { return /^(table|delete|format)$/.test(o.op); });
-    var ol = el('ol', { cls: 'pm-qlist' }); ops.forEach(function (o) { ol.appendChild(el('li', { text: o.desc })); });
+    var ol = el('ol', { cls: 'pm-qlist' }); ops.forEach(function (o) { ol.appendChild(rich(el('li'), o.desc)); });
     var m = mounted(k).filter(function (x) { return !k.parts.some(function (p) { return p.inUse && p.mounts.indexOf(x) >= 0; }); });
     if (!(await dop({ title: 'Apply ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.model + ' (' + k.name + ')?', fields: [ol], confirm: k.name, danger: true, ok: 'Apply changes',
-      warn: (erase ? 'Are you sure? Deleting or formatting a partition, or a new partition table, erases its files for good: there is no undo once it runs. ' : 'Are you sure? ') +
+      warn: (erase ? 'Are you sure? ' + W('Deleting or formatting a partition, or a new partition table, erases its files for good: there is no undo once it runs.') + ' ' : 'Are you sure? ') +
         'The changes run in this order. Resizing rewrites the file system, so back up anything important first. Don\u2019t unplug the drive or switch off the Pi until it\u2019s finished.' +
         (m.length ? ' Mounted partitions are unmounted first (' + m.join(', ') + ').' : '') }))) return false;
     flash('ok', 'Applying ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.name + '\u2026 this can take a while.');
@@ -1504,9 +1526,9 @@
     v = v || pmSim(k);
     var t = fSelect('Partition table', [['gpt', 'GPT (recommended: any size, up to 128 partitions)'], ['msdos', 'MBR / msdos (older devices, up to 4 partitions, 2 TB)']], 'gpt');
     if (!(await dop({ title: 'New partition table on ' + k.model + ' (' + k.name + ')', fields: [t], ok: 'Add to the list',
-      warn: 'When applied, this erases EVERYTHING on ' + k.name + ' (' + fmt(k.size) + '): all partitions and their files.' }))) return;
+      warn: W('When applied, this erases EVERYTHING on ' + k.name + ' (' + fmt(k.size) + '): all partitions and their files.') }))) return;
     DV.sel = { disk: k.name };
-    pmQueue(k, { op: 'table', table: t.input.value, desc: 'New ' + (t.input.value === 'gpt' ? 'GPT' : 'MBR') + ' partition table (erases everything on ' + k.name + ')' });
+    pmQueue(k, { op: 'table', table: t.input.value, desc: 'New ' + (t.input.value === 'gpt' ? 'GPT' : 'MBR') + ' partition table ' + W('(erases everything on ' + k.name + ')') });
   }
   $('ptTable').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (k && !pmLocked(k)) ptTable(k); });
   async function ptCreate(k, v, f) {
@@ -1526,13 +1548,13 @@
   async function ptFormat(k, v, p) {
     var fs = fSelect('File system', fsOptions(false), p.fstype === 'vfat' ? 'fat32' : (['ext4', 'exfat', 'ntfs'].indexOf(p.fstype) >= 0 ? p.fstype : 'ext4')), lab = fText('Name (label)', p.label || '', 32);
     if (!(await dop({ title: 'Format ' + partName(p) + ' (' + p.path + ')', fields: [fs, lab], ok: 'Add to the list',
-      warn: 'When applied, this erases every file on ' + p.path + ' (' + fmt(p.size) + ', ' + fsName(p) + ').' }))) return;
+      warn: W('When applied, this erases every file on ' + p.path + ' (' + fmt(p.size) + ', ' + fsName(p) + ').') }))) return;
     pmQueue(k, { op: 'format', partn: p.partn, fs: fs.input.value, label: lab.input.value,
-      desc: 'Format ' + p.path + ' as ' + ((DV.data.fsNames || {})[fs.input.value] || fs.input.value) + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') + ' (erases its files)' });
+      desc: 'Format ' + p.path + ' as ' + ((DV.data.fsNames || {})[fs.input.value] || fs.input.value) + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') + ' ' + W('(erases its files)') });
   }
   async function ptDelete(k, v, p) {
     if (!(await dop({ title: 'Delete ' + partName(p) + ' (' + p.path + ')', ok: 'Add to the list',
-      warn: 'When applied, the partition and every file on it (' + fmt(p.size) + ', ' + fsName(p) + ') are deleted.' }))) return;
+      warn: W('When applied, the partition and every file on it (' + fmt(p.size) + ', ' + fsName(p) + ') are deleted.') }))) return;
     if (p.pend === 'new') {                // a partition that only exists in the list: take it (and its changes) out instead
       DV.qs[k.name] = DV.qs[k.name].filter(function (o) { return !(o.op === 'create' && o.want === p.partn) && o.partn !== p.partn; });
       if (!DV.qs[k.name].length) delete DV.qs[k.name];
@@ -1551,7 +1573,7 @@
     size.addEventListener('change', upd); upd();
     if (max === cur) note.textContent = 'There is no free space right after this partition, so it can only shrink.';
     if (!(await dop({ title: 'Resize ' + partName(p) + ' (' + p.path + ')', fields: [size, note], ok: 'Add to the list',
-      warn: 'When applied, resizing rewrites the partition table and the file system. Files are kept, but back up anything important first.',
+      warn: 'When applied, resizing rewrites the partition table and the file system. Files are kept, but ' + W('back up anything important first.'),
       check: function () { var x = size.value(); return x === cur ? 'Choose a different size.' : x > max ? 'At most ' + max + ' MiB.' : x < 8 ? 'That\u2019s too small.' : ''; } }))) return;
     pmQueue(k, { op: 'resize', partn: p.partn, size: size.value() * MIB, desc: 'Resize ' + p.path + ' from ' + fmt(p.size) + ' to ' + fmt(size.value() * MIB) });
   }
@@ -1579,7 +1601,7 @@
     var err = '';
     for (;;) {
       var pw = await ask({ title: 'Unlock system drives', type: 'password', label: 'Admin password', ok: 'Unlock system drives', danger: true, err: err,
-        text: 'The Pi is running from these drives. For 10 minutes (with admin mode) you can change the partitions on them that the running system isn\u2019t using, and back them up live. The partitions it uses, like / and /boot/firmware, always stay locked. A mistake here can stop the Pi from starting, so check each change before you apply it.' });
+        text: 'The Pi is running from these drives. For 10 minutes (with admin mode) you can change the partitions on them that the running system isn\u2019t using, and back them up live. The partitions it uses, like / and /boot/firmware, always stay locked. ' + W('A mistake here can stop the Pi from starting, so check each change before you apply it.') });
       if (pw === null) return false;
       if (!pw) { err = 'Type the admin password.'; continue; }
       var d = await api('admin/unlock', { password: pw, system: true });
@@ -1668,7 +1690,7 @@
     k = diskByName(k.name);
     if (!k || k.protect) { flash('error', 'That drive can\u2019t be written.'); iwRender(); return; }
     if (!(await dop({ title: 'Write ' + DV.img.name + ' to ' + k.model + '?', confirm: k.name, danger: true, ok: 'Erase and write',
-      warn: warnText(k, 'EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.') }))) return;
+      warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.')) }))) return;
     clearTimeout(DV.jobTimer); DV.job = null; $('iwJob').hidden = true;
     var d = await api('image/start', { p: DV.img.rel, dev: k.name, fp: k.fp, confirm: k.name, verify: $('iwVerify').checked });
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return; }
@@ -1826,7 +1848,7 @@
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
       text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + '. ' + (k.protect
-        ? 'The Pi is running from this drive, so it\u2019s copied live: nothing is unmounted, and files that change during the copy (logs, databases) may not match in the image. Stop busy programs first if you can. The drive itself is only read.'
+        ? 'The Pi is running from this drive, so it\u2019s copied live: nothing is unmounted, and ' + W('files that change during the copy (logs, databases) may not match in the image. Stop busy programs first if you can.') + ' The drive itself is only read.'
         : 'The card is set read-only while it\u2019s read, and its partitions are unmounted first.') + ' This can take a while on a slow card reader.' }))) return;
     sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: +sdVal('sdbkextra'), compress: sdVal('sdbkcomp') || '',
       compare: $('sdBkCompare').checked, autoexpand: $('sdBkAuto').checked, overwrite: $('sdBkOver').checked });
@@ -1837,14 +1859,14 @@
     k = diskByName(k.name); if (!k || k.protect) { flash('error', 'That drive can\u2019t be written.'); sdRender(); return; }
     var img = sdRel($('sdRsImg').value);
     if (!(await dop({ title: 'Restore ' + img.split('/').pop() + ' to ' + k.model + '?', confirm: k.name, danger: true, ok: 'Erase and restore',
-      warn: warnText(k, 'EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.') }))) return;
+      warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.')) }))) return;
     sdStart({ op: 'restore', img: img, dev: k.name, fp: k.fp, confirm: k.name, expand: $('sdRsExpand').checked, verify: $('sdRsVerify').checked });
   });
   $('sdShGo').addEventListener('click', async function () {
     if (!(await needAdmin('SD Imager'))) return;
     var img = sdRel($('sdShImg').value);
     if (!(await ask({ title: 'Shrink ' + img.split('/').pop() + '?', input: false, ok: 'Shrink',
-      text: 'The image is changed in place (its system is made smaller and the file is cut). Keep a copy first if it\u2019s the only one.' }))) return;
+      text: W('The image is changed in place (its system is made smaller and the file is cut). Keep a copy first if it\u2019s the only one.') }))) return;
     sdStart({ op: 'shrink', img: img, extra: +sdVal('sdshextra'), autoexpand: $('sdShAuto').checked });
   });
   $('sdVfGo').addEventListener('click', async function () {
@@ -1893,7 +1915,7 @@
   async function sdCancelJob(id) {
     var j = SD.job && SD.job.id === id ? SD.job : null;
     if (!(await ask({ title: 'Stop SD Imager?', input: false, danger: true, ok: 'Stop',
-      text: j && j.op === 'restore' ? 'The card will be left half-written and won\u2019t start until you restore it again or format it.' : 'SD Imager cleans up after itself: an unfinished image is deleted and the card is made writable again.' }))) return;
+      text: j && j.op === 'restore' ? W('The card will be left half-written and won\u2019t start until you restore it again or format it.') : 'SD Imager cleans up after itself: an unfinished image is deleted and the card is made writable again.' }))) return;
     await api('image/cancel', { id: id });
   }
 
@@ -1996,8 +2018,8 @@
     var upd = document.querySelector('input[name="vtact"][value="update"]');
     upd.disabled = !(k && k.ventoy); upd.parentNode.classList.toggle('off', upd.disabled);
     if (upd.disabled && act === 'update') { document.querySelector('input[name="vtact"][value="install"]').checked = true; act = 'install'; }
-    $('vtActHint').textContent = act === 'update' ? 'Replaces only Ventoy\u2019s own boot files. Your ISO files and everything else on the stick stay. The partition style and Secure Boot setting stay as they are.'
-      : 'Erases the whole stick and makes two partitions: a big exFAT one for your ISO files, and a small VTOYEFI one Ventoy starts from.';
+    rich($('vtActHint'), act === 'update' ? 'Replaces only Ventoy\u2019s own boot files. Your ISO files and everything else on the stick stay. The partition style and Secure Boot setting stay as they are.'
+      : W('Erases the whole stick') + ' and makes two partitions: a big exFAT one for your ISO files, and a small VTOYEFI one Ventoy starts from.');
     $('vtInstOpts').hidden = act !== 'install';
     var style = (document.querySelector('input[name="vtstyle"]:checked') || {}).value;
     $('vtStyleHint').textContent = VT_STYLE[style] || '';
@@ -2017,10 +2039,10 @@
     var gpt = (document.querySelector('input[name="vtstyle"]:checked') || {}).value === 'gpt', secure = $('vtSecure').checked;
     var ok = act === 'install'
       ? await dop({ title: 'Install Ventoy ' + VT.info.installed + ' on ' + k.model + '?', confirm: k.name, danger: true, ok: 'Erase and install',
-          warn: warnText(k, 'EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is erased. ' +
+          warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is erased.') + ' ' +
             'It gets ' + (gpt ? 'GPT' : 'MBR') + ', Secure Boot ' + (secure ? 'on' : 'off') + ', an exFAT partition called \u201c' + label + '\u201d' + (reserve ? ' and ' + reserve + ' MiB left free at the end' : '') + '.') })
       : await dop({ title: 'Update Ventoy on ' + k.model + '?', confirm: k.name, danger: false, ok: 'Update',
-          warn: warnText(k, 'Ventoy\u2019s boot files on ' + k.name + ' are replaced with version ' + VT.info.installed + '. Your ISO files stay.') });
+          warn: warnText(k, W('Ventoy\u2019s boot files on ' + k.name + ' are replaced with version ' + VT.info.installed + '.') + ' Your ISO files stay.') });
     if (!ok) return;
     var d = await api('ventoy/start', { dev: k.name, fp: k.fp, confirm: k.name, mode: act, gpt: gpt, secure: secure, label: label, reserve: reserve });
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return; }
@@ -2332,7 +2354,7 @@
   }
   async function termClose(t) {
     if (t.alive && !(await ask({ title: 'Close ' + (t.root ? 'root' : '') + ' terminal ' + t.n + '?', danger: true, input: false, ok: 'Close',
-      text: 'Anything still running in it will be stopped.' }))) return;
+      text: W('Anything still running in it will be stopped.') }))) return;
     var d = await api('term/close', { id: t.id });
     if (d.status !== 200 && d.status !== 404) { if (d.status !== 401) errorFlash(d); return; }
     var i = TM.list.indexOf(t);
@@ -2499,7 +2521,7 @@
       if (!adminLeft()) return;
     }
     var words = { restart: ['Restart ' + name + '?', 'Restart', 'Stops it and starts it again.'],
-      stop: ['Stop ' + name + '?', 'Stop', 'It stays stopped until you start it again (or until the Pi reboots, if it starts at boot).'],
+      stop: ['Stop ' + name + '?', 'Stop', W('It stays stopped until you start it again') + ' (or until the Pi reboots, if it starts at boot).'],
       start: ['Start ' + name + '?', 'Start', 'Starts it now.'] }[action];
     var ok = await ask({ title: words[0], text: words[2], input: false, ok: words[1], danger: action === 'stop' });
     if (!ok) return;
@@ -2613,7 +2635,7 @@
     var ok = await ask({ title: sig === 'kill' ? 'Force kill ' + plabel(p) + '?' : 'End ' + plabel(p) + '?', input: false, danger: true,
       ok: sig === 'kill' ? 'Force kill' : 'End process',
       text: 'PID ' + p.pid + ' · ' + p.user + (p.cmd ? '\n' + p.cmd.slice(0, 200) : '') + '\n' +
-        (sig === 'kill' ? 'Stops it immediately, without letting it save anything.' : 'Asks it to close normally.') +
+        (sig === 'kill' ? W('Stops it immediately, without letting it save anything.') : 'Asks it to close normally.') +
         (p.uid !== S.pr.data.me ? ' It belongs to ' + p.user + ', so this needs admin mode.' : '') });
     if (!ok) return;
     var d = await api('procs/signal', { pid: p.pid, sig: sig });
@@ -2950,8 +2972,8 @@
   function verApt(pkgs) {
     ask({ title: 'Update ' + (pkgs.length === 1 ? pkgs[0] : pkgs.length + ' packages') + '?', input: false, ok: 'Update',
       text: 'Runs apt to install the newer version' + (pkgs.length === 1 ? '' : 's') + ' of ' + pkgs.join(', ') + ' from your OS\u2019s package servers. Your settings in /etc are kept.' +
-        (pkgs.indexOf('lighttpd') >= 0 || pkgs.indexOf('lighttpd-mod-openssl') >= 0 ? '\nlighttpd restarts as part of its update, so this page and your other sites blink for a moment.' : '') +
-        (pkgs.indexOf('python3') >= 0 ? '\nPi-Manager keeps using the Python it started with until it restarts (sudo systemctl restart pi-manager pi-manager-admin).' : '') }).then(function (ok) {
+        (pkgs.indexOf('lighttpd') >= 0 || pkgs.indexOf('lighttpd-mod-openssl') >= 0 ? '\n' + W('lighttpd restarts as part of its update, so this page and your other sites blink for a moment.') : '') +
+        (pkgs.indexOf('python3') >= 0 ? '\n' + W('Pi-Manager keeps using the Python it started with until it restarts') + ' (sudo systemctl restart pi-manager pi-manager-admin).' : '') }).then(function (ok) {
       if (ok) verStart('versions/update', { pkgs: pkgs }, 'Updating packages');
     });
   }
@@ -2965,8 +2987,8 @@
     var ver = me.latest;
     ask({ title: 'Update Pi-Manager to ' + ver + '?', input: false, ok: 'Update', wide: true,
       text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
-        '\n\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close (anything in tmux keeps running).' +
-        '\nWhen it\u2019s done, a message says so. Press OK to sign out, then sign in again on the new version. Other devices are signed out too.' }).then(function (ok) {
+        '\n' + W('\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close') + ' (anything in tmux keeps running).' +
+        '\nWhen it\u2019s done, a message says so. ' + W('Press OK to sign out, then sign in again on the new version. Other devices are signed out too.') }).then(function (ok) {
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
     });
   }
@@ -2992,7 +3014,7 @@
     if (seen) {                                      // first say so here; OK goes to the new version's sign-in page (it signed everyone out)
       stopPoll();
       ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, info: true, ok: 'OK',
-        text: 'The update finished and your settings were kept.\nPress OK to sign out. Then sign in again on the new version.' }).then(function () {
+        text: 'The update finished and your settings were kept.\n' + W('Press OK to sign out. Then sign in again on the new version.') }).then(function () {
         api('logout', {}, { quiet: true, timeout: 3000 }).catch(function () {}).then(function () { newVersion(ver); });
       });
       return;
@@ -3449,7 +3471,7 @@
     var chown = og !== st.e.owner || gg !== st.e.group || rec, chmod = (m & 0o3777) !== (st.e.mode & 0o3777);
     if (!chown && !chmod) { closePerm(); return; }
     if (rec && !(await ask({ title: 'Change everything inside?', danger: true, input: false, ok: 'Change all',
-      text: 'Every file and folder inside ' + show(st.p) + ' will belong to ' + og + ' (group ' + gg + '). This can\u2019t be undone in one step.' }))) return;
+      text: 'Every file and folder inside ' + show(st.p) + ' will belong to ' + og + ' (group ' + gg + '). ' + W('This can\u2019t be undone in one step.') }))) return;
     if (st.needAdmin) {
       $('perm').hidden = true;
       await unlockAdmin(true, 'Saving the owner and permissions of \u201c' + st.e.name + '\u201d');
@@ -3475,10 +3497,10 @@
     var rec = false;
     if (isDir) {
       var c = await ask({ title: 'Delete folder', danger: true, ok: 'Delete', label: 'Type DELETE to also remove everything inside it',
-        text: show(p) + '\nLeave the box empty to delete it only if it is empty. This cannot be undone.' });
+        text: show(p) + '\nLeave the box empty to delete it only if it is empty. ' + W('This cannot be undone.') });
       if (c === null) return; rec = c.trim() === 'DELETE';
     } else {
-      var ok = await ask({ title: 'Delete file', text: show(p) + '\nThis cannot be undone.', input: false, danger: true, ok: 'Delete' });
+      var ok = await ask({ title: 'Delete file', text: show(p) + '\n' + W('This cannot be undone.'), input: false, danger: true, ok: 'Delete' });
       if (!ok) return;
     }
     api('delete', { p: p, recursive: rec }).then(function (d) { after(d, 'Deleted "' + base(p) + '".'); });
@@ -3707,7 +3729,7 @@
     var dirs = items.some(function (e) { return e.type === 'dir'; });
     var names = items.slice(0, 6).map(function (e) { return e.name; }).join(', ') + (items.length > 6 ? ' and ' + (items.length - 6) + ' more' : '');
     var c = await ask({ title: 'Delete ' + items.length + ' item' + (items.length === 1 ? '' : 's'), danger: true, ok: 'Delete',
-      text: names + '\nThis cannot be undone.' + (dirs ? ' Leave the box empty to delete folders only if they are empty.' : ''),
+      text: names + '\n' + W('This cannot be undone.') + (dirs ? ' Leave the box empty to delete folders only if they are empty.' : ''),
       label: dirs ? 'Type DELETE to also remove everything inside the folders' : '', input: dirs ? undefined : false });
     if (c === null || c === undefined) return;
     var rec = typeof c === 'string' && c.trim() === 'DELETE', ok = 0, bad = [];
@@ -4004,8 +4026,8 @@
     if (sd) {                                        // no percentage from sdimager: its steps, the time, and a moving bar
       pct = j.state === 'done' ? 100 : run ? Math.min(95, 8 + (j.steps || 0) * 9) : 0;
       var secs = Math.round(((j.ended || Date.now() / 1000) - j.started)), tm = (secs >= 60 ? Math.floor(secs / 60) + ' min ' : '') + (secs % 60) + ' s';
-      o.stat.textContent = run ? (j.phase || 'Working\u2026') + ' \u00b7 ' + tm : j.state === 'done' ? 'Done in ' + tm + ': ' + sdDoneText(j)
-        : j.state === 'cancelled' ? 'Stopped.' + (j.op === 'restore' ? ' The card is half-written; restore it again or format it.' : '') : 'Failed' + (j.error ? ': ' + j.error : '.');
+      rich(o.stat, run ? (j.phase || 'Working\u2026') + ' \u00b7 ' + tm : j.state === 'done' ? 'Done in ' + tm + ': ' + sdDoneText(j)
+        : j.state === 'cancelled' ? 'Stopped.' + (j.op === 'restore' ? ' ' + W('The card is half-written; restore it again or format it.') : '') : 'Failed' + (j.error ? ': ' + j.error : '.'));
     } else if (vt) {
       pct = j.state === 'done' ? 100 : j.state === 'error' ? 0 : Math.round(100 * (Math.max(0, VT_PH.indexOf(j.phase)) + 0.5) / VT_PH.length);
       o.stat.textContent = run ? (VT_PHN[j.phase] || j.phase) + ' ' + j.dev + '\u2026 ' + pct + '%' + ' \u00b7 can\u2019t be stopped part-way'
@@ -4098,7 +4120,7 @@
     });
   }
   async function iwCancelJob(id) {
-    if (!(await ask({ title: 'Stop writing?', input: false, danger: true, ok: 'Stop', text: 'The drive will be left half-written and won\u2019t work until you write it again or format it.' }))) return;
+    if (!(await ask({ title: 'Stop writing?', input: false, danger: true, ok: 'Stop', text: W('The drive will be left half-written and won\u2019t work until you write it again or format it.') }))) return;
     await api('image/cancel', { id: id });
   }
 
