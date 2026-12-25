@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.21.0"
+VERSION = "2.21.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -2695,9 +2695,11 @@ VENTOY_SRC = {"latest_api": "https://api.github.com/repos/ventoy/Ventoy/releases
                        "https://sourceforge.net/projects/ventoy/files/v{v}/sha256.txt/download"]}
 VENTOY_SRC.update(CFG.get("ventoy_sources") or {})          # (tests point these at a local copy)
 _vt_latest = {"t": 0, "v": None, "err": None}
-UPDATE_REPO = str(CFG.get("update_repo") or "amec0e/pi-manager")    # where new versions of Pi-Manager are released
+UPDATE_REPO = str(CFG.get("update_repo") or "amec0e/pi-manager")    # new versions of Pi-Manager: the main branch of this repo
 _pm_latest = {"t": 0, "v": None, "url": None, "err": None}
-UPDATE_API = str(CFG.get("update_api") or "https://api.github.com").rstrip("/")   # (tests point this at a local copy)
+UPDATE_RAW = str(CFG.get("update_raw") or "https://raw.githubusercontent.com").rstrip("/")   # (tests point these
+UPDATE_API = str(CFG.get("update_api") or "https://api.github.com").rstrip("/")              #  three at a local copy)
+UPDATE_ZIP = str(CFG.get("update_zip") or "https://codeload.github.com").rstrip("/")
 SELF_DIR = CFG.get("self_update_dir") or "/var/cache/pi-manager-update"     # root's work folder for updating Pi-Manager itself
 
 
@@ -2706,34 +2708,24 @@ def _vtuple(v):
 
 
 def pm_latest():
-    """The newest Pi-Manager release on GitHub (cached for an hour) -> (version, release page, error). Only reads the
-    public release list: nothing about this Pi is sent."""
+    """The newest Pi-Manager: the VERSION file on the main branch of UPDATE_REPO (cached for an hour)
+    -> (version, page with the changes, error). Only that public file is read: nothing about this Pi is sent."""
     now = time.time()
     if now - _pm_latest["t"] < 3600 and (_pm_latest["v"] or _pm_latest["err"]):
         return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
     import urllib.request
     v, err = None, None
-    page = "https://github.com/%s/releases/latest" % UPDATE_REPO
     try:
-        rq = urllib.request.Request("%s/repos/%s/releases/latest" % (UPDATE_API, UPDATE_REPO),
-                                    headers={"User-Agent": "pi-manager", "Accept": "application/vnd.github+json"})
+        rq = urllib.request.Request("%s/%s/main/VERSION" % (UPDATE_RAW, UPDATE_REPO), headers={"User-Agent": "pi-manager", "Cache-Control": "no-cache"})
         with urllib.request.urlopen(rq, timeout=10) as r:
-            tag = json.loads(r.read(1 << 20) or b"{}").get("tag_name") or ""
-        m = re.match(r"^v?(\d+\.\d+\.\d+)$", tag)
+            txt = r.read(256).decode("utf-8", "replace").strip()
+        m = re.match(r"^v?(\d{1,3}\.\d{1,3}\.\d{1,3})$", txt)
         v = m.group(1) if m else None
+        err = None if v else "its VERSION file doesn't hold a version"
     except Exception as e:  # noqa
         err = str(e)[:120]
-    if not v:
-        try:                                           # the API can be rate limited: the releases page redirects too
-            rq = urllib.request.Request(page, headers={"User-Agent": "pi-manager"})
-            with urllib.request.urlopen(rq, timeout=10) as r:
-                m = re.search(r"/tag/v?(\d+\.\d+\.\d+)$", r.geturl())
-            v = m.group(1) if m else None
-            err = None if v else (err or "no release yet")
-        except Exception as e:  # noqa
-            err = err or str(e)[:120]
-    url = "https://github.com/%s/releases/tag/v%s" % (UPDATE_REPO, v) if v else page
-    _pm_latest.update(t=now, v=v, url=url, err=None if v else ("Couldn't check GitHub for a new version (%s)." % err))
+    _pm_latest.update(t=now, v=v, url="https://github.com/%s/commits/main" % UPDATE_REPO,
+                      err=None if v else ("Couldn't check GitHub for a new version (%s)." % err))
     return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
 
 
@@ -2954,10 +2946,38 @@ def _zip_extract_safe(zpath, dst):
     return os.path.join(dst, tops.pop())
 
 
+def _git_blob_sha(path):
+    """The id git gives a file's contents (sha1 of "blob <size>\\0" + the bytes)."""
+    h = hashlib.sha1()
+    h.update(b"blob %d\0" % os.path.getsize(path))
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _get_json(curl, url, dst, what):
+    ok, msg = _curl_small(curl, url, dst, 8 << 20)
+    if not ok:
+        raise Fail(502, "Couldn't get %s from GitHub%s. (Is the Pi online? GitHub also allows only 60 of these "
+                        "questions an hour per address; try again later.)" % (what, (" (" + msg + ")") if msg else ""))
+    try:
+        with open(dst, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        raise Fail(502, "GitHub's answer about %s didn't make sense. Try again later." % what)
+    finally:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+
+
 def self_update_run(j):
-    """Update Pi-Manager to a newer GitHub release: fetch the release's zip, check it against the SHA-256 that
-    GitHub (or the release's own .sha256 file) gives for it, unpack it, then start its setup with every setting
-    kept. Setup restarts Pi-Manager (this helper too), so it runs on its own, outside this process."""
+    """Update Pi-Manager to the newer version on the main branch of UPDATE_REPO. It takes main's newest commit,
+    downloads exactly that commit as a zip, and checks every file in it against the list GitHub gives for that
+    commit (each file's git checksum, and no file more or less). Then it starts the new setup with every
+    setting kept. Setup restarts Pi-Manager (this helper too), so it runs on its own, outside this process."""
     v = j["version"]
     curl = tool("curl")
     if not curl:
@@ -2969,63 +2989,55 @@ def self_update_run(j):
         if n.startswith(("x-", ".part", "release")):
             pth = os.path.join(SELF_DIR, n)
             shutil_rmtree(pth) if os.path.isdir(pth) else os.unlink(pth)
-    j["phase"] = "Asking GitHub about Pi-Manager %s…" % v
-    meta = os.path.join(SELF_DIR, "release.json")
-    ok, msg = _curl_small(curl, "%s/repos/%s/releases/tags/v%s" % (UPDATE_API, UPDATE_REPO, v), meta, 1 << 20)
-    if not ok:
-        raise Fail(502, "Couldn't get Pi-Manager %s's release from GitHub%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
-    try:
-        rel = json.load(open(meta, encoding="utf-8"))
-    except (OSError, ValueError):
-        raise Fail(502, "GitHub's answer about the release didn't make sense. Try again later.")
-    assets = [a for a in rel.get("assets") or [] if isinstance(a, dict)]
-    zips = [a for a in assets if re.match(r"^pi-(file)?manager[\w.-]*\.zip$", str(a.get("name") or ""))]
-    if not zips:
-        raise Fail(502, "Pi-Manager %s's release has no zip to install." % v)
-    za = zips[0]
-    want = None
-    m = re.match(r"^sha256:([0-9a-f]{64})$", str(za.get("digest") or "").lower())
-    if m:
-        want = m.group(1)
-    else:                                               # older releases: a .sha256 file next to the zip
-        for a in assets:
-            if a.get("name") in (za["name"] + ".sha256", "SHA256SUMS"):
-                part = os.path.join(SELF_DIR, ".part-sum")
-                ok, msg = _curl_small(curl, str(a.get("browser_download_url") or ""), part, 65536)
-                if ok:
-                    for line in open(part, encoding="utf-8", errors="replace"):
-                        f = line.split()
-                        if f and re.match(r"^[0-9a-f]{64}$", f[0].lower()) and (len(f) == 1 or f[1].lstrip("*") == za["name"]):
-                            want = f[0].lower()
-                os.unlink(part) if os.path.exists(part) else None
-    if not want:
-        raise Fail(502, "GitHub gives no SHA-256 checksum for Pi-Manager %s's zip, so it wasn't downloaded." % v)
+    j["phase"] = "Asking GitHub for Pi-Manager %s…" % v
+    c = _get_json(curl, "%s/repos/%s/commits/main" % (UPDATE_API, UPDATE_REPO), os.path.join(SELF_DIR, ".part-commit"), "the newest version")
+    sha = str(c.get("sha") or "") if isinstance(c, dict) else ""
+    if not re.match(r"^[0-9a-f]{40}$", sha):
+        raise Fail(502, "GitHub didn't say which version is the newest. Try again later.")
+    t = _get_json(curl, "%s/repos/%s/git/trees/%s?recursive=1" % (UPDATE_API, UPDATE_REPO, sha), os.path.join(SELF_DIR, ".part-tree"), "its list of files")
+    if not isinstance(t, dict) or t.get("truncated") or not isinstance(t.get("tree"), list):
+        raise Fail(502, "GitHub's list of files for this version is incomplete, so nothing was downloaded.")
+    want = {}
+    for e in t["tree"]:
+        if not isinstance(e, dict) or e.get("type") == "tree":
+            continue
+        pth, mode, bsha = str(e.get("path") or ""), str(e.get("mode") or ""), str(e.get("sha") or "")
+        if e.get("type") != "blob" or mode not in ("100644", "100755") or not re.match(r"^[0-9a-f]{40}$", bsha) \
+                or pth.startswith("/") or any(b in ("", ".", "..") for b in pth.split("/")):
+            raise Fail(502, "This version holds something other than plain files (%s), so it wasn't used." % pth[:100])
+        want[pth] = (bsha, mode == "100755")
     part = os.path.join(SELF_DIR, ".part-zip")
     j["phase"] = "Downloading Pi-Manager %s…" % v
-    ok, msg = _curl_small(curl, str(za.get("browser_download_url") or ""), part, 200 << 20)
+    ok, msg = _curl_small(curl, "%s/%s/zip/%s" % (UPDATE_ZIP, UPDATE_REPO, sha), part, 200 << 20)
     if not ok:
         raise Fail(502, "Couldn't download Pi-Manager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
-    j["phase"] = "Checking the SHA-256 checksum…"
-    h = hashlib.sha256()
-    with open(part, "rb") as fh:
-        if os.fstat(fh.fileno()).st_uid != 0:
-            raise Fail(502, "The download isn't owned by root, so it wasn't used.")
-        for b in iter(lambda: fh.read(1 << 20), b""):
-            h.update(b)
-    if not hmac.compare_digest(h.hexdigest(), want):
-        os.unlink(part)
-        raise Fail(502, "The Pi-Manager %s download doesn't match its SHA-256 checksum, so it wasn't used." % v)
-    j["phase"] = "Unpacking…"
+    if os.stat(part).st_uid != 0:
+        raise Fail(502, "The download isn't owned by root, so it wasn't used.")
+    j["phase"] = "Unpacking and checking every file…"
     work = tempfile.mkdtemp(prefix="x-", dir=SELF_DIR)
     os.chmod(work, 0o755)
     top = _zip_extract_safe(part, work)
     os.unlink(part)
+    got = {}
+    for root, dirs, files in os.walk(top):
+        for f in files:
+            full = os.path.join(root, f)
+            got[os.path.relpath(full, top).replace(os.sep, "/")] = full
+    if set(got) != set(want):
+        extra = sorted(set(got) ^ set(want))
+        raise Fail(502, "The download doesn't hold the files GitHub lists for this version (%s), so it wasn't used." % ", ".join(extra[:3]))
+    for rel, full in got.items():
+        if not hmac.compare_digest(_git_blob_sha(full), want[rel][0]):
+            raise Fail(502, "%s in the download doesn't match GitHub's checksum for it, so nothing was used." % rel)
+        os.chmod(full, 0o755 if want[rel][1] else 0o644)
     try:
-        got = open(os.path.join(top, "VERSION"), encoding="utf-8").read().strip()
+        ver = open(os.path.join(top, "VERSION"), encoding="utf-8").read().strip()
     except OSError:
-        got = ""
-    if got != v or not os.path.isfile(os.path.join(top, "setup.sh")):
-        raise Fail(502, "The download doesn't hold Pi-Manager %s (it says %s), so it wasn't used." % (v, got or "nothing"))
+        ver = ""
+    if not os.path.isfile(os.path.join(top, "setup.sh")) or not os.path.isfile(os.path.join(top, "filemanager-server.py")):
+        raise Fail(502, "The download isn't laid out like Pi-Manager, so it wasn't used.")
+    if ver != v:
+        raise Fail(409, "GitHub has moved on to %s since the check. Check again, then update." % (ver or "something else"), noAdmin=True)
     runner = os.path.join(SELF_DIR, "run-update.sh")
     with open(runner, "w") as fh:
         fh.write(SELF_RUNNER)
@@ -3035,7 +3047,7 @@ def self_update_run(j):
     except (KeyError, ValueError):
         user = ""
     env = dict(_proxy_env(), PATH=TOOL_PATH, LANG="C", SUDO_USER=user)
-    _self_status(version=v, state="running", started=time.time(), was=VERSION)
+    _self_status(version=v, state="running", started=time.time(), was=VERSION, commit=sha)
     j["phase"] = "Installing Pi-Manager %s. Pi-Manager restarts now…" % v
     argv = ["/bin/bash", runner, top, v, SELF_DIR]
     if _systemd():                                      # its own unit: outside this helper's limits, and it outlives our restart
@@ -3046,7 +3058,7 @@ def self_update_run(j):
     else:
         subprocess.Popen(argv, cwd=top, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)
-    log("admin: Pi-Manager update to", v, "started")
+    log("admin: Pi-Manager update to", v, "(commit %s) started" % sha[:12])
 
 
 def ventoy_update_run(j):

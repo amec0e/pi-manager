@@ -1,4 +1,4 @@
-# Pi-Manager v2.21.0
+# Pi-Manager v2.21.1
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -96,7 +96,7 @@ new `setup.sh`. It moves your settings and passwords into `/var/www/html/pi-mana
 old copies, and tidies up what older versions left elsewhere (see "Leftovers from older versions").
 A copy of anything it replaces goes to `/var/backups/pi-manager/` (the 5 newest are kept).
 
-**Updating from 2.x to 2.21.0:** run the new `setup.sh` and answer Yes to keeping your settings, or run
+**Updating from 2.x to 2.21.1:** run the new `setup.sh` and answer Yes to keeping your settings, or run
 `sudo bash setup.sh --keep-settings` to skip all the questions. That is enough. The only new question is
 whether to download Ventoy (and, coming from before 2.10.0, whether to install 7-Zip).
 From 2.21.0 on, newer versions can also be installed from the dashboard: see "Updating from the Versions card".
@@ -129,14 +129,17 @@ and your sign-ins are kept:
 
 ### Updating from the Versions card
 
-When a newer release is out, the Pi-Manager line on **Dashboard → Versions** says **(X available)** with an
-**Update** button. Updating needs the admin password (for that one change).
+New versions are published on the main branch of [amec0e/pi-manager](https://github.com/amec0e/pi-manager)
+(no GitHub releases needed). Its `VERSION` file says which version is there, and every new version bumps it.
+When it holds a newer version than yours, the Pi-Manager line on **Dashboard → Versions** says **(X available)**
+with an **Update** button. Updating needs the admin password (for that one change).
 
 1. It asks once: the site restarts during the update, so the page stops answering for a minute or so, and
    open terminal tabs close (anything in tmux keeps running).
-2. The Pi downloads the release's zip from GitHub ([amec0e/pi-manager](https://github.com/amec0e/pi-manager/releases))
-   and only uses it if it matches the SHA-256 checksum GitHub gives for it. It's unpacked into
-   `/var/cache/pi-manager-update/` (root only), refusing anything outside its folder, links and special files.
+2. The Pi asks GitHub for the newest commit on main and downloads exactly that commit as a zip. It's unpacked
+   into `/var/cache/pi-manager-update/` (root only), refusing anything outside its folder, links and special
+   files, and every file is checked against the list GitHub gives for that commit: each file's git checksum
+   must match, with no file more or less. If main moved on since the check, it stops and asks you to check again.
 3. It runs the new `setup.sh --keep-settings`, on its own (a separate systemd unit), so it carries on while
    Pi-Manager restarts. Nothing is asked, and every setting is kept.
 4. The page waits for the new version to answer, then says it's done. **Close the page and open Pi-Manager
@@ -233,13 +236,13 @@ You can turn admin unlock off by re-running setup and answering No.
 The **Versions** card lists Pi-Manager itself and everything it uses: Ventoy, SD Imager and every package below,
 with its version (lighttpd, 7-Zip and Python as they report it, the rest as apt's version without its packaging
 suffix). Each says **(Up to date)** in green, or **(X available)** with an **Update** button. The labels come from
-the same check as below (apt's package lists on the Pi, and Ventoy's and Pi-Manager's GitHub releases, looked up at
+the same check as below (apt's package lists on the Pi, Ventoy's GitHub releases and Pi-Manager's VERSION file, looked up at
 most once an hour); a line that couldn't be checked has no label.
 
-* **Pi-Manager itself** (since 2.20.8) is checked against this project's releases on GitHub
-  ([amec0e/pi-manager](https://github.com/amec0e/pi-manager/releases)). When a newer release is out, its line says
+* **Pi-Manager itself** (since 2.20.8) is checked against the `VERSION` file on the main branch of
+  [amec0e/pi-manager](https://github.com/amec0e/pi-manager) (since 2.21.1; before, its releases). When it's newer, its line says
   **(X available)** with an **Update** button (since 2.21.0; see "Updating from the Versions card"), and the full
-  list adds a **What's new** link to the release. The check only reads the public release list.
+  list adds a **Changes** link to the repository's commits. The check only reads that one public file.
 
 * **Info** shows what each item is for, with apt's full version numbers, from the last check (nothing is looked up
   again). Press **Hide info** to go back.
@@ -251,7 +254,7 @@ most once an hour); a line that couldn't be checked has no label.
 | lighttpd, its TLS module, Python, OpenSSL, 7-Zip, curl, parted, fdisk, util-linux, e2fsprogs, dosfstools, exfatprogs, ntfs-3g, udisks2, ufw, miniupnpc, gdisk, zstd | **apt**, your OS's own signed package servers | only when apt has a newer version |
 | SD Imager (`sdimager`) | the copy in this zip | when the zip has a newer one than the one installed |
 | Ventoy | Ventoy's **official GitHub releases** (the same place setup downloads it from) | only when a newer release is out |
-| Pi-Manager | this project's **GitHub releases** ([amec0e/pi-manager](https://github.com/amec0e/pi-manager/releases)); only the public release list is read, nothing about your Pi is sent | when a newer release is out: downloads its zip, checks its SHA-256 and runs setup with your settings kept |
+| Pi-Manager | the `VERSION` file on the main branch of [amec0e/pi-manager](https://github.com/amec0e/pi-manager); only that public file is read, nothing about your Pi is sent | when main has a newer version: downloads that commit, checks every file against GitHub's git checksums and runs setup with your settings kept |
 
 * An **Update** button appears only on a line that has an update; everything else says **Up to date**. With
   more than one update there's also **Update all**. Updating needs admin unlock.

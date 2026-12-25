@@ -2827,7 +2827,7 @@
     var upBtn = verUpBtn;
     var busy = VER.polling;
     var me = d.self || {};
-    var notes = el('a', { cls: 'btn small', href: me.url || '#', target: '_blank', rel: 'noopener', text: 'What\u2019s new' });
+    var notes = el('a', { cls: 'btn small', href: me.url || '#', target: '_blank', rel: 'noopener', text: 'Changes' });
     var selfSt = me.newer ? status('up', me.latest + ' is out', busy ? notes : el('span', { cls: 'ver-btns' }, [upBtn('Update', function () { verSelf(me); }), notes]))
       : me.latest ? status('ok', '\u2713 Up to date') : status('', me.error || 'Not checked yet.');
     if (me.last && me.last.state === 'error') selfSt.appendChild(el('small', { cls: 'ver-fail', text: 'The last update, to ' + me.last.version + ', failed (setup stopped with code ' + me.last.rc + '). Pi-Manager ' + d.fileManager + ' is still running. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
@@ -2882,7 +2882,7 @@
   function verSelf(me) {
     var ver = me.latest;
     ask({ title: 'Update Pi-Manager to ' + ver + '?', input: false, ok: 'Update', wide: true,
-      text: 'Downloads Pi-Manager ' + ver + ' from its release on GitHub (' + me.repo + ') and only uses it if it matches the SHA-256 checksum GitHub gives for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
+      text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
         '\n\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close (anything in tmux keeps running).' +
         '\nWhen it says it\u2019s done, close this page and open Pi-Manager again for a fresh reload.' }).then(function (ok) {
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
