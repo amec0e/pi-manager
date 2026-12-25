@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.7
+# Pi-Manager v2.22.8
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -592,7 +592,8 @@ What's on them:
   own networks let in) or **Nothing public**.
 * **Router (UPnP)** (on the Firewall tab): programs can ask your router to open a port to the Pi from the internet without you knowing.
   **Check my router** lists those ports and can close the ones that point at the Pi (needs `upnpc` from miniupnpc;
-  the page offers to install it). Each port is one box: the internet port and protocol, then one line each for
+  the page offers to install it). Since 2.22.8 the check runs by itself when you open Network with the Firewall tab
+  showing (once per visit, and not again if it ran in the last 2 minutes); **Check again** asks the router afresh. Each port is one box: the internet port and protocol, then one line each for
   * **Destination**: the device it goes to, by its name from your router when it has one (for example
     `game-console.localdomain`), or *This Pi*;
   * **IP** and **Port** of that device;

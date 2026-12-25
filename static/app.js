@@ -541,7 +541,7 @@
   navFold(navPref !== '0');                                 // starts folded (icons only) until you unfold it, then remembered
 
   // ---------------------------------------------------------------- network: what can reach the Pi, and locking it down
-  var NT = { data: null, prev: null, timer: null, upnp: null, upnpBusy: false, busy: false, open: {} };
+  var NT = { data: null, prev: null, timer: null, upnp: null, upnpBusy: false, upnpAt: 0, upnpAuto: false, busy: false, open: {} };
   var REACH = { local: ['good', 'Only this Pi'], 'lan-fw': ['good', 'Your network (firewall)'], lan: ['idle', 'Your network'],
     'fw-rules': ['idle', 'Firewall rules decide'], 'fw-local': ['good', 'Only this Pi (firewall)'], 'fw-ips': ['good', 'Only certain addresses (firewall)'], any: ['warning', 'Every network the Pi is on'], internet: ['critical', 'The internet'] };
   var NKIND = { wifi: 'Wi-Fi', ethernet: 'Ethernet', vpn: 'VPN', container: 'Containers', other: 'Network' };
@@ -550,6 +550,16 @@
     NT.sub = v;
     [['ov', 'netOvView'], ['ports', 'netPortsView'], ['fw', 'netFwView'], ['rules', 'netRuleView']].forEach(function (x) { $(x[1]).hidden = v !== x[0]; });
     [['ov', 'netTabConn'], ['ports', 'netTabPorts'], ['fw', 'netTabFw'], ['rules', 'netTabRules']].forEach(function (x) { $(x[1]).classList.toggle('active', v === x[0]); });
+    netUpnpAuto();
+  }
+  // The router (UPnP) check runs by itself once each time you open Network with the Firewall tab showing (since
+  // 2.22.8), when upnpc is installed. Not again while you stay on the page, nor if it ran in the last 2 minutes.
+  function netUpnpAuto() {
+    var d = NT.data;
+    if (NT.upnpAuto || NT.sub !== 'fw' || S.view !== 'net' || !d || !d.upnpc || NT.upnpBusy) return;
+    NT.upnpAuto = true;
+    if (NT.upnp && Date.now() - NT.upnpAt < 120000) return;
+    netUpnp();
   }
   function netShow() {
     netLoad();
@@ -558,7 +568,7 @@
       netLoad();
     }, 5000);
   }
-  function netHide() { if (NT.timer) { clearInterval(NT.timer); NT.timer = null; } }
+  function netHide() { if (NT.timer) { clearInterval(NT.timer); NT.timer = null; } NT.upnpAuto = false; }
   async function netLoad(fresh) {
     var d = await api('net' + (fresh ? '?fresh=1' : ''));
     if (S.view !== 'net' && !fresh) return;
@@ -570,7 +580,7 @@
         if (o && dt > 0 && i.rx >= o.rx && i.tx >= o.tx) { i.rxRate = (i.rx - o.rx) / dt; i.txRate = (i.tx - o.tx) / dt; }
       });
     }
-    NT.data = d; netRender();
+    NT.data = d; netRender(); netUpnpAuto();
   }
   function netFixBox(f, small, plain) {      // plain: offered, not recommended (no blue button)
     var box = el('div', { cls: 'nfix' });
@@ -605,7 +615,7 @@
     if (!bad && d.fw && d.fw.lanOnly) al.insertBefore(netAlert('good', 'Locked down', 'The firewall is on and only lets private networks in. ' +
       'Nothing on the Pi can be reached from the internet unless you add a rule for it.'), al.firstChild);
     else if (!bad) al.insertBefore(netAlert('good', 'Nothing public', 'What\u2019s open on the Pi is open to your network, which is what it\u2019s for. ' +
-      'No public address, no connections from the internet' + (NT.upnp && NT.upnp.found ? '' : ' (to be sure, check your router for UPnP ports under Router (UPnP) below)') + '.'), al.firstChild);
+      'No public address, no connections from the internet' + (NT.upnpBusy ? ' (checking your router for UPnP ports below\u2026)' : NT.upnp && !NT.upnp.error ? '' : ' (to be sure, check your router for UPnP ports under Router (UPnP) below)') + '.'), al.firstChild);
     netFwRender(); netListenRender(); netConnRender(); netIfRender(); netUpnpRender();
   }
   function netFwRender() {
@@ -1098,11 +1108,12 @@
     box.appendChild(ul);
   }
   async function netUpnp() {
-    NT.upnpBusy = true; netUpnpRender();
+    NT.upnpBusy = true; netRender();
     var d = await api('net/upnp');
     NT.upnpBusy = false;
     NT.upnp = d.status === 200 ? d : { error: d.error || 'The router check failed.' };
-    netUpnpRender();
+    NT.upnpAt = Date.now();
+    if (NT.data) netRender();
   }
   async function netFix(f) {
     if (!(await needAdmin(f.kind === 'svc' ? 'Stopping services' : f.kind === 'upnp' ? 'Changing the router' : 'Changing the firewall'))) return;
@@ -1741,10 +1752,10 @@
   // ---------------------------------------------------------------- SD Imager (sdimager): its four pages under Drives
   var SD = { op: 'backup', info: null, job: null, timer: null, picks: {} };
   var SD_PAGES = {                                 // one page, four tabs
-    backup: ['Back up a card', 'Copies a Pi card in a USB reader to an image file. Only the space in use is copied, then the image file is shrunk, checked and compared with the card. The backup only reads the card and never changes it.'],
-    restore: ['Restore a card', 'Writes an image (made here or anywhere else) to a card in a USB reader, reads it back to check it, and expands the Pi\u2019s main partition to fill the card.'],
+    backup: ['Back up a card', 'Copies a Pi card or USB drive (in a USB reader or port) to an image file. Only the space in use is copied, then the image file is shrunk, checked and compared with the card. The backup only reads the drive and never changes it.'],
+    restore: ['Restore a card', 'Writes an image (made here or anywhere else) to a card or USB drive, reads it back to check it, and expands the Pi\u2019s main partition to fill the drive.'],
     shrink: ['Shrink an image', 'Makes a full-size .img (from dd, Win32DiskImager\u2026) small, like PiShrink: the image\u2019s main partition is shrunk to its used space plus the free space you choose, in place.'],
-    verify: ['Verify an image', 'Checks an image\u2019s checksum, filesystems and boot settings, and can compare it byte for byte with a card. Nothing is written.'] };
+    verify: ['Verify an image', 'Checks an image\u2019s checksum, filesystems and boot settings, and can compare it byte for byte with a card or USB drive. Nothing is written.'] };
   function sdSub(op) {
     SD.op = op;
     ['backup', 'restore', 'shrink', 'verify'].forEach(function (x) { $('sd' + x[0].toUpperCase() + x.slice(1)).hidden = x !== op; });

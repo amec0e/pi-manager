@@ -4,6 +4,16 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.22.8 (router check runs by itself)
+
+- Network: the Router (UPnP) check runs by itself when you open Network with the Firewall tab showing, when
+  upnpc is installed. It runs once per visit (not on every refresh of the page), and not again if it ran in the
+  last 2 minutes. **Check again** still asks the router afresh. While it runs, "Nothing public" says it's checking.
+- "Nothing public" no longer asks you to check your router once the check has answered (before, it kept asking
+  when no router answered).
+- SD Imager says on its page that it works with USB drives as well as SD cards (sticks, and SSDs or disks in a
+  USB case). Only the wording changed.
+
 ## 2.22.7 (clearer Changes when a changelog is behind)
 
 - **Changes** now says so when a repository's CHANGELOG.md is there but lists no versions (empty, or no
