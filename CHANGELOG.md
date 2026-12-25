@@ -4,6 +4,18 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.22.9 (Ventoy gets its own page, Image Writer is gone)
+
+- **Ventoy** is its own item in the menu, under Drives (after SD Imager), instead of the second mode of Image
+  Writer. Everything on it works as before: download or update Ventoy, install or update a stick, its progress
+  and output.
+- **Image Writer** is removed. Raspberry Pi images (`.img`, `.img.xz`, `.img.gz`, `.img.zst`) go on a card or USB
+  drive with SD Imager's **Restore**, which also reads the drive back and checks it. ISO files go on a Ventoy
+  stick. The Pi no longer offers the `image/start` and `image/inspect` requests.
+- Storage: a drive's menu offers **Restore a Pi image to it (SD Imager)** instead of "Write an image to it".
+- An old link or bookmark to Image Writer (`#imgw`) opens the Ventoy page. The Versions card's Ventoy line and
+  setup point to the Ventoy page.
+
 ## 2.22.8 (router check runs by itself)
 
 - Network: the Router (UPnP) check runs by itself when you open Network with the Firewall tab showing, when

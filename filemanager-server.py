@@ -55,12 +55,12 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.8"
+VERSION = "2.22.9"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
 # a one-change unlock ends as soon as one of these has started its job (the job carries on to the end)
-ONCE_ENDS = ("image/start", "ventoy/start", "ventoy/download", "sdimg/start", "disk/apply", "versions/sdimager",
+ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "disk/apply", "versions/sdimager",
              "versions/install", "versions/update", "versions/ventoy", "versions/self", "versions/refresh")
 ONCE_SECONDS = 300      # a pop-up's one-change unlock: the page locks it as soon as the change is done; this is the backstop
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -341,7 +341,7 @@ ACT_VERB = {
     "storage/mount": "Mounted", "storage/unmount": "Unmounted", "storage/eject": "Ejected",
     "disk/table": "New partition table on", "disk/create": "New partition on", "disk/delete": "Deleted a partition on",
     "disk/format": "Formatted a partition on", "disk/flag": "Changed a partition flag on", "disk/resize": "Resized a partition on",
-    "disk/apply": "Applied partition changes to", "image/start": "Wrote an image to", "image/cancel": "Stopped writing an image",
+    "disk/apply": "Applied partition changes to", "image/cancel": "Stopped writing an image",
     "ventoy/download": "Downloaded Ventoy", "ventoy/start": "Set up a Ventoy USB on", "sdimg/start": "SD Imager",
     "versions/refresh": "Refreshed the package lists", "versions/update": "Updated", "versions/install": "Installed",
     "versions/sdimager": "Installed SD Imager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
@@ -3529,7 +3529,7 @@ def sysinfo():
     return d
 
 
-# ----------------------------------------------------------------------------- storage, partitions, image writer
+# ----------------------------------------------------------------------------- storage, partitions, Ventoy and SD Imager drives
 #  Listing works for everyone signed in. Anything that changes a drive (mount, unmount, partition
 #  tables, partitions, formatting, flags, resizing, writing an image) runs in the admin helper, needs
 #  admin mode, and every destructive step also needs the drive's name typed back plus the
@@ -4198,122 +4198,11 @@ def mount_point_for(p):
     return root, mp
 
 
-# -- image writer (root helper)
-IMG_EXT = (".img", ".iso", ".raw", ".bin", ".img.xz", ".img.gz", ".iso.xz", ".iso.gz", ".img.bz2", ".zip", ".xz", ".gz")
-
-
-def image_reader(fobj, name):
-    """-> (readable stream of the raw image, uncompressed size or None, kind)"""
-    import bz2, gzip, lzma
-    low = name.lower()
-    if low.endswith(".xz"):
-        return lzma.open(fobj), None, "xz"
-    if low.endswith(".gz"):
-        return gzip.open(fobj), None, "gzip"
-    if low.endswith(".bz2"):
-        return bz2.open(fobj), None, "bz2"
-    if low.endswith(".zip"):
-        z = zipfile.ZipFile(fobj)
-        members = [m for m in z.infolist() if not m.is_dir() and m.filename.lower().endswith((".img", ".iso", ".raw", ".bin"))]
-        if len(members) != 1:
-            raise Fail(400, "The zip should hold exactly one .img or .iso file (it has %d)." % len(members))
-        return z.open(members[0]), members[0].file_size, "zip"
-    return fobj, None, "raw"
-
-
+# -- jobs that run in the root helper (Ventoy, SD Imager): one list, image/status, image/cancel, image/dismiss
 def image_job_public(j):
     return {k: j.get(k) for k in ("id", "kind", "dev", "src", "state", "phase", "done", "total", "written", "speed", "error",
                                   "verify", "sha256", "started", "ended", "mode", "version", "before", "gpt", "secure", "log", "dismissed",
                                   "op", "dev2", "steps", "warnings", "dest")}
-
-
-def image_run(j):
-    fd, end = -1, "error"       # the job shows its end state only after the drive is released
-    try:
-        fobj = os.fdopen(j.pop("fd"), "rb")
-        comp_total = os.fstat(fobj.fileno()).st_size
-        stream, raw_size, kind = image_reader(fobj, j["src"])
-        j["total"] = raw_size or comp_total
-        fd = os.open(j["path"], os.O_WRONLY | os.O_EXCL | getattr(os, "O_CLOEXEC", 0))   # EXCL: fails if anything has it open or mounted
-        cap = j["size"]
-        h = hashlib.sha256()
-        written, last, last_b = 0, 0.0, 0
-        j["phase"] = "writing"
-        while True:
-            if j["cancel"]:
-                raise ZipStop("Cancelled.")
-            b = stream.read(4 << 20)
-            if not b:
-                break
-            if written + len(b) > cap:
-                raise ZipStop("The image is bigger than the drive (%s)." % _hsize(cap))
-            write_all(fd, b)
-            h.update(b)
-            written += len(b)
-            j["written"] = written
-            j["done"] = written if raw_size else fobj.tell() if kind != "raw" else written
-            now = time.time()
-            if now - last >= 1:
-                os.fsync(fd)                                   # keep the page's progress honest (no huge write cache)
-                j["speed"] = int((written - last_b) / max(now - last, 0.001)) if last else 0
-                last, last_b = now, written
-        if written == 0:
-            raise ZipStop("The image is empty.")
-        j["phase"] = "syncing"
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        j["sha256"] = h.hexdigest()
-        if j["verify"]:
-            j["phase"] = "verifying"
-            j["done"], j["total"] = 0, written
-            h2 = hashlib.sha256()
-            vfd = os.open(j["path"], os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-            try:
-                try:
-                    os.posix_fadvise(vfd, 0, 0, os.POSIX_FADV_DONTNEED)   # read the drive, not the cache
-                except (AttributeError, OSError):
-                    pass
-                left = written
-                while left > 0:
-                    if j["cancel"]:
-                        raise ZipStop("Cancelled while checking (the image itself was written).")
-                    b = os.read(vfd, min(4 << 20, left))
-                    if not b:
-                        break
-                    h2.update(b)
-                    left -= len(b)
-                    j["done"] = written - left
-            finally:
-                os.close(vfd)
-            if left or h2.hexdigest() != j["sha256"]:
-                raise ZipStop("Check failed: what was read back from the drive doesn't match the image. The drive may be faulty.")
-        j["phase"] = "finishing"
-        try:
-            _reread({"path": j["path"]})
-            _wait_parts(j["dev"], timeout=4)
-        except Fail:
-            pass
-        end = "done"
-        log("admin: image written to", j["path"], "(%s, %s)" % (_hsize(written), j["sha256"][:12]))
-    except ZipStop as e:
-        end, j["error"] = ("cancelled" if j["cancel"] else "error"), str(e)
-    except Fail as e:
-        j["error"] = e.msg
-    except (OSError, EOFError, ValueError, zipfile.BadZipFile) as e:
-        j["error"] = ("%s is in use (mounted or opened by a program)." % j["dev"]) if getattr(e, "errno", None) == errno.EBUSY \
-            else "Writing failed: %s" % (os_msg(e) if isinstance(e, OSError) else (str(e) or e.__class__.__name__))
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _release(j["dev"])
-        if end == "error" and not j.get("error"):
-            j["error"] = "Writing stopped unexpectedly."
-        j["ended"] = time.time()
-        j["state"] = end
 
 
 # ----------------------------------------------------------------------------- Ventoy (multi-ISO boot USB sticks)
@@ -6914,7 +6803,7 @@ class H(BaseHTTPRequestHandler):
                   "sysinfo": self.api_sysinfo, "zip/status": self.api_zip_status, "zip/jobs": self.api_zip_jobs, "unzip/info": self.api_unzip_info, "zip/formats": self.api_zip_formats, "procs": self.api_procs,
                   "services": self.api_services, "services/status": self.api_service_status,
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
-                  "image/inspect": self.api_image_inspect, "image/status": self.api_image_status,
+                  "image/status": self.api_image_status,
                   "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info,
                   "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
                   "net/state": self.api_net_state, "net/job": self.api_net_job}.get(ep)
@@ -6931,7 +6820,7 @@ class H(BaseHTTPRequestHandler):
                   "storage/unmount": self.api_storage_unmount, "storage/eject": self.api_storage_eject,
                   "disk/table": self.api_disk_table, "disk/create": self.api_disk_create, "disk/delete": self.api_disk_delete,
                   "disk/format": self.api_disk_format, "disk/flag": self.api_disk_flag, "disk/resize": self.api_disk_resize, "disk/apply": self.api_disk_apply,
-                  "image/start": self.api_image_start, "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
+                  "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
                   "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start,
                   "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/sdimager": self.api_versions_sdimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
@@ -7278,66 +7167,7 @@ class H(BaseHTTPRequestHandler):
             _release(disk["name"])
         return self._json(200, {"ok": True, "done": done, "results": results})
 
-    # -- image writer
-    def _image_file(self, rel):
-        parts = clean_rel(rel)
-        if not parts:
-            raise Fail(400, "Choose an image file.")
-        if not parts[-1].lower().endswith(IMG_EXT):
-            raise Fail(400, "Choose a .img, .iso (or .img.xz / .img.gz / .zip) file.")
-        return parts, self._open_file(parts, os.O_RDONLY)
-
-    def api_image_inspect(self):
-        parts, fd = self._image_file(self._q("p"))
-        try:
-            size = os.fstat(fd).st_size
-            with os.fdopen(os.dup(fd), "rb") as fh:
-                try:
-                    stream, raw, kind = image_reader(fh, parts[-1])
-                    head = stream.read(65536)
-                except Fail:
-                    raise
-                except Exception as e:
-                    raise Fail(400, "Couldn't read that image: %s" % (str(e) or e.__class__.__name__))
-        finally:
-            os.close(fd)
-        looks = ("ISO image (bootable USB installer)" if head[0x8001:0x8006] == b"CD001" and len(head) > 0x8006
-                 else "disk image with a GPT partition table" if head[512:520] == b"EFI PART"
-                 else "disk image with an MBR partition table" if head[510:512] == b"\x55\xaa" else "raw image")
-        return self._json(200, {"name": parts[-1], "size": size, "raw": raw, "kind": kind, "looks": looks})
-
-    def api_image_start(self, d):
-        if not ADMIN:
-            raise Fail(403, "Writing an image needs admin mode. Unlock admin first.")
-        parts, fd = self._image_file(d.get("p"))
-        try:
-            disk = disk_for_change(d)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise Fail(400, "That isn't a regular file.")
-            if parts[-1].lower().endswith((".img", ".iso", ".raw", ".bin")) and st.st_size > disk["size"]:
-                raise Fail(400, "The image (%s) is bigger than %s (%s)." % (_hsize(st.st_size), disk["name"], _hsize(disk["size"])))
-            _claim(disk["name"], "an image is being written")
-            try:
-                _unmount_all(disk)
-            except Exception:
-                _release(disk["name"])
-                raise
-        except Exception:
-            os.close(fd)
-            raise
-        jid = secrets.token_hex(8)
-        j = {"id": jid, "dev": disk["name"], "path": disk["path"], "size": disk["size"], "src": "/" + "/".join(parts),
-             "state": "running", "phase": "starting", "done": 0, "total": st.st_size, "written": 0, "speed": 0,
-             "error": None, "verify": bool(d.get("verify", True)), "sha256": None, "cancel": False,
-             "started": time.time(), "ended": None, "fd": fd}
-        with lock:
-            image_prune(time.time())
-            images[jid] = j
-        log("admin: writing", j["src"], "to", disk["path"], "from", self._ip())
-        threading.Thread(target=image_run, args=(j,), daemon=True).start()
-        return self._json(200, image_job_public(j))
-
+    # -- jobs in the root helper (Ventoy, SD Imager)
     def api_image_status(self):
         jid = self._q("id")
         if jid:

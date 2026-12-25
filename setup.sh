@@ -587,7 +587,7 @@ if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
 fi
 ok "python $(python3 -c 'import platform; print(platform.python_version())'), no PHP needed"
 
-# disk tools for the Storage / Partition Manager / Image Writer tabs (optional: those tabs say what's missing)
+# disk tools for the Storage / Partition Manager / Ventoy / SD Imager pages (optional: those tabs say what's missing)
 DISK_PKGS=()
 for pair in parted:parted sfdisk:fdisk mkfs.vfat:dosfstools mkfs.exfat:exfatprogs mkfs.ntfs:ntfs-3g partprobe:parted; do
     cmd="${pair%%:*}"; pkg="${pair#*:}"
@@ -595,7 +595,7 @@ for pair in parted:parted sfdisk:fdisk mkfs.vfat:dosfstools mkfs.exfat:exfatprog
     case " ${DISK_PKGS[*]} " in *" $pkg "*) ;; *) apt-cache show "$pkg" >/dev/null 2>&1 && DISK_PKGS+=("$pkg") ;; esac
 done
 if [ "${#DISK_PKGS[@]}" -gt 0 ]; then
-    echo "    The Partition Manager and Image Writer use these standard disk tools, which aren't installed: ${DISK_PKGS[*]}"
+    echo "    The Partition Manager, Ventoy and SD Imager use these standard disk tools, which aren't installed: ${DISK_PKGS[*]}"
     if yesno "  Install them with apt now? (No = those tabs still work, minus the missing file systems)" Y; then
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DISK_PKGS[@]}" || warn "Couldn't install all of: ${DISK_PKGS[*]}"
@@ -619,9 +619,9 @@ else
     fi
 fi
 
-# Ventoy, for Image Writer's "Set up Ventoy USB" (optional, needs admin unlock). The pinned release is
+# Ventoy, for the Ventoy page (Drives → Ventoy) (optional, needs admin unlock). The pinned release is
 # downloaded once, checked against its official SHA-256 and unpacked into a folder only root can change,
-# because it runs as root. It can also be added later from the Image Writer page.
+# because it runs as root. It can also be added later from the Ventoy page.
 VENTOY_VER="1.1.19"
 VENTOY_SHA="7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9"
 VENTOY_URLS="https://github.com/ventoy/Ventoy/releases/download/v$VENTOY_VER/ventoy-$VENTOY_VER-linux.tar.gz https://sourceforge.net/projects/ventoy/files/v$VENTOY_VER/ventoy-$VENTOY_VER-linux.tar.gz/download"
@@ -660,7 +660,7 @@ if [ "$ADMIN" = 1 ]; then
     # (if, not &&: with no Ventoy yet the loop's last test fails, and under pipefail that used to stop setup here)
     VT_HAVE="$(for f in "$VENTOY_HOME"/ventoy-*/Ventoy2Disk.sh; do if [ -f "$f" ]; then basename "$(dirname "$f")"; fi; done 2>/dev/null | sed 's/^ventoy-//' | sort -V | tail -n 1)"
     if [ -n "$VT_HAVE" ] && [ "$(printf '%s\n%s\n' "$VT_HAVE" "$VENTOY_VER" | sort -V | tail -n 1)" = "$VT_HAVE" ]; then
-        ok "Ventoy $VT_HAVE is ready (Image Writer → Set up Ventoy USB)"
+        ok "Ventoy $VT_HAVE is ready (Drives → Ventoy)"
     else
         VT_OK=0; VT_WHY=""
         case "$(uname -m)" in
@@ -669,9 +669,9 @@ if [ "$ADMIN" = 1 ]; then
             *) VT_WHY="Ventoy has no version for $(uname -m) (it needs the 64-bit Raspberry Pi OS)" ;;
         esac
         if [ "$VT_OK" = 1 ]; then
-            echo "    Ventoy isn't on the Pi. It's for making USB sticks that can start many ISO files (Image Writer → Set up Ventoy USB)."
+            echo "    Ventoy isn't on the Pi. It's for making USB sticks that can start many ISO files (Drives → Ventoy)."
             if yesno "  Download Ventoy $VENTOY_VER now (about 20 MB, checked against its official SHA-256)?" Y; then
-                if install_ventoy; then ok "Ventoy $VENTOY_VER is ready"; else warn "Ventoy wasn't added. You can add it later from the Image Writer page."; fi
+                if install_ventoy; then ok "Ventoy $VENTOY_VER is ready"; else warn "Ventoy wasn't added. You can add it later from the Ventoy page."; fi
             fi
         else
             echo "    Skipping Ventoy: $VT_WHY."

@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.8
+# Pi-Manager v2.22.9
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -21,16 +21,16 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   (ext4, FAT32, exFAT, NTFS), set flags such as `boot`, and grow or shrink ext4 and NTFS partitions. Like GParted,
   changes wait in a list and run together when you press **Apply** (since 2.20.8). On the drives the Pi runs from,
   Apply asks for the admin password for just those changes; the partitions the running system uses always stay locked.
-* **Image Writer**: write a `.img` or `.iso` (also `.img.xz`, `.img.gz`, `.zip`) to a USB stick or SD card,
-  for example a bootable installer or a new Pi system card, and check it afterwards. Or **Set up Ventoy USB**:
-  make a stick that can start many ISO files, which you then just copy onto it.
+* **Ventoy** (its own page since 2.22.9, Drives → Ventoy): make a USB stick that can start many ISO files (Linux and
+  Windows installers, rescue tools), which you then just copy onto it. Image Writer, which used to hold Ventoy and also
+  wrote single `.img`/`.iso` files, is gone: a Raspberry Pi image goes on a card or USB drive with SD Imager's **Restore**.
 * **SD Imager** (new in 2.20.0, Drives → SD Imager): back up a Pi card in a USB reader to a small image of just
   the used space, restore an image to a card (and grow it to fill the card), shrink a full-size `.img`, and verify
   images. It uses `sdimager`, which comes in the zip and is installed from the dashboard's Versions card.
 * **Services** (its own tab, under Processes): every systemd service with its state (running, failed, stopped, ran and finished) and whether it starts
   at boot. One **Filter** button picks which of those you see. See its status and recent log lines; restart, stop or start it after unlocking admin.
 * **Notifications** (the top-bar button; it was called Activity before 2.22.0): every message (what worked, what
-  didn't) and every upload and long job (compress, extract, copy, move, Image Writer, Ventoy and SD Imager) with its
+  didn't) and every upload and long job (compress, extract, copy, move, Ventoy and SD Imager) with its
   progress and **Cancel**. Nothing pops up on the page any more. Items stay until you **Dismiss** them, one at a time
   or all at once with **Clear all**. See *Notifications* below.
 * **Activity log** (**Activity** in the menu, under Dashboard; new in 2.22.0): a log kept on the Pi of every change made from Pi-Manager,
@@ -52,7 +52,7 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   bottom. Short one-line messages (like "Saved" or "Done: …") always appear at the bottom right, on a phone too (since 2.20.4).
 * **Descriptions behind an (i)** (since 2.20.5): instead of notes under things, explanations sit behind a small
   circled **i** next to the heading, option or tick box they belong to (Network, Storage, Partition Manager, SD Imager,
-  Image Writer and Ventoy, Compress, Processes, the Who can reach card and the firewall fixes). Tap it to read the text
+  Ventoy, Compress, Processes, the Who can reach card and the firewall fixes). Tap it to read the text
   in a small card that opens right under the icon you pressed, on a phone too (above it only when there's no room
   below; since 2.20.6). Tap anywhere else or press Esc to close it.
   2.20.6 also rewrote the (i) texts in plainer words (for example, Verify now says it reads the data back and compares
@@ -110,7 +110,7 @@ Every question shows its default in `[brackets]`. Press Enter to accept it.
 | Password | (typed on the Pi) | 10+ characters, typed twice, not shown. |
 | Admin password | (typed on the Pi) | Can be the same as the login password, or a different one. |
 | Install 7-Zip | Yes | Only asked if it isn't installed. Needed only for .7z files. |
-| Download Ventoy 1.1.19 | Yes | Only asked with admin unlock on, on a 64-bit Pi OS, if it isn't there yet. About 20 MB, checked against its official SHA-256. You can also add it later from Image Writer. |
+| Download Ventoy 1.1.19 | Yes | Only asked with admin unlock on, on a 64-bit Pi OS, if it isn't there yet. About 20 MB, checked against its official SHA-256. You can also add it later from the Ventoy page. |
 
 When it finishes, it prints the address, for example `https://192.168.1.50/pi-manager/`.
 If you type `http://…/pi-manager`, lighttpd always redirects you to `https://`.
@@ -323,7 +323,7 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
   fails). It's only used if its SHA-256 matches **both** the checksum list Ventoy publishes on GitHub and the copy
   on SourceForge; if the two lists disagree, or one is missing, nothing is installed. Then it's unpacked into the
   root-only Ventoy folder, checked, and the older version is removed. Sticks you already made keep working:
-  use **Image Writer → Set up Ventoy USB → Update** to bring a stick up to date. Re-running setup keeps a newer
+  use **Ventoy → Update** (under Drives) to bring a stick up to date. Re-running setup keeps a newer
   Ventoy rather than downloading the older one it was shipped with.
 * Zip and tar files need no package: Pi-Manager handles those itself. Only `.7z` needs 7-Zip.
 * "Not installed (optional)" means Pi-Manager works without it (udisks2 only adds safe removal of drives).
@@ -332,7 +332,7 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
   **SD Imager**, **gdisk** (GPT cards in SD Imager) and **zstd** (zstd-compressed SD Imager backups). Each has an
   **Install** button, and when more than one is missing **Install all** installs them in one go (admin unlock
   needed; apt for the packages, and SD Imager is copied from the zip to `/usr/local/sbin/sdimager`). Installing
-  ufw doesn't turn the firewall on. Ventoy's button (**Set up…**) takes you to Image Writer, where it's downloaded
+  ufw doesn't turn the firewall on. Ventoy's button (**Set up…**) takes you to the Ventoy page, where it's downloaded
   and checked.
 
 ## Everyday commands
@@ -452,7 +452,7 @@ when, and from which device.
 
 * **What's logged**: files and folders made, saved, uploaded, renamed, moved, copied, deleted, compressed or
   extracted; permissions and owner changes; processes signalled; services started, stopped or restarted; drives
-  mounted, unmounted, ejected, partitioned, formatted or written (Image Writer, Ventoy, SD Imager); firewall and
+  mounted, unmounted, ejected, partitioned, formatted or written (Ventoy, SD Imager); firewall and
   router changes; installs and updates (Pi-Manager's own too); terminals opened; every sign-in and sign-out, every
   **wrong password** (sign-in or admin) and every admin unlock. Changes made in admin mode carry an **admin** tag,
   and wrong passwords a red **failed** tag. Things that only look (listing folders, reading files, the dashboard)
@@ -484,7 +484,7 @@ on the sign-in box and in the editor still show where they are. The button was c
 
 
 
-Uploads, compress, extract, copy, move, Image Writer, Ventoy, SD Imager, firewall, router and service changes,
+Uploads, compress, extract, copy, move, Ventoy, SD Imager, firewall, router and service changes,
 and installs and updates also show their progress here, next to the light/dark switch. (Before 2.18.0 they were rows above the file list. Before 2.20.3 firewall changes had a box at
 the top of the Network page, and installs a line in the Versions card.)
 
@@ -493,7 +493,7 @@ the top of the Network page, and installs a line in the Versions card.)
   from the top, full width, just under the button (since 2.19.1); tap outside it or ×). Jobs carry on either way.
 * The button shows how many things are **running**. A small green dot means something finished while the panel was
   closed (red if one of them failed or was cancelled); it goes away when you open the panel.
-* Each item shows what it is (Upload, Compress, Extract, Copy, Move, Image Writer, Ventoy), when it started, where
+* Each item shows what it is (Upload, Compress, Extract, Copy, Move, Ventoy, SD Imager), when it started, where
   it's going, a progress bar and a status line, with **Cancel** while it runs. Stopping an image write asks first.
   Ventoy can't be stopped part-way, so it has no Cancel.
 * **Firewall, router and service changes** (Network) keep the look they had on the Network page: the change's
@@ -510,7 +510,7 @@ the top of the Network page, and installs a line in the Versions card.)
   restarts Pi-Manager.
 * Uploads run in your browser, so they're only listed on that page and don't come back after a reload
   (choose the same file again in the same folder and it carries on where it stopped).
-* The Image Writer tab still shows its own progress box too, with Ventoy's output and the next steps.
+* The Ventoy page still shows its own progress box too, with Ventoy's output and the next steps.
 
 ## Uploads
 
@@ -879,7 +879,7 @@ How it is protected:
 The terminal display uses [xterm.js](https://xtermjs.org) (MIT license), included in `static/vendor/`
 so nothing loads from the internet.
 
-## Drives: Storage, Partition Manager, Image Writer and SD Imager
+## Drives: Storage, Partition Manager, SD Imager and Ventoy
 
 ### What's protected
 
@@ -910,7 +910,7 @@ needs no unlock. Even then:
   active swap) is marked **In use** and can't be deleted, formatted, resized or flagged; the others on the drive
   can, and only their own mounts in the user areas are unmounted;
 * a drive with a partition in use can't get a new partition table, and system drives are never offered for
-  Image Writer, Ventoy or an SD Imager restore (all of these erase the whole drive);
+  Ventoy or an SD Imager restore (both erase the whole drive);
 * SD Imager can back a system drive up **live** (see SD Imager below);
 * drives in `"protected_drives"` stay locked with no way to unlock them here.
 
@@ -963,30 +963,23 @@ It uses the tools Raspberry Pi OS already has: `parted`, `sfdisk`, `mkfs.*`, `e2
 `ntfsresize`. Setup checks for `parted`, `fdisk`, `dosfstools`, `exfatprogs` and `ntfs-3g` and offers to
 install any that are missing. GParted itself isn't needed.
 
-### Image Writer
-
-1. **Choose the image**: type a path or Browse. `.img`, `.iso`, `.img.xz`, `.img.gz`, `.img.bz2` and a `.zip`
-   holding one image work; compressed images are unpacked while writing, so no extra space is needed.
-2. **Choose the drive**: only drives that aren't protected are offered, and ones that are too small are greyed out.
-3. **Write**: type the drive's name to confirm. You see progress, speed and time left, and can Cancel, both here and in **Notifications**.
-   With **Verify after writing** on (the default), it reads the drive back and compares it with
-   the image (SHA-256). The write keeps going if you close the page; come back (from any device) and Notifications shows how it ended.
-
-An `.iso` from a Linux distribution is written as-is, which makes a bootable USB stick. (Windows ISOs
-need a different tool, such as Rufus on a PC, or Ventoy below.)
-
-### Set up Ventoy USB (Image Writer's second mode)
+### Ventoy (Drives → Ventoy)
 
 [Ventoy](https://www.ventoy.net) turns a USB stick into a boot stick for **many** ISO files: you set it up once,
 then copy `.iso` files onto it like normal files, and a PC started from the stick shows a menu of them
-(Linux installers, Windows installers, rescue tools). That's different from **Write image**, which makes an
-exact copy of one image, like moving your Pi's system to a new SD card.
+(Linux installers, Windows installers, rescue tools). That's different from SD Imager's **Restore**, which makes an
+exact copy of one Pi image, like moving your Pi's system to a new SD card.
+
+Since 2.22.9 Ventoy has its own item in the menu, under Drives. Before, it was the second mode of **Image Writer**,
+which also wrote single `.img` and `.iso` files to a drive. Image Writer is gone: Pi images (`.img`, `.img.xz`,
+`.img.gz`, `.img.zst`) go on a card or USB drive with SD Imager's **Restore**, which also checks them; ISO files go
+on a Ventoy stick. An old link to `#imgw` opens the Ventoy page.
 
 1. **Ventoy on this Pi**: the first time, press **Download Ventoy 1.1.19** (or say Yes in setup). The
    official release (about 20 MB, from GitHub, with SourceForge as a fallback) is checked against its published
    SHA-256 checksum, and only then unpacked into `/usr/local/lib/pi-manager/ventoy/`, a folder only root
    can change (Ventoy runs as root). A download that doesn't match is thrown away.
-2. **Choose the USB stick**: the same drives as Write image (never the boot drive). Sticks that already have
+2. **Choose the USB stick**: any drive that isn't protected (never the boot drive). Sticks that already have
    Ventoy show a **Ventoy** badge, and with admin unlocked you see their version, partition style and Secure Boot setting.
 3. **Set up**:
    * **Install** erases the whole stick and makes a big exFAT partition for your ISOs (named **Ventoy**, or

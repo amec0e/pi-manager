@@ -265,7 +265,7 @@
     S.csrf = d.csrf; applyState(d);
     $('login').hidden = true; $('app').hidden = false; route();
     zipRestore();                                // compress / extract / move / copy still running, or finished and not dismissed
-    if (S.adminAvailable) { actImgPoll(true); actOneRestore(); }   // the same for Image Writer, Ventoy, SD Imager, firewall and installs
+    if (S.adminAvailable) { actImgPoll(true); actOneRestore(); }   // the same for Ventoy, SD Imager, firewall and installs
     if (S.view !== 'dash') api('sysinfo').then(function (x) { if (x.status === 200) { $('hostName').textContent = x.hostname; $('hostModel').textContent = x.model; } });
   }
   $('loginForm').addEventListener('submit', function (e) {
@@ -388,11 +388,11 @@
     $('term').hidden = v !== 'term'; $('tabTerm').classList.toggle('active', v === 'term');
     $('net').hidden = v !== 'net';
     $('tabNet').classList.toggle('active', v === 'net');
-    ['storage', 'parts', 'imgw', 'sdimg'].forEach(function (x) { $(x).hidden = v !== x; });
-    $('tabStorage').classList.toggle('active', v === 'storage'); $('tabParts').classList.toggle('active', v === 'parts'); $('tabImgw').classList.toggle('active', v === 'imgw');
+    ['storage', 'parts', 'ventoy', 'sdimg'].forEach(function (x) { $(x).hidden = v !== x; });
+    $('tabStorage').classList.toggle('active', v === 'storage'); $('tabParts').classList.toggle('active', v === 'parts'); $('tabVentoy').classList.toggle('active', v === 'ventoy');
     $('tabSd').classList.toggle('active', v === 'sdimg');
     navOpen(false);
-    if (v === 'storage' || v === 'parts' || v === 'imgw' || v === 'sdimg') driveShow(v); else driveHide();
+    if (v === 'storage' || v === 'parts' || v === 'ventoy' || v === 'sdimg') driveShow(v); else driveHide();
     $('tabDash').classList.toggle('active', v === 'dash');
     $('tabProcs').classList.toggle('active', v === 'procs' && S.pr.view === 'procs');
     $('tabSvcs').classList.toggle('active', v === 'procs' && S.pr.view === 'svcs');
@@ -482,7 +482,8 @@
     if (h === 'procs' || h === 'svcs') { setPv(h); setView('procs'); return; }
     if (h === 'term') { setView('term'); return; }
     if (h === 'net' || h === 'net/connections' || h === 'net/ports' || h === 'net/firewall' || h === 'net/rules') { netSub({ net: 'fw', 'net/connections': 'ov', 'net/ports': 'ports', 'net/firewall': 'fw', 'net/rules': 'rules' }[h]); setView('net'); return; }
-    if (h === 'storage' || h === 'parts' || h === 'imgw') { setView(h); return; }
+    if (h === 'imgw') { location.replace('#ventoy'); return; }        // Image Writer's old address (before 2.22.9)
+    if (h === 'storage' || h === 'parts' || h === 'ventoy') { setView(h); return; }
     if (/^sdimg(\/(backup|restore|shrink|verify))?$/.test(h)) { sdSub(h.split('/')[1] || 'backup'); setView('sdimg'); return; }
     if (h.indexOf('edit/') === 0) openEditor(h.slice(5));
     else list(h.replace(/^\/+/, '').replace(/\/+$/, ''));
@@ -1179,7 +1180,7 @@
     DV.view = v;
     await driveLoad();
     driveRender();
-    if (v === 'imgw') { iwPollJobs(); if (iwMode() === 'ventoy') vtLoad(); }
+    if (v === 'ventoy') { vtPollJobs(); vtLoad(); }
     if (v === 'sdimg') { sdLoad(); sdPollJobs(); }
     if (!DV.timer) DV.timer = setInterval(function () {               // notice drives being plugged in or removed
       if (document.hidden || !S.csrf || !DV.view || menuFrom || tipOpen || !$('dop').hidden) return;
@@ -1191,7 +1192,7 @@
     if (!DV.data) return;
     if (DV.view === 'storage') stRender();
     else if (DV.view === 'parts') ptRender(quiet);
-    else if (DV.view === 'imgw') { iwRender(); vtRender(); }
+    else if (DV.view === 'ventoy') vtRender();
     else if (DV.view === 'sdimg') sdRender();
   }
   function diskByName(n) { return DV.data && DV.data.disks.filter(function (x) { return x.name === n; })[0]; }
@@ -1237,8 +1238,8 @@
         mb.addEventListener('click', function () {
           openMenu(mb, k.model + ' (' + k.name + ')', [
             { label: 'Open in Partition Manager', fn: function () { DV.sel = { disk: k.name }; location.hash = '#parts'; } },
-            { label: 'Write an image to it', fn: function () { DV.iwDisk = k.name; iwModeSet('image'); location.hash = '#imgw'; } },
-            { label: k.ventoy ? 'Update Ventoy on it' : 'Set up Ventoy on it', fn: function () { DV.iwDisk = k.name; iwModeSet('ventoy'); location.hash = '#imgw'; } }
+            { label: 'Restore a Pi image to it (SD Imager)', fn: function () { location.hash = '#sdimg/restore'; } },
+            { label: k.ventoy ? 'Update Ventoy on it' : 'Set up Ventoy on it', fn: function () { DV.vtDisk = k.name; location.hash = '#ventoy'; } }
           ]);
         });
         acts.appendChild(mb);
@@ -1628,50 +1629,10 @@
     }
   }
 
-  // image writer
-  function iwRender() {
-    var box = $('iwDisks'), disks = DV.data.disks.filter(function (k) { return !k.protect; });
-    var cur = (box.querySelector('input:checked') || {}).value || DV.iwDisk;
-    box.textContent = '';
-    var need = DV.img ? (DV.img.raw || (DV.img.kind === 'raw' ? DV.img.size : 0)) : 0;
-    disks.forEach(function (k) {
-      var small = need && need > k.size;
-      var l = el('label', { cls: 'iw-disk' + (small ? ' dis' : '') }), r = el('input', { type: 'radio', name: 'iwdisk', value: k.name });
-      r.disabled = small; if (k.name === cur && !small) r.checked = true;
-      r.addEventListener('change', iwCheck);
-      l.appendChild(r); l.appendChild(diskIcon(k.kind));
-      var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (small ? ' \u00b7 too small for this image' : '') }));
-      l.appendChild(t); box.appendChild(l);
-    });
-    if (!disks.length) box.appendChild(el('div', { cls: 'muted', text: 'No drive can be written. Plug in a USB stick or SD card reader (the drive the Pi starts from is never offered).' }));
-    var prot = DV.data.disks.filter(function (k) { return k.protect; }).length;
-    if (prot) box.appendChild(el('div', { cls: 'muted small-note', text: prot + ' protected drive' + (prot > 1 ? 's are' : ' is') + ' not offered (the boot drive and drives the system uses).' }));
-    iwCheck();
-  }
-  function iwCheck() {
-    var dk = ($('iwDisks').querySelector('input:checked') || {}).value;
-    $('iwStart').disabled = !(DV.img && dk) || !!(DV.job && DV.job.state === 'running');
-  }
-  var iwT = null;
-  $('iwPath').addEventListener('input', function () { clearTimeout(iwT); iwT = setTimeout(iwInspect, 500); });
-  async function iwInspect() {
-    var v = $('iwPath').value.trim(), info = $('iwInfo');
-    DV.img = null; iwCheck();
-    if (!v) { info.textContent = '.img, .iso, .img.xz, .img.gz and .zip work.'; return; }
-    var rel = S.whole ? v.replace(/^\/+/, '') : v;
-    var d = await api('image/inspect' + q(rel));
-    if (d.status !== 200) { info.textContent = d.error || 'Can\u2019t read that file.'; iwRender(); return; }
-    DV.img = d; DV.img.rel = rel;
-    info.textContent = '';
-    info.appendChild(el('b', { text: d.name })); info.appendChild(document.createTextNode(' \u00b7 ' + fmt(d.size) + (d.kind !== 'raw' ? ' ' + d.kind + ' compressed' + (d.raw ? ' (' + fmt(d.raw) + ' unpacked)' : '') : '') + ' \u00b7 ' + d.looks));
-    iwRender();
-  }
-  // the file picker: an image file for Image Writer by default; SD Imager sets PICK for its own files and folders
-  var PICK = null, PICK_IW = { title: 'Choose an image file', re: /\.(img|iso|raw|bin|xz|gz|bz2|zip)$/i, cb: function (rel) { $('iwPath').value = show(rel); iwInspect(); } };
-  $('iwBrowse').addEventListener('click', function () { PICK = PICK_IW; pickOpen(DV.img ? parent(DV.img.rel) : (S.home || '')); });
+  // the file picker (SD Imager sets PICK for its own files and folders)
+  var PICK = null;
   async function pickOpen(path) {
-    var P = PICK || PICK_IW;
+    var P = PICK; if (!P) return;
     $('pickTitle').textContent = P.title;
     var d = await api('list' + q(path));
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
@@ -1699,56 +1660,6 @@
   }
   $('pickCancel').addEventListener('click', function () { $('pick').hidden = true; });
   $('pick').addEventListener('keydown', function (ev) { if (ev.key === 'Escape') $('pick').hidden = true; });
-  $('iwStart').addEventListener('click', async function () {
-    var k = diskByName(($('iwDisks').querySelector('input:checked') || {}).value);
-    if (!k || !DV.img) return;
-    if (!(await needAdmin())) return;
-    k = diskByName(k.name);
-    if (!k || k.protect) { flash('error', 'That drive can\u2019t be written.'); iwRender(); return; }
-    if (!(await dop({ title: 'Write ' + DV.img.name + ' to ' + k.model + '?', confirm: k.name, danger: true, ok: 'Erase and write',
-      warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.')) }))) return;
-    clearTimeout(DV.jobTimer); DV.job = null; $('iwJob').hidden = true;
-    var d = await api('image/start', { p: DV.img.rel, dev: k.name, fp: k.fp, confirm: k.name, verify: $('iwVerify').checked });
-    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return; }
-    DV.job = d; iwJobPaint(); iwPoll();
-  });
-  function iwPoll() {
-    clearTimeout(DV.jobTimer);
-    if (!DV.job || DV.job.state !== 'running') return;
-    DV.jobTimer = setTimeout(async function () {
-      var d = await api('image/status?id=' + DV.job.id);
-      if (d.status === 200) { DV.job = d; iwJobPaint(); if (d.state !== 'running') { await driveLoad(); driveRender(); } }
-      iwPoll();
-    }, document.hidden || DV.view !== 'imgw' ? 4000 : 1000);
-  }
-  async function iwPollJobs() {
-    var d = await api('image/status');
-    if (d.status !== 200 || !d.jobs) return;
-    function latest(js) { return js.filter(function (j) { return j.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0]; }
-    var run = latest(d.jobs.filter(function (j) { return !j.kind; })), vrun = latest(d.jobs.filter(function (j) { return j.kind === 'ventoy'; }));
-    if (run && (!DV.job || DV.job.id === run.id || run.state === 'running')) { DV.job = run; iwJobPaint(); iwPoll(); }
-    if (vrun && (!VT.job || VT.job.id === vrun.id || vrun.state === 'running')) { VT.job = vrun; vtJobPaint(); vtPoll(); if (vrun.state === 'running') iwModeSet('ventoy'); }
-  }
-  function iwJobPaint() {
-    var j = DV.job; $('iwJob').hidden = !j; if (!j) return;
-    var PH = { starting: 'Starting', writing: 'Writing', syncing: 'Finishing the write', verifying: 'Checking the drive', finishing: 'Finishing' };
-    var pct = j.total ? Math.min(100, Math.round(100 * j.done / j.total)) : 0;
-    $('iwPhase').textContent = j.state === 'running' ? (PH[j.phase] || j.phase) + ' ' + j.dev + '\u2026' : j.state === 'done' ? 'Done: ' + j.src.split('/').pop() + ' is on ' + j.dev + '.' :
-      j.state === 'cancelled' ? 'Cancelled' : 'Failed';
-    $('iwPct').textContent = j.state === 'running' ? pct + '%' : '';
-    $('iwBar').style.width = (j.state === 'done' ? 100 : pct) + '%';
-    var st = [];
-    if (j.written) st.push(fmt(j.written) + ' written');
-    if (j.state === 'running' && j.speed && j.phase === 'writing') { st.push(fmt(j.speed) + '/s'); if (j.total && j.done) { var eta = (j.total - j.done) / Math.max(1, j.speed * (j.done / Math.max(1, j.written))); st.push('about ' + Math.ceil(eta / 60) + ' min left'); } }
-    if (j.state === 'done') { st.push(j.verify ? 'checked: the drive matches the image' : 'not checked'); if (j.sha256) st.push('SHA-256 ' + j.sha256.slice(0, 16) + '\u2026'); }
-    if (j.error) st.push(j.error);
-    $('iwStats').textContent = st.join(' \u00b7 ');
-    $('iwCancel').hidden = j.state !== 'running';
-    iwCheck();
-    actImage(j);
-  }
-  $('iwCancel').addEventListener('click', function () { if (DV.job) iwCancelJob(DV.job.id); });
-
   // ---------------------------------------------------------------- SD Imager (sdimager): its four pages under Drives
   var SD = { op: 'backup', info: null, job: null, timer: null, picks: {} };
   var SD_PAGES = {                                 // one page, four tabs
@@ -1932,21 +1843,16 @@
   }
 
 
-  // ---------------------------------------------------------------- Image Writer, second mode: set up a Ventoy USB stick
+  // ---------------------------------------------------------------- Ventoy: set up a USB stick that starts many ISO files (its own page since 2.22.9)
   var VT = { info: null, dlTimer: null, disk: null, check: {}, was: {}, job: null, timer: null };
   var VT_STYLE = { mbr: 'Works with nearly every PC, old and new. Sticks up to 2 TB.', gpt: 'For drives over 2 TB, or PCs that only start from GPT drives.' };
-  function iwMode() { return (document.querySelector('input[name="iwmode"]:checked') || {}).value || 'image'; }
-  function iwModeSet(m, quiet) {
-    var r = document.querySelector('input[name="iwmode"][value="' + m + '"]'); if (r) r.checked = true;
-    $('iwImg').hidden = m !== 'image'; $('iwVt').hidden = m !== 'ventoy';
-    $('iwLead').textContent = m === 'image' ? 'Write a .img or .iso file to a USB stick or SD card, for example to make a bootable installer or a new Pi system card.'
-      : 'Make a USB stick that can start many ISO files: install Ventoy on it once, then copy .iso files onto it like normal files.';
-    if (quiet) return;
-    try { localStorage.setItem('pfm-iw-mode', m); } catch (e) { /* private mode */ }
-    if (m === 'ventoy') { vtLoad(); vtRender(); }
+  async function vtPollJobs() {                    // a Ventoy job that is running, or the newest one, after a reload
+    var d = await api('image/status');
+    if (d.status !== 200 || !d.jobs) return;
+    var js = d.jobs.filter(function (j) { return j.kind === 'ventoy'; });
+    var vrun = js.filter(function (j) { return j.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0];
+    if (vrun && (!VT.job || VT.job.id === vrun.id || vrun.state === 'running')) { VT.job = vrun; vtJobPaint(); vtPoll(); }
   }
-  Array.prototype.forEach.call(document.querySelectorAll('input[name="iwmode"]'), function (r) { r.addEventListener('change', function () { iwModeSet(r.value); }); });
-  try { iwModeSet(localStorage.getItem('pfm-iw-mode') === 'ventoy' ? 'ventoy' : 'image', true); } catch (e) { /* private mode */ }
   async function vtLoad() {
     var d = await api('ventoy/info');
     if (d.status !== 200) { if (d.status !== 401) $('vtState').textContent = d.error || 'Couldn\u2019t check for Ventoy.'; return; }
@@ -1981,9 +1887,9 @@
     VT.info = d; vtPaintInfo();
   });
   function vtRender() {
-    if (!DV.data || $('iwVt').hidden) return;
+    if (!DV.data || DV.view !== 'ventoy') return;
     var box = $('vtDisks'), disks = DV.data.disks.filter(function (k) { return !k.protect; });
-    var cur = (box.querySelector('input:checked') || {}).value || DV.iwDisk;
+    var cur = (box.querySelector('input:checked') || {}).value || DV.vtDisk;
     box.textContent = '';
     disks.forEach(function (k) {
       var small = k.size < 256 * 1048576;
@@ -2068,7 +1974,7 @@
       var d = await api('image/status?id=' + VT.job.id);
       if (d.status === 200) { VT.job = d; vtJobPaint(); if (d.state !== 'running') { delete VT.check[d.dev]; await driveLoad(); driveRender(); } }
       vtPoll();
-    }, document.hidden || DV.view !== 'imgw' ? 4000 : 1000);
+    }, document.hidden || DV.view !== 'ventoy' ? 4000 : 1000);
   }
   var VT_PH = ['starting', 'checking', 'partitioning', 'formatting', 'writing', 'syncing', 'finishing', 'verifying'];
   var VT_PHN = { starting: 'Starting', checking: 'Reading', partitioning: 'Partitioning', formatting: 'Formatting', writing: 'Writing Ventoy to', syncing: 'Saving to', finishing: 'Finishing', verifying: 'Checking' };
@@ -2900,9 +2806,9 @@
     return d && d.packages ? d.packages.filter(function (p) { return !p.installed && p.candidate; }).map(function (p) { return p.pkg; }) : [];
   }
   function verInstBtn(pkgs) { var x = el('button', { type: 'button', cls: 'btn small', text: 'Install' }); x.addEventListener('click', function () { verInstall(pkgs); }); return x; }
-  function verVtBtn() {               // Ventoy isn't from apt: it's set up (downloaded and checked) in Image Writer
-    var x = el('button', { type: 'button', cls: 'btn small', text: 'Set up\u2026' }); x.title = 'Image Writer \u2192 Set up Ventoy USB';
-    x.addEventListener('click', function () { location.hash = '#imgw'; }); return x;
+  function verVtBtn() {               // Ventoy isn't from apt: it's set up (downloaded and checked) on its own page
+    var x = el('button', { type: 'button', cls: 'btn small', text: 'Set up\u2026' }); x.title = 'Drives \u2192 Ventoy';
+    x.addEventListener('click', function () { location.hash = '#ventoy'; }); return x;
   }
   // Changes: the CHANGELOG.md on the repo's main branch, read as a plain file through the Pi (no GitHub API, so no
   // "60 an hour" limit), shown here: the versions newer than yours, or the newest few.
@@ -2980,11 +2886,11 @@
     if (me.last && me.last.state === 'error') selfSt.appendChild(el('small', { cls: 'ver-fail', text: 'The last update, to ' + me.last.version + ', failed (setup stopped with code ' + me.last.rc + '). Pi-Manager ' + d.fileManager + ' is still running. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
     row('Pi-Manager', 'this dashboard and file manager', d.fileManager, selfSt);
     var v = d.ventoy;
-    if (!v.supported && !v.installed) row('Ventoy', 'USB boot sticks (Image Writer)', null, status('', 'Not available on this system.'));
-    else if (!v.installed) row('Ventoy', 'USB boot sticks (Image Writer)', null, status('', v.latest ? 'Not installed (' + v.latest + ' is the newest). Add it in Image Writer \u2192 Set up Ventoy USB.' : 'Not installed. Add it in Image Writer \u2192 Set up Ventoy USB.', busy ? null : verVtBtn()));
-    else if (v.newer) row('Ventoy', 'USB boot sticks (Image Writer)', v.installed, status('up', v.latest + ' is out', busy ? null : upBtn('Update', function () { verVentoy(v.latest); })));
-    else if (v.latest) row('Ventoy', 'USB boot sticks (Image Writer)', v.installed, status('ok', '\u2713 Up to date'));
-    else row('Ventoy', 'USB boot sticks (Image Writer)', v.installed, status('', v.error || 'Couldn\u2019t check.'));
+    if (!v.supported && !v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', 'Not available on this system.'));
+    else if (!v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', v.latest ? 'Not installed (' + v.latest + ' is the newest). Add it on the Ventoy page.' : 'Not installed. Add it on the Ventoy page.', busy ? null : verVtBtn()));
+    else if (v.newer) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('up', v.latest + ' is out', busy ? null : upBtn('Update', function () { verVentoy(v.latest); })));
+    else if (v.latest) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('ok', '\u2713 Up to date'));
+    else row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('', v.error || 'Couldn\u2019t check.'));
     var sdi = d.sdimager || {}, sdt = sdTarget(sdi), sdRole = 'back up, restore, shrink and verify Pi cards (sdimager)';
     var sdNotes = sdi.latest ? verChangesBtn('sdimager', 'SD Imager') : null;
     var sdSt;
@@ -3027,7 +2933,7 @@
   }
   function verVentoy(ver) {
     ask({ title: 'Update Ventoy to ' + ver + '?', input: false, ok: 'Update',
-      text: 'Downloads Ventoy ' + ver + ' from its official releases on GitHub (SourceForge if GitHub fails). It\u2019s only used if its SHA-256 matches the checksum list Ventoy publishes on GitHub AND the copy on SourceForge. The old version is removed once the new one checks out.\nSticks you already made keep working; use Image Writer \u2192 Set up Ventoy USB \u2192 Update to bring a stick up to date.' }).then(function (ok) {
+      text: 'Downloads Ventoy ' + ver + ' from its official releases on GitHub (SourceForge if GitHub fails). It\u2019s only used if its SHA-256 matches the checksum list Ventoy publishes on GitHub AND the copy on SourceForge. The old version is removed once the new one checks out.\nSticks you already made keep working; use Ventoy \u2192 Update (under Drives) to bring a stick up to date.' }).then(function (ok) {
       if (ok) verStart('versions/ventoy', { version: ver }, 'Updating Ventoy');
     });
   }
@@ -3943,7 +3849,7 @@
     });
   }
   // ---------------------------------------------------------------- Notifications (top bar; it was called Activity)
-  // Every upload and long job shows its progress here: compress, extract, copy, move, Image Writer, Ventoy, SD Imager,
+  // Every upload and long job shows its progress here: compress, extract, copy, move, Ventoy, SD Imager,
   // firewall / router / service changes and package installs.
   // A finished item stays until you dismiss it (or press Clear all), so you can come back to it. Jobs that run on
   // the Pi come back after a reload, from any device, and a dismissed one is gone on every device (the Pi remembers).
@@ -4052,21 +3958,20 @@
   });
   window.addEventListener('resize', function () { if (ACT.open) actPlace(); });
 
-  // Image Writer and Ventoy jobs run in the root service. Their rows follow image/status, also when the
-  // Image Writer tab isn't open, and come back after a reload (running, or finished in the last day and not dismissed).
+  // Ventoy and SD Imager jobs run in the root service. Their rows follow image/status, also when their
+  // page isn't open, and come back after a reload (running, or finished in the last day and not dismissed).
   var ACT_IMG = {}, actImgTimer = null;
   function actImage(j) {
     if (!j || !j.id) return;
     var o = ACT_IMG[j.id], vt = j.kind === 'ventoy', sd = j.kind === 'sdimg', run = j.state === 'running';
-    if (o === null) return;                          // dismissed on this page
+    if (o === null || !(vt || sd)) return;           // dismissed on this page (or not a Ventoy or SD Imager job)
     if (!o) {
       if (j.dismissed || (!run && j.ended && Date.now() / 1000 - j.ended > ACT_KEEP)) return;
       o = sd ? actRow('sdimg', 'SD Imager', SD_OP[j.op] + ' ' + (j.op === 'backup' ? j.dev : (j.src || '').split('/').pop()), j.op === 'backup' ? 'to ' + (j.dest || '').split('/').pop() : j.op === 'restore' ? 'to ' + j.dest : j.dev2 ? 'with ' + j.dev2 : '', j.started)
-        : vt ? actRow('ventoy', 'Ventoy', (j.mode === 'update' ? 'Update Ventoy on ' : 'Ventoy on ') + j.dev, j.version ? 'version ' + j.version : '', j.started)
-        : actRow('image', 'Image Writer', (j.src || '').split('/').pop(), 'to ' + j.dev, j.started);
+        : actRow('ventoy', 'Ventoy', (j.mode === 'update' ? 'Update Ventoy on ' : 'Ventoy on ') + j.dev, j.version ? 'version ' + j.version : '', j.started);
       o.bar.max = 100;
       o.dismiss = function () { api('image/dismiss', { id: j.id }).catch(function () {}); ACT_IMG[j.id] = null; actRemove(o); };
-      o.btn.addEventListener('click', function () { if (o.finished) o.dismiss(); else if (sd) sdCancelJob(j.id); else iwCancelJob(j.id); });
+      o.btn.addEventListener('click', function () { if (o.finished) o.dismiss(); else if (sd) sdCancelJob(j.id); else vtCancelJob(j.id); });
       ACT_IMG[j.id] = o; actAdd(o);
       if (!run) o.quiet = true;                      // finished while the page was away: no dot
     }
@@ -4167,7 +4072,7 @@
       }
     });
   }
-  async function iwCancelJob(id) {
+  async function vtCancelJob(id) {
     if (!(await ask({ title: 'Stop writing?', input: false, danger: true, ok: 'Stop', text: W('The drive will be left half-written and won\u2019t work until you write it again or format it.') }))) return;
     await api('image/cancel', { id: id });
   }

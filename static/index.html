@@ -57,7 +57,7 @@
       <button type="button" class="act-x" id="actClose" aria-label="Close Notifications">&times;</button>
     </div>
     <div id="actList" class="act-list"></div>
-    <div id="actEmpty" class="act-empty muted">Nothing here right now. Messages (what worked and what didn't) show here, and so does the progress of uploads, compress, extract, copy and move show their progress here, and so do Image Writer, Ventoy, SD Imager, firewall and router changes, and installs and updates.</div>
+    <div id="actEmpty" class="act-empty muted">Nothing here right now. Messages (what worked and what didn't) show here, and so does the progress of uploads, compress, extract, copy and move, Ventoy and SD Imager, firewall and router changes, and installs and updates.</div>
   </section>
 
   <div class="layout">
@@ -76,8 +76,8 @@
     <div class="nav-group">Drives</div>
     <a href="#storage" id="tabStorage" class="tab" title="Storage"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.2 13l2-7.5h9.6l2 7.5"/><path d="M16.5 16.5h.01"/></svg><span>Storage</span></a>
     <a href="#parts" id="tabParts" class="tab" title="Partition Manager"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5V12h8.5"/><path d="M12 12l-6 6"/></svg><span>Partition Manager</span></a>
-    <a href="#imgw" id="tabImgw" class="tab" title="Image Writer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10"/><path d="M8 9.5l4 4 4-4"/><rect x="4" y="16" width="16" height="5" rx="1.8"/></svg><span>Image Writer</span></a>
     <a href="#sdimg" id="tabSd" class="tab" title="SD Imager"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7.5L18 7v13.5H7z"/><path d="M10 3.5v3"/><path d="M12.5 3.5v3"/><path d="M15 4.5v2"/><path d="M10 13h5"/><path d="M10 16.5h5"/></svg><span>SD Imager</span></a>
+    <a href="#ventoy" id="tabVentoy" class="tab" title="Ventoy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="9" width="10" height="12.5" rx="2"/><path d="M9 9V3.5h6V9"/><path d="M11 5.5h.01M13 5.5h.01"/></svg><span>Ventoy</span></a>
   </nav>
   <div id="navShade" class="nav-shade" hidden></div>
   <main class="content">
@@ -428,7 +428,6 @@
       </div>
     </section>
 
-    <!-- image writer -->
     <!-- SD Imager: sdimager (backup / restore / shrink / verify of Raspberry Pi cards) -->
     <section id="sdimg" hidden>
       <div class="sec-head">
@@ -531,37 +530,12 @@
       </div>
     </section>
 
-    <section id="imgw" hidden>
+    <!-- Ventoy: a USB stick that starts many ISO files (its own page since 2.22.9; before, Image Writer's second mode) -->
+    <section id="ventoy" hidden>
       <div class="sec-head">
-        <div><h2 id="iwH2">Image Writer</h2><p class="tip" id="iwLead" data-at="iwH2" data-title="Image Writer">Write a .img or .iso file to a USB stick or SD card, for example to make a bootable installer or a new Pi system card.</p></div>
+        <div><h2 id="vtH2">Ventoy</h2><p class="muted" id="vtLead">Make a USB stick that can start many ISO files (Linux and Windows installers, rescue tools): install Ventoy on it once, then copy .iso files onto it like normal files. To write a Raspberry Pi image to a card or USB drive, use SD Imager.</p></div>
       </div>
-      <div class="cmp-seg iw-mode" id="iwMode" role="radiogroup" aria-label="What to do">
-        <label><input type="radio" name="iwmode" value="image" checked><span>Write image</span></label>
-        <label><input type="radio" name="iwmode" value="ventoy"><span>Set up Ventoy USB</span></label>
-      </div>
-      <div class="iw-grid" id="iwImg">
-        <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image</h3>
-          <div class="iw-file"><input id="iwPath" placeholder="/home/pi/Downloads/raspios.img.xz" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="iwBrowse">Browse…</button></div>
-          <div id="iwInfo" class="iw-info muted">.img, .iso, .img.xz, .img.gz and .zip work. Compressed images are unpacked while writing. Upload the file in Files first.</div>
-        </div>
-        <div class="card iw-step">
-          <h3><span class="stepn">2</span>Choose the drive</h3>
-          <div id="iwDisks" class="iw-disks"></div>
-        </div>
-        <div class="card iw-step iw-go">
-          <h3><span class="stepn">3</span>Write</h3>
-          <label class="check top"><input type="checkbox" id="iwVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the drive back afterwards and compares it with the image, so you know it’s a true copy. It takes a little longer.</span></span></label>
-          <button type="button" class="btn primary danger-btn" id="iwStart" disabled>Write image</button>
-          <div id="iwJob" class="iw-job" hidden>
-            <div class="iw-phase"><strong id="iwPhase"></strong><span id="iwPct" class="muted"></span></div>
-            <div class="bar"><span id="iwBar"></span></div>
-            <div id="iwStats" class="muted iw-stats"></div>
-            <div class="iw-job-btns"><button type="button" class="btn small ghost" id="iwCancel">Cancel</button></div>
-          </div>
-        </div>
-      </div>
-      <div class="iw-grid" id="iwVt" hidden>
+      <div class="iw-grid" id="iwVt">
         <div class="card iw-step">
           <h3><span class="stepn">1</span>Ventoy on this Pi<span class="tip">Ventoy turns a USB stick into a boot stick for many ISO files: set it up once, then just copy .iso files onto it (Storage → mount, then Files). For an exact copy of one image, like a Pi system card, use Write image.</span></h3>
           <div id="vtState" class="iw-info vt-state">Checking…</div>
