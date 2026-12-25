@@ -4,6 +4,21 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.22.7 (clearer Changes when a changelog is behind)
+
+- **Changes** now says so when a repository's CHANGELOG.md is there but lists no versions (empty, or no
+  `## x.y.z` headings), instead of showing an empty list under "You have the newest".
+- When a newer version is out but its changelog doesn't list it yet, **Changes** says that, and shows the latest
+  changes it does have, instead of "You have the newest".
+
+## 2.22.6 (SD Imager from its linux folder)
+
+- SD Imager updates from GitHub now take the script from `linux/sdimager` in amec0e/SDImager (the repository
+  moved it there; there's no copy at the top any more). The `VERSION` file is still read from the top of the
+  repository. Both are checked against GitHub's checksums as before, and the script's own version must still
+  match the VERSION file and the version you chose.
+- The update's log names the tree of main it came from, and the confirm dialog says where the script comes from.
+
 ## 2.22.5 (one-time unlocks, SD Imager from GitHub, changelog)
 
 - SD Imager is now checked against the `VERSION` file on the main branch of its own repository,

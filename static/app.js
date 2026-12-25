@@ -2906,9 +2906,11 @@
     if (b) b.disabled = false;
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + x.text; }).join('\n\n');
+    var vd = VER.data || {}, upd = what === 'self' ? !!(vd.self && vd.self.newer) : !!(vd.sdimager && vd.sdimager.remote);   // a newer one is out
     ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, pre: txt,
       text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
         : d.newer ? (d.newer === 1 ? 'One version is' : d.newer + ' versions are') + ' newer than yours' + (d.installed ? ' (' + d.installed + ')' : '') + ':'
+        : upd ? 'A newer version is out, but its changelog doesn\u2019t list it yet. The latest changes it has:'
         : 'You have the newest. The latest changes:' });
   }
   function verSdMissing() { var i = VER.data && VER.data.sdimager; return !!(i && !i.installed && i.bundled); }
@@ -2925,7 +2927,7 @@
     var i = VER.data && VER.data.sdimager || {}, t = sdTarget(i) || { ver: i.bundled, gh: false };
     var where = i.path || '/usr/local/sbin/sdimager';
     ask({ title: (i.installed ? 'Update SD Imager to ' : 'Install SD Imager ') + t.ver + '?', input: false, ok: i.installed ? 'Update' : 'Install',
-      text: (t.gh ? 'Downloads sdimager ' + t.ver + ' from GitHub (' + i.repo + ', the main branch) and only installs it if the script and its VERSION file match the checksums GitHub lists for them, and both say ' + t.ver + '. It goes in ' + where + '.'
+      text: (t.gh ? 'Downloads sdimager ' + t.ver + ' from GitHub (' + (i.repoPath || 'linux/sdimager') + ' on the main branch of ' + i.repo + ') and only installs it if the script and its VERSION file match the checksums GitHub lists for them, and both say ' + t.ver + '. It goes in ' + where + '.'
         : 'Copies sdimager ' + t.ver + ', which comes with Pi-Manager, to ' + where + '.') + ' Drives \u2192 SD Imager uses it to back up, restore, shrink and verify Pi cards.' }).then(function (ok) {
       if (ok) verStart('versions/sdimager', t.gh ? { source: 'github', version: t.ver } : {}, (i.installed ? 'Updating' : 'Installing') + ' SD Imager');
     });

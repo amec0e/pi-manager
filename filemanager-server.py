@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.5"
+VERSION = "2.22.7"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -2988,6 +2988,8 @@ def gh_changes(repo, installed, fresh=False):
             m = re.match(r"v?(\d{1,3}\.\d{1,3}\.\d{1,3})\b(.*)", head.strip())
             if m:
                 items.append({"version": m.group(1), "title": m.group(2).strip(" -\u2013\u2014()"), "text": body.strip()[:8000]})
+        if txt is not None and not items:                # read, but nothing in it to show (empty, or no "## x.y.z" parts)
+            err = "%s's CHANGELOG.md doesn't list any versions yet." % repo
         c = _changes[repo] = {"t": now, "items": items, "err": err if not items else None}
     inst = _vtuple(installed) if installed else (0,)
     newer = [x for x in c["items"] if _vtuple(x["version"]) > inst]
@@ -4641,6 +4643,7 @@ def sdimg_version(path):
 
 
 SDIMG_REPO = str(CFG.get("sdimager_repo") or "amec0e/SDImager")    # new versions of SD Imager: the main branch of this repo
+SDIMG_REPO_PATH = "linux/sdimager"      # where the script is in that repo (since 2.22.6); its VERSION file stays at the top
 _sd_latest = {"t": 0, "v": None, "url": None, "err": None}
 
 
@@ -4650,7 +4653,7 @@ def sdimg_info(remote=False, fresh=False):
     inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
     bund = sdimg_version(SDIMG_BUNDLE)
     newer = bool(inst and bund and _vtuple(bund) > _vtuple(inst))
-    out = {"installed": inst, "bundled": bund, "newer": newer, "path": SDIMG_BIN, "repo": SDIMG_REPO}
+    out = {"installed": inst, "bundled": bund, "newer": newer, "path": SDIMG_BIN, "repo": SDIMG_REPO, "repoPath": SDIMG_REPO_PATH}
     if remote:
         lv, url, err = gh_version(SDIMG_REPO, _sd_latest, fresh, "a new SD Imager")
         best = max([_vtuple(x) for x in (inst, bund) if x] or [(0,)])
@@ -4659,9 +4662,10 @@ def sdimg_info(remote=False, fresh=False):
 
 
 def sdimg_github_run(j):
-    """Install SD Imager from the main branch of SDIMG_REPO: main's newest commit, its file list from GitHub, and
-    the sdimager script and VERSION of exactly that commit, each checked against GitHub's git checksum for it.
-    The script's own VERSION line, the VERSION file and the version you chose must all agree."""
+    """Install SD Imager from the main branch of SDIMG_REPO: main's file list from GitHub (every folder, one API
+    question), and the SDIMG_REPO_PATH script and the top-level VERSION from main's zip, each checked against
+    GitHub's git checksum for it. The script's own VERSION line, the VERSION file and the version you chose must
+    all agree."""
     v = j["version"]
     curl = tool("curl")
     if not curl:
@@ -4672,14 +4676,15 @@ def sdimg_github_run(j):
     try:
         j["phase"] = "Asking GitHub for SD Imager %s…" % v
         # one API question (main's list of files and their checksums); the files come in the zip of main from codeload
-        t = _get_json(curl, "%s/repos/%s/git/trees/main" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "tree"), "SD Imager's list of files")
+        t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "tree"), "SD Imager's list of files")
         sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
         if not re.match(r"^[0-9a-f]{40}$", sha):
             raise Fail(502, "GitHub didn't send SD Imager's list of files. Try again later.")
         tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)}
-        name = next((n for n in ("sdimager", "sdimager.sh") if tree.get(n, {}).get("type") == "blob"), None)
-        if not name or tree.get("VERSION", {}).get("type") != "blob":
-            raise Fail(502, "%s doesn't have an sdimager script and a VERSION file at the top of its main branch, so nothing was installed." % SDIMG_REPO)
+        name = SDIMG_REPO_PATH
+        if tree.get(name, {}).get("type") != "blob" or tree.get("VERSION", {}).get("type") != "blob":
+            raise Fail(502, "The main branch of %s doesn't have %s and a VERSION file at its top%s, so nothing was installed."
+                       % (SDIMG_REPO, name, " (GitHub's list of its files was cut short)" if t.get("truncated") else ""))
         part = os.path.join(work, "main.zip")
         j["phase"] = "Downloading SD Imager %s…" % v
         ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, SDIMG_REPO), part, 64 << 20)
@@ -4690,7 +4695,7 @@ def sdimg_github_run(j):
         top = _zip_extract_safe(part, os.path.join(work, "x"))
         got = {}
         for n in (name, "VERSION"):
-            want, dst = str(tree[n].get("sha") or ""), os.path.join(top, n)
+            want, dst = str(tree[n].get("sha") or ""), os.path.join(top, *n.split("/"))
             if not re.match(r"^[0-9a-f]{40}$", want):
                 raise Fail(502, "GitHub's list of SD Imager's files has no checksum for %s." % n)
             if not os.path.isfile(dst) or os.path.islink(dst) or not hmac.compare_digest(_git_blob_sha(dst), want):
@@ -4705,7 +4710,7 @@ def sdimg_github_run(j):
             raise Fail(502, "SD Imager's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (fv, sv or "nothing"))
         j["phase"] = "Installing SD Imager %s to %s…" % (v, SDIMG_BIN)
         code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], SDIMG_BIN], timeout=60, ok=None)
-        j["log"] = (j.get("log") or "") + "From %s, commit %s (%s and VERSION checked against GitHub's checksums).\n" % (SDIMG_REPO, sha[:12], name) + out[-2000:]
+        j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (SDIMG_REPO, sha[:12], name) + out[-2000:]
         if code != 0:
             raise Fail(500, "Couldn't install sdimager: %s" % (out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
         _ver_cache["t"] = 0

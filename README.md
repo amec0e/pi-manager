@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.5
+# Pi-Manager v2.22.7
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -65,6 +65,26 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
 
 It needs no PHP. It's a small Python 3 service (standard library only, nothing to `pip install`)
 that lighttpd passes `/pi-manager` to, so it sits next to anything else your lighttpd already serves.
+
+## Screenshots
+
+From a test Pi (example names and addresses), in dark mode. There's a light mode too.
+
+| | |
+|---|---|
+| ![Dashboard](screenshots/dashboard.png) **Dashboard** | ![Files](screenshots/files.png) **Files** |
+| ![Storage](screenshots/storage.png) **Storage** | ![Partition Manager](screenshots/partition-manager.png) **Partition Manager** |
+| ![SD Imager](screenshots/sd-imager.png) **SD Imager** | ![Network, Open Ports tab](screenshots/network.png) **Network** (Open Ports tab) |
+| ![Processes](screenshots/processes.png) **Processes** | ![Services](screenshots/services.png) **Services** |
+| ![Activity log](screenshots/activity.png) **Activity** | ![Sign-in page](screenshots/signin.png) **Sign in** |
+
+On a phone the menu becomes a drawer behind the ☰ button:
+
+<p>
+  <img src="screenshots/phone-dashboard.png" alt="Dashboard on a phone" width="260">
+  <img src="screenshots/phone-files.png" alt="Files on a phone" width="260">
+  <img src="screenshots/phone-menu.png" alt="The menu on a phone" width="260">
+</p>
 
 ## Install (3 commands)
 
@@ -264,14 +284,20 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
   [amec0e/SDImager](https://github.com/amec0e/SDImager), as well as the copy that comes with Pi-Manager. When GitHub
   has a newer one, its line says **(X available)** / **X is out** with **Update** (or **Install**) and **Changes**.
   Updating needs the admin password: the Pi asks GitHub for main's list of files (with their git checksums),
-  downloads main as a zip, checks its `sdimager` script and `VERSION` file against that list, and installs it only if the
-  VERSION file, the script's own `VERSION=` line and the version you chose all agree. If the repository or its
+  downloads main as a zip, checks its `linux/sdimager` script and its top-level `VERSION` file against that list, and
+  installs it only if the VERSION file, the script's own `VERSION=` line and the version you chose all agree. (Since
+  2.22.6 the script is taken from the repository's `linux/` folder; there's no copy at the top any more.) If the repository or its
   VERSION file isn't there yet, the line says so and the copy that comes with Pi-Manager is used as before. The
   copy in Pi-Manager never replaces a newer one you installed from GitHub.
 * **Changes** (since 2.22.5) shows what's new in the page: the `CHANGELOG.md` on the repository's main branch
   (Pi-Manager's, or SD Imager's), the versions newer than yours or, if you're up to date, the newest few. It's read
   as a plain file through the Pi, so it doesn't count against GitHub's limit of 60 API questions an hour (before,
-  it opened the list of commits on GitHub). If a repository has no CHANGELOG.md yet, it says so.
+  it opened the list of commits on GitHub). If a repository has no CHANGELOG.md yet, or one that lists no versions, it
+  says so. If a newer version is out but the changelog doesn't list it yet, it says that too (since 2.22.7).
+* **When a check fails**: a missing or unreadable `VERSION` file, GitHub not answering, or GitHub's limit of 60 API
+  questions an hour never offers an update. The line says what went wrong (in the full list, or **Info**) and
+  Pi-Manager carries on as it is. **Check again** asks the API first and, if it refuses, reads the plain file instead.
+  An update that has started also stops, with nothing changed, if anything it downloads doesn't match GitHub's checksums.
 
 * **Info** shows what each item is for, with apt's full version numbers, from the last check (nothing is looked up
   again). Press **Hide info** to go back.
@@ -281,7 +307,7 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
 | Item | Where "latest" comes from | Update button |
 |---|---|---|
 | lighttpd, its TLS module, Python, OpenSSL, 7-Zip, curl, parted, fdisk, util-linux, e2fsprogs, dosfstools, exfatprogs, ntfs-3g, udisks2, ufw, miniupnpc, gdisk, zstd | **apt**, your OS's own signed package servers | only when apt has a newer version |
-| SD Imager (`sdimager`) | the copy in this zip | when the zip has a newer one than the one installed |
+| SD Imager (`sdimager`) | the `VERSION` file on the main branch of [amec0e/SDImager](https://github.com/amec0e/SDImager), and the copy in this zip | when either is newer than the one installed: from GitHub, `linux/sdimager` is checked against GitHub's git checksums first |
 | Ventoy | Ventoy's **official GitHub releases** (the same place setup downloads it from) | only when a newer release is out |
 | Pi-Manager | the `VERSION` file on the main branch of [amec0e/pi-manager](https://github.com/amec0e/pi-manager); only that public file is read, nothing about your Pi is sent | when main has a newer version: downloads that commit, checks every file against GitHub's git checksums and runs setup with your settings kept |
 
