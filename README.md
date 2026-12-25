@@ -19,8 +19,8 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   shown but can never be unmounted or changed.
 * **Partition Manager**: create partition tables (GPT or MBR), create, delete and format partitions
   (ext4, FAT32, exFAT, NTFS), set flags such as `boot`, and grow or shrink ext4 and NTFS partitions. Like GParted,
-  changes wait in a list and run together when you press **Apply** (since 2.20.8). The drives the Pi runs from open
-  with **Unlock system drives**; the partitions the running system uses always stay locked.
+  changes wait in a list and run together when you press **Apply** (since 2.20.8). On the drives the Pi runs from,
+  Apply asks for the admin password for just those changes; the partitions the running system uses always stay locked.
 * **Image Writer**: write a `.img` or `.iso` (also `.img.xz`, `.img.gz`, `.zip`) to a USB stick or SD card,
   for example a bootable installer or a new Pi system card, and check it afterwards. Or **Set up Ventoy USB**:
   make a stick that can start many ISO files, which you then just copy onto it.
@@ -127,14 +127,6 @@ and your sign-ins are kept:
   certificate that moved), setup sets it aside and writes a fresh one. The folder can be under either name.
 * The old confs and links are removed, with copies in `/var/backups/pi-manager/<date>/lighttpd/`. If anything
   fails, setup puts the old ones back.
-* **SD Imager** (since 2.22.5) is checked against the `VERSION` file on the main branch of its own repository,
-  [amec0e/SDImager](https://github.com/amec0e/SDImager), as well as the copy that comes with Pi-Manager. When GitHub
-  has a newer one, its line says **(X available)** / **X is out** with **Update** (or **Install**) and a **Changes**
-  link. Updating needs the admin password: the Pi takes main's newest commit, downloads that commit's `sdimager`
-  script and `VERSION` file, checks each against the git checksum GitHub lists for it, and installs it only if the
-  VERSION file, the script's own `VERSION=` line and the version you chose all agree. If the repository or its
-  VERSION file isn't there yet, the line says so and the copy that comes with Pi-Manager is used as before. The
-  copy in Pi-Manager never replaces a newer one you installed from GitHub.
 * Every run of setup also sets the owners and permissions in `/var/www/html/pi-manager/` again (see the table
   under "What setup changes on the Pi"), so a `chown` or `chmod` by hand can't leave the code or the password hashes
   open to another user.
@@ -148,10 +140,13 @@ with an **Update** button. Updating needs the admin password (for that one chang
 
 1. It asks once: the site restarts during the update, so the page stops answering for a minute or so, and
    open terminal tabs close (anything in tmux keeps running).
-2. The Pi asks GitHub for the newest commit on main and downloads exactly that commit as a zip. It's unpacked
-   into `/var/cache/pi-manager-update/` (root only), refusing anything outside its folder, links and special
-   files, and every file is checked against the list GitHub gives for that commit: each file's git checksum
-   must match, with no file more or less. If main moved on since the check, it stops and asks you to check again.
+2. The Pi asks GitHub's API for main's list of files with their git checksums (one question; since 2.22.5 it
+   no longer asks for the commit first, so an update uses one of the API's 60 questions an hour instead of two),
+   and downloads main as a zip from codeload. It's unpacked into `/var/cache/pi-manager-update/` (root only),
+   refusing anything outside its folder, links and special files, and every file is checked against that list:
+   each file's git checksum must match, with no file more or less. If main moved on in between (a version was
+   published that moment), nothing matches and it asks you to check again; if main moved on since your check,
+   it stops and asks you to check again too.
 3. It runs the new `setup.sh --keep-settings`, on its own (a separate systemd unit), so it carries on while
    Pi-Manager restarts. Nothing is asked, and every setting is kept.
 4. The page waits for the new version to answer, then says **Pi-Manager X is installed** (your settings were
@@ -219,9 +214,11 @@ Root access through a web page is as powerful as SSH with `sudo`, so it's built 
   needs root (a firewall rule, a partition change, an install, SD Imager, restarting a service, saving
   another user's permissions, …), a pop-up asks for the admin password for just that change. There's no
   red bar: as soon as the change has been sent and its last dialog is closed, admin mode locks again by
-  itself (cancelling also locks it). Long jobs it started, like an install or a card backup, carry on and
-  keep showing their progress. The next change asks again. As a backstop the root helper ends such an
-  unlock after 5 minutes even if the page is closed.
+  itself (cancelling also locks it). Since 2.22.5, a change that starts a long job (writing an image, setting up
+  Ventoy or downloading it, an SD Imager job, a Partition Manager Apply, an install or update from the Versions card)
+  ends the unlock on the Pi itself the moment the job has started, without waiting for the page. The jobs carry on
+  and keep showing their progress. The next change asks again. As a backstop the root helper ends such an unlock
+  after 5 minutes even if the page is closed.
 * **A wrong password is shown in the password box** ("Wrong admin password. Try again."), which stays
   open so you can type it again.
 * **Brute force**: 3 wrong admin passwords lock admin unlock for 60 s, doubling with each further
@@ -262,7 +259,19 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
 * **Pi-Manager itself** (since 2.20.8) is checked against the `VERSION` file on the main branch of
   [amec0e/pi-manager](https://github.com/amec0e/pi-manager) (since 2.21.1; before, its releases). When it's newer, its line says
   **(X available)** with an **Update** button (since 2.21.0; see "Updating from the Versions card"), and the full
-  list adds a **Changes** link to the repository's commits. The check only reads that one public file.
+  list adds **Changes** (see below). The check only reads that one public file.
+* **SD Imager** (since 2.22.5) is checked against the `VERSION` file on the main branch of its own repository,
+  [amec0e/SDImager](https://github.com/amec0e/SDImager), as well as the copy that comes with Pi-Manager. When GitHub
+  has a newer one, its line says **(X available)** / **X is out** with **Update** (or **Install**) and **Changes**.
+  Updating needs the admin password: the Pi asks GitHub for main's list of files (with their git checksums),
+  downloads main as a zip, checks its `sdimager` script and `VERSION` file against that list, and installs it only if the
+  VERSION file, the script's own `VERSION=` line and the version you chose all agree. If the repository or its
+  VERSION file isn't there yet, the line says so and the copy that comes with Pi-Manager is used as before. The
+  copy in Pi-Manager never replaces a newer one you installed from GitHub.
+* **Changes** (since 2.22.5) shows what's new in the page: the `CHANGELOG.md` on the repository's main branch
+  (Pi-Manager's, or SD Imager's), the versions newer than yours or, if you're up to date, the newest few. It's read
+  as a plain file through the Pi, so it doesn't count against GitHub's limit of 60 API questions an hour (before,
+  it opened the list of commits on GitHub). If a repository has no CHANGELOG.md yet, it says so.
 
 * **Info** shows what each item is for, with apt's full version numbers, from the last check (nothing is looked up
   again). Press **Hide info** to go back.
@@ -859,11 +868,16 @@ flags, writing an image). This is checked by the root helper on every request, n
 
 Drives inside LVM or RAID count through their parts, so a protected logical volume protects its disks.
 
-**Unlock system drives** (since 2.20.8). The first two kinds (the drive the Pi starts from and drives the system
-uses) can be opened with an extra unlock: **Unlock system drives…** in Partition Manager or on SD Imager's Back up
-tab asks for the admin password again, and opens them for 10 minutes together with admin mode (the admin bar then
-says *Admin mode + system drives*; **Lock now** closes both). The root helper only accepts it with that unlock
-behind the request. Even then:
+**System drives: one unlock for one change** (since 2.20.8; one change at a time since 2.22.5). The first two kinds
+(the drive the Pi starts from and drives the system uses) can be changed with an extra unlock, for one change only.
+In Partition Manager you line up changes on them as on any drive; **Apply** shows its warning, then asks for the
+admin password for those changes. On SD Imager's Back up tab the drive is offered (marked *copied live, asks for the
+admin password*); **Back up** confirms, then asks for it for that one backup. The root helper ends the unlock as
+soon as that Apply or backup starts (the job itself carries on to the end and keeps showing its progress), so the
+next change asks again. If admin mode was already on for 10 minutes, it carries on afterwards. Unused, the unlock
+ends after 5 minutes. (Before 2.22.5, **Unlock system drives…** opened them for 10 minutes.) The root helper only
+accepts a change to a system drive with that unlock behind the request. Reading a system drive's layout and flags
+needs no unlock. Even then:
 
 * a partition the running system uses (mounted outside the user areas above, like `/` or `/boot/firmware`, or
   active swap) is marked **In use** and can't be deleted, formatted, resized or flagged; the others on the drive
@@ -966,15 +980,15 @@ Ventoy has Linux tools for 64-bit ARM and for PCs only. On a Pi it needs the **6
 
 ### SD Imager (Drives → SD Imager, new in 2.20.0)
 
-SD Imager runs `sdimager` (1.1.1, included in the zip as `tools/sdimager`) on the Pi. **SD Imager** is one item in the side
+SD Imager runs `sdimager` (1.1.2, included in the zip as `tools/sdimager`) on the Pi. **SD Imager** is one item in the side
 menu (like Partition Manager) with four tabs on its page: **Back up**, **Restore**, **Shrink** and **Verify**. The first time, the page (or the dashboard's Versions card) offers **Install SD
 Imager**, which copies it to `/usr/local/sbin/sdimager`. Every job needs admin unlock.
 
 * **Cards in a USB reader (or other plugged-in drives).** The drive the Pi starts from, and every other
   protected drive (see *What's protected* above), is not offered and is refused by the root helper. **Refresh**
   (on the Back up tab, since 2.20.8) lists the drives again after you plug one in.
-* **A live backup of the running system** (since 2.20.8): after **Unlock system drives…** on the Back up tab, the
-  drive the Pi runs from is offered for a backup (never for a restore). sdimager then runs with `--allow-mounted`:
+* **A live backup of the running system** (since 2.20.8): the drive the Pi runs from is offered on the Back up tab
+  (never for a restore); **Back up** asks for the admin password for that one backup. sdimager then runs with `--allow-mounted`:
   nothing is unmounted or set read-only, files that change during the copy (logs, databases) may not match in the
   image, and the file compare skips partitions that were mounted read-write. Stop busy programs first if you can.
   It's refused if a partition on that drive is mounted somewhere other than `/`, `/boot`, `/boot/firmware`,

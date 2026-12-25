@@ -25,7 +25,7 @@ USER_LC_ALL=${LC_ALL:-}      # used by the menu
 export LC_ALL=C
 umask 022
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 PROG=${0##*/}
 SS=512                      # sector size used for cards and image files
 MiB=$((1024 * 1024))
@@ -1225,6 +1225,10 @@ cmd_backup() {
     # e2image cuts the file at the end of the filesystem it copied; restore the full length
     truncate -s ">$imgsize" -- "$PARTIAL"
     (($(stat -c %s -- "$PARTIAL") == imgsize)) || die "internal error: image has the wrong size after copying"
+    # a GPT card's backup table sits at the card's end, which isn't copied: write it at the end of the image
+    if [[ $PT_TYPE == gpt ]]; then
+        relocate_backup_gpt "$PARTIAL" || die "could not write the backup GPT at the end of the image"
+    fi
     sync -- "$PARTIAL"
     ok "copied in $((SECONDS - t0))s"
 

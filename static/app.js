@@ -365,8 +365,12 @@
   // the one-change unlock: lock again once nothing is running and no dialog is open for a moment
   function dialogOpen() { return ['modal', 'dop', 'pick', 'perm', 'who'].some(function (id) { return !$(id).hidden; }); }
   function onceLock() {
-    ONCE.on = false; S.admin = 0; paintAdmin();
-    api('admin/lock', {}).then(function () { if (S.view === 'files') list(S.path); });
+    ONCE.on = false; S.admin = 0; S.adminSys = false; paintAdmin();
+    // once: only a one-change unlock ends (the Pi may already have ended it, and given back admin mode that was on before)
+    api('admin/lock', { once: true }).then(function (d) {
+      if (d && d.admin) { S.admin = d.admin; S.adminAt = Date.now(); paintAdmin(); }
+      if (S.view === 'files') list(S.path);
+    });
   }
   setInterval(function () {
     if (ONCE.on && !adminLeft()) { ONCE.on = false; paintAdmin(); }    // the Pi already ended it
@@ -1377,8 +1381,8 @@
   }
 
   // partition manager. Like GParted, every change waits in a list (DV.qs[drive]) and the bar shows the drive as it
-  // will be; Apply runs them all in order on the Pi after one warning. System drives (the Pi runs from them) open
-  // with the extra unlock; the partitions the running system uses stay locked even then.
+  // will be; Apply runs them all in order on the Pi after one warning. On a system drive (the Pi runs from it) Apply
+  // asks for the admin password for just those changes; the partitions the running system uses stay locked even then.
   DV.qs = {};
   var MIB = 1048576;
   function pmOps(k) { return (k && DV.qs[k.name]) || []; }
@@ -1407,7 +1411,7 @@
     return v;
   }
   function pmNextN(v) { var n = 1; while (v.parts.some(function (p) { return p.partn === n; })) n++; return n; }
-  function pmLocked(k) { return !!(k && k.protect && (!k.sysEdit || !S.adminSys)); }
+  function pmLocked(k) { return !!(k && k.protect && !k.sysEdit); }
   function pmAdd(k, o) {
     (DV.qs[k.name] = DV.qs[k.name] || []).push(o);
     ptRender();
@@ -1418,7 +1422,7 @@
     sel.textContent = '';
     var first = null;
     disks.forEach(function (k) {
-      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.sysEdit ? '  (system drive' + (S.adminSys ? ', unlocked)' : ', locked)') : '  (protected: ' + k.protect + ')') : '') });
+      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.sysEdit ? '  (system drive)' : '  (protected: ' + k.protect + ')') : '') });
       if (k.protect && !k.sysEdit) o.disabled = true; else if (!first || (diskByName(first).protect && !k.protect)) first = k.name;
       sel.appendChild(o);
     });
@@ -1434,9 +1438,8 @@
     var v = pmSim(k), locked = pmLocked(k);
     $('ptSys').hidden = !k.protect;
     if (k.protect) {
-      $('ptSysTxt').textContent = locked ? 'This is a system drive (' + k.protect + '), so it\u2019s locked. Unlock system drives to change the partitions on it that the running system isn\u2019t using.'
-        : 'System drive unlocked. Partitions the running system uses (marked In use) stay locked; the others can be changed.';
-      $('ptSysBtn').hidden = !locked;
+      $('ptSysTxt').textContent = 'This is a system drive (' + k.protect + '). You can line up changes to the partitions the running system isn\u2019t using; ' +
+        'Apply asks for the admin password, for those changes only. Partitions it uses (marked In use) always stay locked.';
     }
     $('ptTable').hidden = locked || k.parts.some(function (p) { return p.inUse; });
     $('ptInfo').textContent = k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + (v.pttype ? (v.pttype === 'gpt' ? 'GPT' : 'MBR') + ' partition table' : 'no partition table yet') +
@@ -1451,7 +1454,6 @@
   pickSelect($('ptDisk'), { cls: 'pick field-pick' });
   $('ptDisk').addEventListener('change', function () { DV.sel = { disk: $('ptDisk').value }; ptRender(); });
   $('ptRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
-  $('ptSysBtn').addEventListener('click', async function () { if (await unlockSys()) ptRender(); });
   function ptSelPaint(k, v) {
     var box = $('ptSel'); box.textContent = '';
     var key = DV.sel.key, p = null, f = null, locked = pmLocked(k), q = pmOps(k).length > 0;
@@ -1495,7 +1497,6 @@
   $('ptApply').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (k) pmApply(k); });
   async function pmApply(k) {
     var ops = pmOps(k); if (!ops.length) return true;
-    if (k.protect && !S.adminSys && !(await unlockSys())) return false;
     if (!k.protect && !(await needAdmin('Applying the changes'))) return false;
     k = diskByName(k.name) || k;
     var erase = ops.some(function (o) { return /^(table|delete|format)$/.test(o.op); });
@@ -1505,6 +1506,7 @@
       warn: (erase ? 'Are you sure? ' + W('Deleting or formatting a partition, or a new partition table, erases its files for good: there is no undo once it runs.') + ' ' : 'Are you sure? ') +
         'The changes run in this order. Resizing rewrites the file system, so back up anything important first. Don\u2019t unplug the drive or switch off the Pi until it\u2019s finished.' +
         (m.length ? ' Mounted partitions are unmounted first (' + m.join(', ') + ').' : '') }))) return false;
+    if (k.protect && !(await unlockSys('apply'))) return false;      // a system drive: the password covers just this Apply
     flash('ok', 'Applying ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.name + '\u2026 this can take a while.');
     var d = await api('disk/apply', { dev: k.name, fp: k.fp, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; return x; }) });
     if (d.status === 200 || d.done) delete DV.qs[k.name];
@@ -1578,7 +1580,7 @@
     pmQueue(k, { op: 'resize', partn: p.partn, size: size.value() * MIB, desc: 'Resize ' + p.path + ' from ' + fmt(p.size) + ' to ' + fmt(size.value() * MIB) });
   }
   async function ptFlags(k, v, p) {
-    if (k.protect ? !S.adminSys : !(await needAdmin('Reading the flags'))) return;
+    if (!k.protect && !(await needAdmin('Reading the flags'))) return;      // (a system drive's flags can be read without it)
     var lay = await api('disk/layout?dev=' + encodeURIComponent(k.name) + '&fp=' + encodeURIComponent(k.fp));
     if (lay.status !== 200) { if (lay.status !== 401) errorFlash(lay); return; }
     var mine = (lay.parts.filter(function (x) { return x.partn === p.partn; })[0] || {}).flags || [];
@@ -1595,17 +1597,20 @@
     if (DV.qs[k.name]) DV.qs[k.name].fp = k.fp;
     ptRender();
   }
-  // the extra unlock for the drives the Pi runs from (10 minutes, with admin mode)
-  async function unlockSys() {
+  // The extra unlock for the drives the Pi runs from: for one change only (one backup, or one Apply in Partition
+  // Manager). The Pi ends it as that starts; the backup or the changes carry on to the end. what: 'backup' | 'apply'
+  async function unlockSys(what) {
     if (!S.adminAvailable) { flash('error', 'This needs admin unlock, which is turned off. Re-run setup to turn it on.'); return false; }
     var err = '';
     for (;;) {
-      var pw = await ask({ title: 'Unlock system drives', type: 'password', label: 'Admin password', ok: 'Unlock system drives', danger: true, err: err,
-        text: 'The Pi is running from these drives. For 10 minutes (with admin mode) you can change the partitions on them that the running system isn\u2019t using, and back them up live. The partitions it uses, like / and /boot/firmware, always stay locked. ' + W('A mistake here can stop the Pi from starting, so check each change before you apply it.') });
+      var pw = await ask({ title: 'Unlock the system drive', type: 'password', label: 'Admin password', ok: what === 'backup' ? 'Unlock and back up' : 'Unlock and apply', danger: true, err: err,
+        text: 'The Pi is running from this drive. The admin password unlocks it for ' + (what === 'backup' ? 'this one backup (a live copy)' : 'these changes only') +
+          ', and it locks again as soon as ' + (what === 'backup' ? 'the backup starts' : 'they start') + '. The partitions the running system uses, like / and /boot/firmware, always stay locked. ' +
+          (what === 'backup' ? '' : W('A mistake here can stop the Pi from starting, so check each change before you apply it.')) });
       if (pw === null) return false;
       if (!pw) { err = 'Type the admin password.'; continue; }
       var d = await api('admin/unlock', { password: pw, system: true });
-      if (d.status === 200) { S.admin = d.admin; S.adminAt = Date.now(); S.adminSys = true; ONCE.on = false; paintAdmin(); flash('ok', 'System drives are unlocked for 10 minutes.'); driveRender(); return true; }
+      if (d.status === 200) { S.admin = d.admin; S.adminAt = Date.now(); S.adminSys = true; ONCE.on = true; ONCE.last = Date.now(); paintAdmin(); return true; }
       if (d.status === 401) return false;
       if (d.status === 429 || d.status === 503) { flash('error', d.error || 'Unlock failed.'); return false; }
       err = d.status === 403 ? (d.error || 'Wrong admin password.') + ' Try again.' : (d.error || 'Unlock failed.');
@@ -1779,7 +1784,7 @@
     await sdLoad(); VER.sig = ''; verQuiet();
   });
   function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased, sys: system drives can be picked (live backup)}
-    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysEdit && S.adminSys); }) : [];
+    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysEdit); }) : [];
     var cur = (box.querySelector('input:checked') || {}).value;
     box.textContent = '';
     if (opt.none) {
@@ -1794,17 +1799,12 @@
       r.addEventListener('change', sdCheck);
       l.appendChild(r); l.appendChild(diskIcon(k.kind));
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') + (k.protect ? ' \u00b7 system drive: copied live' : '') }));
+      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') + (k.protect ? ' \u00b7 system drive: copied live, asks for the admin password' : '') }));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No card found. Put the card in a USB reader and plug it in (the card the Pi starts from is never offered).' }));
     var hid = DV.data ? DV.data.disks.filter(function (k) { return k.protect && disks.indexOf(k) < 0; }) : [], prot = hid.length;
     if (prot) box.appendChild(el('div', { cls: 'muted small-note', text: prot + ' protected drive' + (prot > 1 ? 's are' : ' is') + ' not offered (the drive the Pi starts from and drives the system uses).' }));
-    if (opt.sys && !S.adminSys && hid.some(function (k) { return k.sysEdit; })) {
-      var ub = el('button', { type: 'button', cls: 'btn small ghost', text: 'Unlock system drives\u2026' });
-      ub.addEventListener('click', function () { unlockSys(); });
-      box.appendChild(el('div', { cls: 'sd-sys' }, [el('span', { cls: 'muted small-note', text: 'To back up the drive the Pi is running from (a live copy), unlock system drives.' }), ub]));
-    }
   }
   function sdRender() {
     sdDiskList($('sdBkDisks'), 'sdbkdisk', { sys: true });
@@ -1843,13 +1843,14 @@
   }
   $('sdBkGo').addEventListener('click', async function () {
     var k = sdDisk('sdbkdisk'); if (!k) return;
-    if (!(await needAdmin('SD Imager'))) return;
-    k = diskByName(k.name); if (!k || (k.protect && !(k.sysEdit && S.adminSys))) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
+    if (!k.protect && !(await needAdmin('SD Imager'))) return;
+    k = diskByName(k.name); if (!k || (k.protect && !k.sysEdit)) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
       text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + '. ' + (k.protect
         ? 'The Pi is running from this drive, so it\u2019s copied live: nothing is unmounted, and ' + W('files that change during the copy (logs, databases) may not match in the image. Stop busy programs first if you can.') + ' The drive itself is only read.'
         : 'The card is set read-only while it\u2019s read, and its partitions are unmounted first.') + ' This can take a while on a slow card reader.' }))) return;
+    if (k.protect && !(await unlockSys('backup'))) return;          // the password covers just this backup
     sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: +sdVal('sdbkextra'), compress: sdVal('sdbkcomp') || '',
       compare: $('sdBkCompare').checked, autoexpand: $('sdBkAuto').checked, overwrite: $('sdBkOver').checked });
   });
@@ -2892,6 +2893,24 @@
     var x = el('button', { type: 'button', cls: 'btn small', text: 'Set up\u2026' }); x.title = 'Image Writer \u2192 Set up Ventoy USB';
     x.addEventListener('click', function () { location.hash = '#imgw'; }); return x;
   }
+  // Changes: the CHANGELOG.md on the repo's main branch, read as a plain file through the Pi (no GitHub API, so no
+  // "60 an hour" limit), shown here: the versions newer than yours, or the newest few.
+  function verChangesBtn(what, name) {
+    var b = el('button', { type: 'button', cls: 'btn small', text: 'Changes' });
+    b.addEventListener('click', function () { verChanges(what, name, b); });
+    return b;
+  }
+  async function verChanges(what, name, b) {
+    if (b) b.disabled = true;
+    var d = await api('versions/changes?what=' + what, undefined, { timeout: 30000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
+    if (b) b.disabled = false;
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + x.text; }).join('\n\n');
+    ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, pre: txt,
+      text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
+        : d.newer ? (d.newer === 1 ? 'One version is' : d.newer + ' versions are') + ' newer than yours' + (d.installed ? ' (' + d.installed + ')' : '') + ':'
+        : 'You have the newest. The latest changes:' });
+  }
   function verSdMissing() { var i = VER.data && VER.data.sdimager; return !!(i && !i.installed && i.bundled); }
   // Which SD Imager Install / Update brings: a newer one from its own GitHub repo (since 2.22.5), else the copy
   // that comes with Pi-Manager when that's newer than the installed one. null: nothing to do.
@@ -2942,7 +2961,7 @@
     var upBtn = verUpBtn;
     var busy = VER.polling;
     var me = d.self || {};
-    var notes = el('a', { cls: 'btn small', href: me.url || '#', target: '_blank', rel: 'noopener', text: 'Changes' });
+    var notes = verChangesBtn('self', 'Pi-Manager');
     var selfSt = me.newer ? status('up', me.latest + ' is out', busy ? notes : el('span', { cls: 'ver-btns' }, [upBtn('Update', function () { verSelf(me); }), notes]))
       : me.latest ? status('ok', '\u2713 Up to date') : status('', me.error || 'Not checked yet.');
     if (me.last && me.last.state === 'error') selfSt.appendChild(el('small', { cls: 'ver-fail', text: 'The last update, to ' + me.last.version + ', failed (setup stopped with code ' + me.last.rc + '). Pi-Manager ' + d.fileManager + ' is still running. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
@@ -2954,7 +2973,7 @@
     else if (v.latest) row('Ventoy', 'USB boot sticks (Image Writer)', v.installed, status('ok', '\u2713 Up to date'));
     else row('Ventoy', 'USB boot sticks (Image Writer)', v.installed, status('', v.error || 'Couldn\u2019t check.'));
     var sdi = d.sdimager || {}, sdt = sdTarget(sdi), sdRole = 'back up, restore, shrink and verify Pi cards (sdimager)';
-    var sdNotes = sdi.url ? el('a', { cls: 'btn small', href: sdi.url, target: '_blank', rel: 'noopener', text: 'Changes' }) : null;
+    var sdNotes = sdi.latest ? verChangesBtn('sdimager', 'SD Imager') : null;
     var sdSt;
     if (!sdi.installed) sdSt = status('', sdt ? 'Not installed (' + sdt.ver + (sdt.gh ? ' is on GitHub).' : ' comes with Pi-Manager).') : 'Not installed.', sdt && !busy ? verSdBtn('Install') : null);
     else if (sdt && sdt.gh) sdSt = status('up', sdt.ver + ' is out', busy ? sdNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verSdInstall), sdNotes]));

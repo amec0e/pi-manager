@@ -35,7 +35,8 @@
 #    POST upload/start {p, name, size, overwrite} -> {id, received, chunk}  (resumes a match)
 #    PUT  upload/chunk?id=&offset=     body = next bytes; 409 {received} if not the next byte
 #    POST upload/finish {id}   upload/cancel {id}
-#    POST admin/unlock {password, once}   admin/lock     (once: for one change, the page locks it right after)
+#    POST admin/unlock {password, once, system}   admin/lock     (once: for one change, the page locks it right after;
+#                                         system: the system drives, for one backup or one Apply, ended as it starts)
 #    GET  sysinfo                       dashboard: CPU, temperature, voltage, memory, disks, network
 #    GET  term                          your terminals;  POST term/open {root, p, cols, rows}
 #    GET  term/read?id=&from=           output from byte offset `from` (waits up to 20 s for more)
@@ -58,6 +59,9 @@ VERSION = "2.22.5"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
+# a one-change unlock ends as soon as one of these has started its job (the job carries on to the end)
+ONCE_ENDS = ("image/start", "ventoy/start", "ventoy/download", "sdimg/start", "disk/apply", "versions/sdimager",
+             "versions/install", "versions/update", "versions/ventoy", "versions/self", "versions/refresh")
 ONCE_SECONDS = 300      # a pop-up's one-change unlock: the page locks it as soon as the change is done; this is the backstop
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -2928,31 +2932,67 @@ def pm_latest(fresh=False):
 
 
 def ventoy_latest():
-    """The newest Ventoy release on GitHub (cached for an hour). -> (version or None, error or None)"""
+    """The newest Ventoy release on GitHub (cached for an hour). -> (version or None, error or None)
+    The releases page's redirect first: it isn't counted against the API's 60 questions an hour. The API if not."""
     now = time.time()
     if now - _vt_latest["t"] < 3600 and (_vt_latest["v"] or _vt_latest["err"]):
         return _vt_latest["v"], _vt_latest["err"]
     import urllib.request
     v, err = None, None
     try:
-        rq = urllib.request.Request(VENTOY_SRC["latest_api"], headers={"User-Agent": "pi-manager", "Accept": "application/vnd.github+json"})
+        rq = urllib.request.Request(VENTOY_SRC["latest_page"], headers={"User-Agent": "pi-manager"})
         with urllib.request.urlopen(rq, timeout=10) as r:
-            tag = json.loads(r.read(1 << 20) or b"{}").get("tag_name") or ""
-        m = re.match(r"^v?(\d+\.\d+\.\d+)$", tag)
+            m = re.search(r"/tag/v?(\d+\.\d+\.\d+)$", r.geturl())
         v = m.group(1) if m else None
+        err = None if v else "GitHub didn't say"
     except Exception as e:  # noqa
         err = str(e)[:120]
     if not v:
-        try:                                           # GitHub's API can be rate limited: the releases page redirects too
-            rq = urllib.request.Request(VENTOY_SRC["latest_page"], headers={"User-Agent": "pi-manager"})
+        try:
+            rq = urllib.request.Request(VENTOY_SRC["latest_api"], headers={"User-Agent": "pi-manager", "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(rq, timeout=10) as r:
-                m = re.search(r"/tag/v?(\d+\.\d+\.\d+)$", r.geturl())
+                tag = json.loads(r.read(1 << 20) or b"{}").get("tag_name") or ""
+            m = re.match(r"^v?(\d+\.\d+\.\d+)$", tag)
             v = m.group(1) if m else None
-            err = None if v else (err or "GitHub didn't say")
         except Exception as e:  # noqa
             err = err or str(e)[:120]
     _vt_latest.update(t=now, v=v, err=None if v else ("Couldn't reach GitHub to check Ventoy (%s)." % err))
     return _vt_latest["v"], _vt_latest["err"]
+
+
+# -- what changed: the CHANGELOG.md on the main branch, read as a plain file (raw.githubusercontent.com), which isn't
+#    counted against the API's 60 questions an hour. "## 2.22.5" starts a version's part.
+_changes = {}
+
+
+def gh_changes(repo, installed, fresh=False):
+    """-> {"items": [{"version", "text"}], "newer": n, "url", "error"}: the versions newer than installed (or, with
+    none newer, the newest few), newest first."""
+    now = time.time()
+    c = _changes.get(repo)
+    if not c or now - c["t"] > (60 if fresh else 600):
+        import urllib.request
+        import urllib.error
+        txt, err = None, None
+        try:
+            rq = urllib.request.Request("%s/%s/main/CHANGELOG.md" % (UPDATE_RAW, repo), headers={"User-Agent": "pi-manager"})
+            with urllib.request.urlopen(rq, timeout=10) as r:
+                txt = r.read(1 << 20).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            err = ("%s has no CHANGELOG.md on its main branch yet." % repo) if e.code == 404 else ("GitHub said: %s" % str(e)[:120])
+        except Exception as e:  # noqa
+            err = "Couldn't reach GitHub (%s)." % str(e)[:120]
+        items = []
+        for part in re.split(r"(?m)^##\s+", txt or "")[1:]:
+            head, _, body = part.partition("\n")
+            m = re.match(r"v?(\d{1,3}\.\d{1,3}\.\d{1,3})\b(.*)", head.strip())
+            if m:
+                items.append({"version": m.group(1), "title": m.group(2).strip(" -\u2013\u2014()"), "text": body.strip()[:8000]})
+        c = _changes[repo] = {"t": now, "items": items, "err": err if not items else None}
+    inst = _vtuple(installed) if installed else (0,)
+    newer = [x for x in c["items"] if _vtuple(x["version"]) > inst]
+    return {"items": (newer or c["items"][:5])[:30], "newer": len(newer), "error": c["err"],
+            "url": "https://github.com/%s/blob/main/CHANGELOG.md" % repo}
 
 
 def _pkg_names():
@@ -3140,7 +3180,7 @@ def _zip_extract_safe(zpath, dst):
                     fh.write(b)
             os.chmod(out, 0o755 if (m.external_attr >> 16) & 0o111 else 0o644)
     if len(tops) != 1:
-        raise Fail(400, "The download isn't laid out like a Pi-Manager release, so it wasn't used.")
+        raise Fail(400, "The download isn't laid out as expected (one folder at the top), so it wasn't used.")
     return os.path.join(dst, tops.pop())
 
 
@@ -3188,12 +3228,12 @@ def self_update_run(j):
             pth = os.path.join(SELF_DIR, n)
             shutil_rmtree(pth) if os.path.isdir(pth) else os.unlink(pth)
     j["phase"] = "Asking GitHub for Pi-Manager %s…" % v
-    c = _get_json(curl, "%s/repos/%s/commits/main" % (UPDATE_API, UPDATE_REPO), os.path.join(SELF_DIR, ".part-commit"), "the newest version")
-    sha = str(c.get("sha") or "") if isinstance(c, dict) else ""
-    if not re.match(r"^[0-9a-f]{40}$", sha):
-        raise Fail(502, "GitHub didn't say which version is the newest. Try again later.")
-    t = _get_json(curl, "%s/repos/%s/git/trees/%s?recursive=1" % (UPDATE_API, UPDATE_REPO, sha), os.path.join(SELF_DIR, ".part-tree"), "its list of files")
-    if not isinstance(t, dict) or t.get("truncated") or not isinstance(t.get("tree"), list):
+    # One question to GitHub's API (it answers only 60 an hour per address): main's list of files with their checksums.
+    # The zip of main comes from codeload, which isn't counted. If main moves on in between, the checksums don't match
+    # and nothing is used.
+    t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, UPDATE_REPO), os.path.join(SELF_DIR, ".part-tree"), "its list of files")
+    sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
+    if not re.match(r"^[0-9a-f]{40}$", sha) or t.get("truncated") or not isinstance(t.get("tree"), list):
         raise Fail(502, "GitHub's list of files for this version is incomplete, so nothing was downloaded.")
     want = {}
     for e in t["tree"]:
@@ -3206,7 +3246,7 @@ def self_update_run(j):
         want[pth] = (bsha, mode == "100755")
     part = os.path.join(SELF_DIR, ".part-zip")
     j["phase"] = "Downloading Pi-Manager %s…" % v
-    ok, msg = _curl_small(curl, "%s/%s/zip/%s" % (UPDATE_ZIP, UPDATE_REPO, sha), part, 200 << 20)
+    ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, UPDATE_REPO), part, 200 << 20)
     if not ok:
         raise Fail(502, "Couldn't download Pi-Manager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
     if os.stat(part).st_uid != 0:
@@ -3223,10 +3263,12 @@ def self_update_run(j):
             got[os.path.relpath(full, top).replace(os.sep, "/")] = full
     if set(got) != set(want):
         extra = sorted(set(got) ^ set(want))
-        raise Fail(502, "The download doesn't hold the files GitHub lists for this version (%s), so it wasn't used." % ", ".join(extra[:3]))
+        raise Fail(502, "The download doesn't hold the files GitHub lists for this version (%s), so it wasn't used. "
+                        "If a new version was published just now, check again in a minute." % ", ".join(extra[:3]))
     for rel, full in got.items():
         if not hmac.compare_digest(_git_blob_sha(full), want[rel][0]):
-            raise Fail(502, "%s in the download doesn't match GitHub's checksum for it, so nothing was used." % rel)
+            raise Fail(502, "%s in the download doesn't match GitHub's checksum for it, so nothing was used. "
+                            "If a new version was published just now, check again in a minute." % rel)
         os.chmod(full, 0o755 if want[rel][1] else 0o644)
     try:
         ver = open(os.path.join(top, "VERSION"), encoding="utf-8").read().strip()
@@ -3245,7 +3287,7 @@ def self_update_run(j):
     except (KeyError, ValueError):
         user = ""
     env = dict(_proxy_env(), PATH=TOOL_PATH, LANG="C", SUDO_USER=user)
-    _self_status(version=v, state="running", started=time.time(), was=VERSION, commit=sha)
+    _self_status(version=v, state="running", started=time.time(), was=VERSION, tree=sha)
     j["phase"] = "Installing Pi-Manager %s. Pi-Manager restarts now…" % v
     argv = ["/bin/bash", runner, top, v, SELF_DIR]
     if _systemd():                                      # its own unit: outside this helper's limits, and it outlives our restart
@@ -3961,18 +4003,19 @@ def find_disk(name):
     return None
 
 
-def disk_for_change(d, destructive=True, sys=False):
+def disk_for_change(d, destructive=True, sys=False, read=False):
     """Look the drive up again, refuse protected ones, and check it is the drive the page was shown. sys: a system
-    drive is allowed when the extra unlock is on (the partitions the running system uses are still refused, per change)."""
+    drive is allowed when the extra unlock is on (the partitions the running system uses are still refused, per change).
+    read: only reading it (its layout), which a system drive allows without the unlock."""
     name = str(d.get("dev") or "")
     if not DISK_RE.match(name):
         raise Fail(400, "Choose a drive.")
     disk = find_disk(name)
     if not disk:
         raise Fail(404, "That drive isn't connected any more.", refresh=True)
-    if disk["protect"] and not (sys and disk["sysEdit"] and req_sys()):
+    if disk["protect"] and not (sys and disk["sysEdit"] and (read or req_sys())):
         if sys and disk["sysEdit"]:
-            raise Fail(403, "%s is a system drive (%s). Unlock system drives first." % (name, disk["protect"]), sysLocked=True)
+            raise Fail(403, "%s is a system drive (%s). It needs the admin password for this change: try again." % (name, disk["protect"]), sysLocked=True)
         raise Fail(403, "%s can't be changed here: %s." % (name, disk["protect"]), noAdmin=True)
     if disk["ro"]:
         raise Fail(403, "%s is read-only (check the lock switch on an SD card)." % name, noAdmin=True)
@@ -4578,8 +4621,8 @@ def ventoy_run(j):
 #  /usr/local/sbin). It backs up a Pi card from a USB reader to a small image of just the used space, writes an
 #  image back (optionally growing it to fill the card), shrinks a full-size .img and verifies images. Here it
 #  always runs with --yes (the page asks first: typing the drive name for a restore). The drive the Pi starts from,
-#  and every protected drive, is refused before it starts, except a backup with Unlock system drives: that one
-#  runs with --allow-mounted (a live copy of the running system).
+#  and every protected drive, is refused before it starts, except a backup of a system drive with its one-change
+#  unlock: that one runs with --allow-mounted (a live copy of the running system).
 SDIMG_BIN = CFG.get("sdimager_bin") or "/usr/local/sbin/sdimager"
 SDIMG_BUNDLE = os.path.join(HERE, "tools", "sdimager")
 SDIMG_OPS = ("backup", "restore", "shrink", "verify")
@@ -4628,27 +4671,31 @@ def sdimg_github_run(j):
     work = tempfile.mkdtemp(prefix="x-sd-", dir=SELF_DIR)
     try:
         j["phase"] = "Asking GitHub for SD Imager %s…" % v
-        c = _get_json(curl, "%s/repos/%s/commits/main" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "commit"), "the newest SD Imager")
-        sha = str(c.get("sha") or "") if isinstance(c, dict) else ""
+        # one API question (main's list of files and their checksums); the files come in the zip of main from codeload
+        t = _get_json(curl, "%s/repos/%s/git/trees/main" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "tree"), "SD Imager's list of files")
+        sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
         if not re.match(r"^[0-9a-f]{40}$", sha):
-            raise Fail(502, "GitHub didn't say which SD Imager is the newest. Try again later.")
-        t = _get_json(curl, "%s/repos/%s/git/trees/%s" % (UPDATE_API, SDIMG_REPO, sha), os.path.join(work, "tree"), "SD Imager's list of files")
-        tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)} if isinstance(t, dict) else {}
+            raise Fail(502, "GitHub didn't send SD Imager's list of files. Try again later.")
+        tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)}
         name = next((n for n in ("sdimager", "sdimager.sh") if tree.get(n, {}).get("type") == "blob"), None)
         if not name or tree.get("VERSION", {}).get("type") != "blob":
             raise Fail(502, "%s doesn't have an sdimager script and a VERSION file at the top of its main branch, so nothing was installed." % SDIMG_REPO)
+        part = os.path.join(work, "main.zip")
+        j["phase"] = "Downloading SD Imager %s…" % v
+        ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, SDIMG_REPO), part, 64 << 20)
+        if not ok:
+            raise Fail(502, "Couldn't download SD Imager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
+        if os.stat(part).st_uid != 0:
+            raise Fail(502, "The download isn't owned by root, so it wasn't used.")
+        top = _zip_extract_safe(part, os.path.join(work, "x"))
         got = {}
         for n in (name, "VERSION"):
-            want = str(tree[n].get("sha") or "")
+            want, dst = str(tree[n].get("sha") or ""), os.path.join(top, n)
             if not re.match(r"^[0-9a-f]{40}$", want):
                 raise Fail(502, "GitHub's list of SD Imager's files has no checksum for %s." % n)
-            dst = os.path.join(work, "f-" + n)
-            j["phase"] = "Downloading %s…" % n
-            ok, msg = _curl_small(curl, "%s/%s/%s/%s" % (UPDATE_RAW, SDIMG_REPO, sha, n), dst, 8 << 20)
-            if not ok:
-                raise Fail(502, "Couldn't download SD Imager's %s%s. (Is the Pi online?)" % (n, (" (" + msg + ")") if msg else ""))
-            if os.stat(dst).st_uid != 0 or not hmac.compare_digest(_git_blob_sha(dst), want):
-                raise Fail(502, "SD Imager's %s doesn't match GitHub's checksum for it, so nothing was installed." % n)
+            if not os.path.isfile(dst) or os.path.islink(dst) or not hmac.compare_digest(_git_blob_sha(dst), want):
+                raise Fail(502, "SD Imager's %s doesn't match GitHub's checksum for it, so nothing was installed. "
+                                "If a new version was published just now, check again in a minute." % n)
             got[n] = dst
         fv = open(got["VERSION"], encoding="utf-8", errors="replace").read().strip().lstrip("v")
         sv = sdimg_version(got[name])
@@ -4784,7 +4831,7 @@ def _sdimg_disk(d, write):
         if write or not disk["sysEdit"]:
             raise Fail(403, "%s can't be used here: %s." % (name, disk["protect"]), noAdmin=True)
         if not req_sys():
-            raise Fail(403, "%s is a system drive (%s). Unlock system drives first." % (name, disk["protect"]), sysLocked=True)
+            raise Fail(403, "%s is a system drive (%s). It needs the admin password for this change: try again." % (name, disk["protect"]), sysLocked=True)
         odd = [m for p in disk["parts"] for m in p["mounts"] if not m.startswith(USER_AREAS) and m not in SDIMG_SYS_MOUNTS]
         if odd:
             raise Fail(403, "%s has a partition mounted at %s. Unmount it first (only the system's own partitions can stay mounted)." % (name, odd[0]), noAdmin=True)
@@ -6469,8 +6516,9 @@ class H(BaseHTTPRequestHandler):
         if ok:
             what = self._act or act_describe(ep, self._act_body, self._resp)
             if ep == "admin/unlock" and isinstance(self._act_body, dict):
-                what = "Unlocked admin mode" + (" with the system drives" if self._act_body.get("system")
-                                                else " for one change" if self._act_body.get("once") else " for 10 minutes")
+                b = self._act_body
+                what = ("Unlocked a system drive for one change" if b.get("system")
+                        else "Unlocked admin mode for one change" if b.get("once") else "Unlocked admin mode for 10 minutes")
         else:
             what = {"login": "Wrong password at sign-in", "admin/unlock": "Wrong admin password"}[ep]
             if self._code == 429:
@@ -6604,9 +6652,10 @@ class H(BaseHTTPRequestHandler):
         if ep == "admin/unlock" and m == "POST":
             return self._admin_unlock(sess)
         if ep == "admin/lock" and m == "POST":
-            self._drain()
-            self._admin_lock(sess)
-            return self._json(200, {"ok": True, "admin": 0})
+            d = self._body_json()
+            if d.get("once") is not True or sess.get("elev_once") or sess.get("elev_sys"):
+                self._admin_lock(sess)                   # once: the page ending a one-change unlock; admin mode
+            return self._json(200, {"ok": True, "admin": elev_left(sess)})   # unlocked for 10 minutes stays
         if ep == "versions/job" and os.path.exists(CFG["admin_socket"]):
             return self._to_admin(sess, elev=False)      # updates run in the root helper
         if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk") and os.path.exists(CFG["admin_socket"]):
@@ -6630,8 +6679,13 @@ class H(BaseHTTPRequestHandler):
             return self._net() if ep == "net" else self._net_upnp()      # read here, with the root helper's help
         if ep == "net/job" and os.path.exists(CFG["admin_socket"]):
             return self._to_admin(sess, elev=False)      # fixes run in the root service
-        if elev_left(sess) and ep not in ("sysinfo", "procs", "services", "accounts", "versions/check"):
-            self._to_admin(sess)                         # admin mode: the root service does it
+        if elev_left(sess) and ep not in ("sysinfo", "procs", "services", "accounts", "versions/check", "versions/changes"):
+            ends = m == "POST" and (sess.get("elev_sys") or (sess.get("elev_once") and ep in ONCE_ENDS))
+            try:
+                self._to_admin(sess)                     # admin mode: the root service does it
+            finally:
+                if ends:                                 # a one-change unlock that started a job (or any change with the
+                    self._admin_lock(sess)               # system drives) ends right here, not when the page gets to it
         else:
             self._dispatch(ep)
         if self._trk:                                    # only once the reply went out in full
@@ -6676,7 +6730,7 @@ class H(BaseHTTPRequestHandler):
         d = self._body_json()
         once = d.get("once") is True
         system = d.get("system") is True
-        body = json.dumps({"password": d.get("password"), "once": once and not system, "system": system}).encode()
+        body = json.dumps({"password": d.get("password"), "once": once or system, "system": system}).encode()
         c = self._admin_conn(CFG["prefix"] + "/api/admin/unlock", "POST", len(body), {"Content-Type": "application/json"})
         try:
             c.send(body)
@@ -6690,18 +6744,20 @@ class H(BaseHTTPRequestHandler):
             raise Fail(r.status if r.status != 200 else 500, res.get("error", "Admin unlock failed."),
                        **{k: v for k, v in res.items() if k == "retry"})
         with lock:
+            if system and elev_left(sess) and not sess.get("elev_once") and not sess.get("elev_sys"):
+                sess["elev_keep"] = [sess["elev"], sess["elev_exp"]]    # admin mode was on: it carries on after the one change
+            elif not system:
+                sess.pop("elev_keep", None)
             sess["elev"], sess["elev_exp"] = res["token"], float(res["exp"])
-            sess["elev_once"] = once and not system
+            sess["elev_once"] = once or system
             sess["elev_sys"] = system
-        log("admin mode unlocked", "with the system drives" if system else "for one change" if once else "", "from", self._ip())
+        log("admin mode unlocked", "with the system drives for one change" if system else "for one change" if once else "", "from", self._ip())
         return self._json(200, {"ok": True, "admin": elev_left(sess)})
 
     def _admin_lock(self, sess):
         with lock:
-            t = sess.pop("elev", None)
-            sess.pop("elev_exp", None)
-            sess.pop("elev_once", None)
-            sess.pop("elev_sys", None)
+            t = sess.get("elev")
+            elev_end(sess)                               # (a system-drive unlock gives back the admin mode that was on)
         if t:
             try:
                 c = self._admin_conn(CFG["prefix"] + "/api/admin/lock", "POST", 0, {"X-PFM-Elev": t})
@@ -6791,9 +6847,9 @@ class H(BaseHTTPRequestHandler):
                         admin_fails.pop(ip, None)
                     t = secrets.token_urlsafe(32)
                     once = d.get("once") is True     # asked for by a pop-up: one change, then the page locks it again
-                    system = d.get("system") is True  # the extra unlock: system drives can be changed too (never for one change)
-                    if system:
-                        once = False
+                    system = d.get("system") is True  # the extra unlock for the system drives: always for one change
+                    if system:                        # (one backup or one Apply), used up by it (see _admin_api)
+                        once = True
                     exp = time.time() + (ONCE_SECONDS if once else ADMIN_MINUTES * 60)
                     with lock:
                         elev_tokens[_th(t)] = exp
@@ -6802,8 +6858,8 @@ class H(BaseHTTPRequestHandler):
                         if system:
                             sys_tokens.add(_th(t))
                     if system:
-                        log("admin mode unlocked with the system drives for", ADMIN_MINUTES, "minutes from", ip)
-                    if once:
+                        log("system drives unlocked for one change from", ip)
+                    elif once:
                         log("admin mode unlocked for one change from", ip)
                     else:
                         log("admin mode unlocked for", ADMIN_MINUTES, "minutes from", ip)
@@ -6827,6 +6883,10 @@ class H(BaseHTTPRequestHandler):
         if not elev_ok(t):
             raise Fail(403, "Admin mode has ended. Unlock it again.", adminEnded=True)
         REQ.sys = sys_ok(t)
+        if REQ.sys and m == "POST" and ep != "admin/lock":
+            with lock:                                 # the system-drive unlock covers this one change: it ends now,
+                elev_tokens.pop(_th(t), None)          # as it starts (a backup or an Apply carries on to the end;
+                sys_tokens.discard(_th(t))             # only a new unlock lets anything else touch a system drive)
         if ep == "admin/lock" and m == "POST":
             self._drain()
             with lock:
@@ -6851,7 +6911,7 @@ class H(BaseHTTPRequestHandler):
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
                   "image/inspect": self.api_image_inspect, "image/status": self.api_image_status,
                   "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info,
-                  "versions/check": self.api_versions_check, "versions/job": self.api_versions_job,
+                  "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
                   "net/state": self.api_net_state, "net/job": self.api_net_job}.get(ep)
             if fn:
                 return fn()
@@ -7133,7 +7193,7 @@ class H(BaseHTTPRequestHandler):
 
     # -- partition manager
     def api_disk_layout(self):
-        disk = disk_for_change({"dev": self._q("dev"), "fp": self._q("fp")}, destructive=False, sys=True)
+        disk = disk_for_change({"dev": self._q("dev"), "fp": self._q("fp")}, destructive=False, sys=True, read=True)
         return self._json(200, dict(parted_info(disk["path"]), flagNames=FLAGS))
 
     def _change(self, d, what, fn):
@@ -7397,6 +7457,17 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, ventoy_info())
 
     # -- versions and updates
+    def api_versions_changes(self):
+        what = self._q("what")
+        if what == "sdimager":
+            repo = SDIMG_REPO
+            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+        elif what == "self":
+            repo, inst = UPDATE_REPO, VERSION
+        else:
+            raise Fail(400, "Bad request.")
+        return self._json(200, dict(gh_changes(repo, inst, self._q("fresh") == "1"), repo=repo, installed=inst))
+
     def api_versions_check(self):
         pk = packages_state()
         vt = ventoy_installed()
@@ -8604,12 +8675,20 @@ def elev_left(sess):
     left = int(sess.get("elev_exp", 0) - time.time())
     if left <= 0:
         with lock:
-            sess.pop("elev", None)
-            sess.pop("elev_exp", None)
-            sess.pop("elev_once", None)
-            sess.pop("elev_sys", None)
-        return 0
+            elev_end(sess)
+        return elev_left(sess) if sess.get("elev") else 0
     return left
+
+
+def elev_end(sess):
+    """End this session's admin unlock (call with lock held). A system-drive unlock (one change) ending gives back the
+    admin mode that was on before it, if that hasn't run out meanwhile."""
+    keep = sess.pop("elev_keep", None) if sess.get("elev_sys") else None
+    for k in ("elev", "elev_exp", "elev_once", "elev_sys"):
+        sess.pop(k, None)
+    sess.pop("elev_keep", None)
+    if keep and float(keep[1]) > time.time() + 1:
+        sess["elev"], sess["elev_exp"] = keep[0], float(keep[1])
 
 
 FWD_REQ = ("Host", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "Origin", "Sec-Fetch-Site",

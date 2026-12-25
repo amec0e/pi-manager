@@ -1,0 +1,68 @@
+# Changelog
+
+Each version of Pi-Manager, newest first. The Versions card on the dashboard reads this file (its **Changes**
+button) to show what's new before you update. Every new version adds its part at the top, under a
+`## x.y.z` heading.
+
+## 2.22.5 (one-time unlocks, SD Imager from GitHub, changelog)
+
+- SD Imager is now checked against the `VERSION` file on the main branch of its own repository,
+  amec0e/SDImager, as well as the copy that comes with Pi-Manager. A newer one is installed from GitHub,
+  with its `sdimager` script and `VERSION` checked against GitHub's checksums. The VERSION file, the script's
+  own version and the one you chose must all agree. The copy in Pi-Manager never replaces a newer one.
+- **Changes** in the Versions card now shows this changelog in the page: the versions newer than yours, or
+  the newest few. It's read as a plain file, so GitHub's limit of 60 API questions an hour doesn't apply.
+- Fewer GitHub API questions: an update asks the API once (for the list of files and their checksums) instead
+  of twice, and downloads from codeload. The Ventoy check uses the releases page first.
+- System drives are unlocked for one change at a time instead of 10 minutes. Changes to the drive the Pi runs
+  from are lined up without a password; Apply asks for it, for those changes only. A live backup asks for it for
+  that one backup. The unlock ends as soon as the Apply or backup starts, and the job carries on to the end. Admin
+  mode that was already on for 10 minutes carries on afterwards. Reading a system drive's flags needs no unlock.
+- The admin password pop-up (for one change) now ends on the Pi itself as soon as the job it started is running
+  (writing an image, Ventoy, SD Imager jobs, Apply, installs and updates on the Versions card), not only when the page locks it.
+- SD Imager 1.1.2: a backup of a card with a GPT partition table writes the backup table at the end of the image
+  (before, it stopped with "no MBR (dos) or GPT partition table found").
+
+## 2.22.4 (clearer Activity, warnings in red)
+
+- Activity: each entry is one short row; tap it to open the details on their own lines (host name, IP address,
+  browser, device, admin mode, result). Long names wrap instead of pushing the page sideways on phones.
+- "Signed in" is now "Successful sign-in".
+- Dialogs, drive confirmations, tips and the partition list show their warnings (what's lost, what stops, what
+  can't be undone) in red. The wording is unchanged.
+
+## 2.22.3 (update finish, host names)
+
+- After an update, "Pi-Manager X is installed" shows on the page you were on, with just OK. OK signs you out
+  and reloads to the new version's sign-in page.
+- The page's files load with the version in their address, and a page a phone kept in memory checks the
+  version when you come back to it, so nobody stays on the old version's page.
+- Activity shows each device's host name (from your network's reverse DNS) next to its address.
+
+## 2.22.2 (Activity in the menu, sign out after updates)
+
+- Activity has its own place in the menu, under Dashboard. The dashboard is one page again.
+- A new version signs everyone out, so every device signs in again on a freshly loaded page.
+
+## 2.22.1 (Check again asks GitHub now)
+
+- **Check for updates** and **Check again** always ask GitHub at that moment instead of reusing an answer
+  from up to an hour before.
+
+## 2.22.0 (Notifications and the Activity log)
+
+- Nothing pops up in the bottom-right corner any more: every message goes to the top-bar panel, now called
+  **Notifications**.
+- **Activity**: a log kept on the Pi of every change made from Pi-Manager, every sign-in, wrong password and
+  admin unlock. Pages of 25, 50 or 100, with the log's size. Only admin mode can clear it.
+
+## 2.21.1 (update check without releases)
+
+- The update check reads the `VERSION` file on the main branch, so no GitHub releases are needed.
+- Updates check every file against GitHub's list of checksums for that version.
+
+## 2.21.0 (the pi-manager names)
+
+- The project is now Pi-Manager: it lives at `/pi-manager/` and in `/var/www/html/pi-manager`. The old
+  address forwards to the new one, and setup moves an older install over by itself.
+- Update Pi-Manager from the Versions card, with every setting kept.

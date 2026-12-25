@@ -950,7 +950,6 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .pm-qlist li{margin:.15rem 0}
 .iw-head{display:flex;align-items:flex-start;justify-content:space-between;gap:.6rem}
 .iw-head h3{margin-bottom:.6rem}
-.sd-sys{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin-top:.5rem}
 
 /* Notifications: messages (what worked, what didn't) */
 .act-note .act-msg{font-weight:500;overflow-wrap:anywhere}
