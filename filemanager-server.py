@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.1"
+VERSION = "2.22.2"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -184,7 +184,9 @@ def load_sessions():
         with open(TOKEN_FILE) as fh:
             d = json.load(fh)
         now = time.time()
-        sessions.update({k: v for k, v in d.items() if v.get("exp", 0) > now})
+        # A new version of Pi-Manager signs everyone out, so each device signs in again on a freshly loaded page
+        # (not the old page's code talking to the new service).
+        sessions.update({k: v for k, v in d.items() if v.get("exp", 0) > now and v.get("app") == VERSION})
     except Exception:
         pass
 
@@ -461,7 +463,7 @@ def new_session(remember):
     t = secrets.token_urlsafe(32)
     now = time.time()
     exp = now + (CFG["remember_days"] * 86400 if remember else CFG["session_hours"] * 3600)
-    s = {"exp": exp, "last": now, "ver": auth_rec()["salt"], "csrf": secrets.token_urlsafe(24), "remember": bool(remember)}
+    s = {"exp": exp, "last": now, "ver": auth_rec()["salt"], "csrf": secrets.token_urlsafe(24), "remember": bool(remember), "app": VERSION}
     with lock:
         sessions[_th(t)] = s
     save_sessions()

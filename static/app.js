@@ -242,6 +242,9 @@
     $('pw').value = '';
     $('pw').focus({ preventScroll: true });                  // (a phone opens its keyboard only when you tap)
     window.scrollTo(0, 0);
+    if (S.pageVer) fetch('api/state', { credentials: 'same-origin' }).then(parse).then(function (d) {   // signed out by an update?
+      if (d.version && d.version !== S.pageVer) newVersion(d.version);
+    }, function () {});
   }
   if (window.visualViewport) window.visualViewport.addEventListener('resize', function () {
     if (!$('login').hidden && document.activeElement === $('pw'))       // keyboard opened: keep the box in view, centred
@@ -288,9 +291,17 @@
   }
   function refreshState() {
     return fetch('api/state', { credentials: 'same-origin' }).then(parse).then(function (d) {
+      if (d.version && !S.pageVer) S.pageVer = d.version;
+      else if (d.version && d.version !== S.pageVer) { newVersion(d.version); return null; }
       if (d.auth) { S.csrf = d.csrf; applyState(d); }
       return d;
     }, function () { return null; });
+  }
+  // A new Pi-Manager signs everyone out (since 2.22.2). A page still running the old version's code reloads itself
+  // to the sign-in page of the new one, which says why.
+  function newVersion(v) {
+    try { sessionStorage.setItem('pfm.updated', v); } catch (e) { /* private mode: no note, still reloads */ }
+    location.reload();
   }
   function paintAdmin() {
     var left = adminLeft();
@@ -367,24 +378,19 @@
     $('tabProcs').classList.toggle('active', v === 'procs' && S.pr.view === 'procs');
     $('tabSvcs').classList.toggle('active', v === 'procs' && S.pr.view === 'svcs');
     $('tabFiles').classList.toggle('active', v === 'files' || v === 'edit');
-    if (v === 'dash' && DS.sub === 'ov') startPoll(); else stopPoll();
-    if (v === 'dash' && DS.sub === 'act') alogLoad();
+    $('activity').hidden = v !== 'activity'; $('tabAct').classList.toggle('active', v === 'activity');
+    if (v === 'dash') startPoll(); else stopPoll();
+    if (v === 'activity') alogLoad();
     if (v === 'procs') procStart(); else procStop();
     if (v === 'term') termShow(); else termHide();
     if (v === 'net') netShow(); else netHide();
   }
-  // ---------------------------------------------------------------- Dashboard tabs: Overview | Activity
-  // Activity is the log the Pi keeps of every change made from this page (and sign-ins). Pages of 25, 50 or 100;
+  // ---------------------------------------------------------------- Activity (menu, under Dashboard)
+  // The log the Pi keeps of every change made from this page (and sign-ins). Pages of 25, 50 or 100;
   // only admin mode can clear it.
-  var DS = { sub: 'ov' }, AL = { page: 1, pages: 1, per: 25, busy: false };
+  var AL = { page: 1, pages: 1, per: 25, busy: false };
   try { AL.per = [25, 50, 100].indexOf(+localStorage.getItem('pfm.alogPer')) >= 0 ? +localStorage.getItem('pfm.alogPer') : 25; } catch (e) { /* private mode */ }
   $('alogPer').value = String(AL.per);
-  function dashSub(v) {
-    DS.sub = v;
-    $('dashOv').hidden = v !== 'ov'; $('dashAct').hidden = v !== 'act';
-    $('dashTabOv').classList.toggle('active', v === 'ov'); $('dashTabAct').classList.toggle('active', v === 'act');
-    $('dashTabOv').setAttribute('aria-current', v === 'ov' ? 'page' : 'false'); $('dashTabAct').setAttribute('aria-current', v === 'act' ? 'page' : 'false');
-  }
   function fullTime(t) {
     var d = new Date(t * 1000), z = function (n) { return (n < 10 ? '0' : '') + n; };
     return d.getDate() + ' ' + 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getMonth()] + ' ' + d.getFullYear() + ', ' + z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds());
@@ -439,7 +445,8 @@
     var raw = location.hash.replace(/^#/, ''), h;
     try { h = decodeURIComponent(raw); } catch (e) { h = raw; }
     // (uploads used to keep you in Files, where their rows were; their progress is in Notifications now, on every tab)
-    if (h === '' || h === 'dash' || h === 'dash/activity') { dashSub(h === 'dash/activity' ? 'act' : 'ov'); setView('dash'); return; }
+    if (h === '' || h === 'dash') { setView('dash'); return; }
+    if (h === 'activity' || h === 'dash/activity') { setView('activity'); return; }
     if (h === 'procs' || h === 'svcs') { setPv(h); setView('procs'); return; }
     if (h === 'term') { setView('term'); return; }
     if (h === 'net' || h === 'net/connections' || h === 'net/ports' || h === 'net/firewall' || h === 'net/rules') { netSub({ net: 'fw', 'net/connections': 'ov', 'net/ports': 'ports', 'net/firewall': 'fw', 'net/rules': 'rules' }[h]); setView('net'); return; }
@@ -2953,7 +2960,7 @@
     ask({ title: 'Update Pi-Manager to ' + ver + '?', input: false, ok: 'Update', wide: true,
       text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
         '\n\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close (anything in tmux keeps running).' +
-        '\nWhen it says it\u2019s done, close this page and open Pi-Manager again for a fresh reload.' }).then(function (ok) {
+        '\nWhen it\u2019s done, you\u2019re signed out and the page reloads to the sign-in page of the new version: sign in again to carry on. Other devices are signed out too.' }).then(function (ok) {
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
     });
   }
@@ -2975,12 +2982,7 @@
     VER.polling = false; VER.sig = '';
     actOne('ver', Object.assign({}, j, { state: seen ? 'done' : 'error', ended: Date.now() / 1000, log: '',
       error: seen ? null : 'Pi-Manager ' + ver + ' didn\u2019t come up. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
-    if (seen) {
-      ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, ok: 'OK', cancel: 'Reload now',
-        text: 'The update finished and your settings were kept.\nClose this page and open Pi-Manager again, so your browser loads the new version fresh.' }).then(function (ok) {
-        if (!ok) location.reload();
-      });
-    } else flash('error', 'Pi-Manager ' + ver + ' didn\u2019t come up. If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
+    if (seen) { newVersion(ver); return; }           // the new version signed everyone out: its sign-in page says it's installed else flash('error', 'Pi-Manager ' + ver + ' didn\u2019t come up. If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
     await verFetch().catch(function () {}); verKvPaint();
   }
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
@@ -4335,7 +4337,9 @@
   // ---------------------------------------------------------------- start
   refreshState().then(function (d) {
     if (!d) { showLogin('The Pi did not answer.'); return; }
+    var upd = null; try { upd = sessionStorage.getItem('pfm.updated'); sessionStorage.removeItem('pfm.updated'); } catch (e) { /* private mode */ }
     if (d.auth) enter(d);
+    else if (upd && upd === d.version) showLogin('Pi-Manager ' + upd + ' is installed and your settings were kept. Sign in again to carry on.', true);
     else showLogin(d.passwordSet === false ? 'No password is set on the Pi yet. Run: sudo pi-manager-passwd' : '');
   });
 })();

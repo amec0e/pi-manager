@@ -66,6 +66,7 @@
     <button type="button" class="nav-fold" id="navFold" aria-label="Fold the menu" title="Fold the menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg><span>Fold menu</span></button>
     <div class="nav-group">Monitor</div>
     <a href="#dash" id="tabDash" class="tab" title="Dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 15a8.5 8.5 0 0 1 17 0"/><path d="M12 15l4.2-4.2"/><path d="M3.5 19h17"/></svg><span>Dashboard</span></a>
+    <a href="#activity" id="tabAct" class="tab" title="Activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 6h11M8.5 12h11M8.5 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg><span>Activity</span></a>
     <a href="#procs" id="tabProcs" class="tab" title="Processes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg><span>Processes</span></a>
     <a href="#svcs" id="tabSvcs" class="tab" title="Services"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6" rx="1.8"/><rect x="3.5" y="14" width="17" height="6" rx="1.8"/><path d="M7 7h.01"/><path d="M7 17h.01"/><path d="M11 7h5.5"/><path d="M11 17h5.5"/></svg><span>Services</span></a>
     <a href="#net" id="tabNet" class="tab" title="Network"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.4 3.5 5.2 3.5 8.5s-1.1 6.1-3.5 8.5c-2.4-2.4-3.5-5.2-3.5-8.5s1.1-6.1 3.5-8.5z"/></svg><span>Network</span></a>
@@ -80,10 +81,8 @@
   </nav>
   <div id="navShade" class="nav-shade" hidden></div>
   <main class="content">
-    <!-- dashboard: Overview (the Pi right now) and Activity (every change made from this page, kept on the Pi) -->
+    <!-- dashboard -->
     <section id="dash" hidden>
-      <nav class="net-tabs" id="dashTabs" aria-label="Dashboard"><a href="#dash" id="dashTabOv">Overview</a><a href="#dash/activity" id="dashTabAct">Activity</a></nav>
-      <div id="dashOv">
       <div class="tiles">
         <article class="tile" id="tCpu">
           <div class="tile-head"><span class="label">CPU</span><span class="sub" id="cpuFreq"></span></div>
@@ -140,8 +139,10 @@
           <div id="verFoot" class="ver-foot" hidden></div>
         </article>
       </div>
-      </div>
-      <div id="dashAct" hidden>
+    </section>
+
+    <!-- activity: every change made from Pi-Manager, kept on the Pi -->
+    <section id="activity" hidden>
         <div class="card files alog">
           <div class="files-head">
             <div class="proc-title">
@@ -164,7 +165,6 @@
             <button type="button" class="btn small ghost" id="alogLast" aria-label="Last page">&raquo;</button>
           </div>
         </div>
-      </div>
     </section>
 
     <!-- processes (task manager): only polls while this tab is open -->

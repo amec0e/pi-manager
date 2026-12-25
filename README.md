@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.1
+# Pi-Manager v2.22.2
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -33,7 +33,7 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   didn't) and every upload and long job (compress, extract, copy, move, Image Writer, Ventoy and SD Imager) with its
   progress and **Cancel**. Nothing pops up on the page any more. Items stay until you **Dismiss** them, one at a time
   or all at once with **Clear all**. See *Notifications* below.
-* **Activity log** (Dashboard → Activity, new in 2.22.0): a log kept on the Pi of every change made from Pi-Manager,
+* **Activity log** (**Activity** in the menu, under Dashboard; new in 2.22.0): a log kept on the Pi of every change made from Pi-Manager,
   every sign-in and every wrong password: who (which device), what and when. Pages of 25, 50 or 100, with the log's
   size. Only admin mode can clear it. See *Activity log* below.
 * **Side menu**: the tabs sit in a menu down the left, grouped as Monitor, Work and Drives. Pages with several parts (Network, SD Imager) have tabs at the top instead of more menu items. It starts folded to icons; the arrow
@@ -146,8 +146,11 @@ with an **Update** button. Updating needs the admin password (for that one chang
    must match, with no file more or less. If main moved on since the check, it stops and asks you to check again.
 3. It runs the new `setup.sh --keep-settings`, on its own (a separate systemd unit), so it carries on while
    Pi-Manager restarts. Nothing is asked, and every setting is kept.
-4. The page waits for the new version to answer, then says it's done. **Close the page and open Pi-Manager
-   again** for a fresh reload, so your browser picks up the new version.
+4. The page waits for the new version to answer, then reloads itself to the sign-in page, which says the new
+   version is installed. **A new version signs everyone out** (since 2.22.2), so every device signs in again on a
+   freshly loaded page instead of running the old page's code against the new service. Other devices that still
+   have Pi-Manager open reload to the sign-in page by themselves the next time they talk to the Pi. Running setup
+   again on the same version keeps you signed in.
 
 If setup stops, the version you had keeps running with its settings, the Versions card says the update failed
 (with setup's exit code), and setup's output is in `/var/cache/pi-manager-update/update.log`.
@@ -227,8 +230,7 @@ You can turn admin unlock off by re-running setup and answering No.
 
 ## Dashboard notes
 
-* The dashboard has two tabs: **Overview** (the Pi right now) and **Notifications** (the activity log, see below).
-* Overview refreshes every 2 seconds while it's open, and pauses while the tab is hidden or you're on Activity.
+* The dashboard refreshes every 2 seconds while it's open, and pauses while the tab is hidden.
   This polling doesn't keep you signed in: the 30-minute idle sign-out still applies.
 * Voltage and throttling come from `vcgencmd` (part of Raspberry Pi OS). Your user must be in the
   `video` group, which the default Pi user already is. On a Pi 5 it also shows the 5 V input.
@@ -394,7 +396,10 @@ remembered in that browser.
 * **Options** → **Show hidden files** to see them. The choice is remembered in that browser.
 * Hidden files are always included when you compress or back up a folder.
 
-## Activity log (Dashboard → Activity, new in 2.22.0)
+## Activity log (Activity in the menu, new in 2.22.0)
+
+**Activity** has its own place in the menu, just under Dashboard (since 2.22.2; in 2.22.0 and 2.22.1 it was a tab on
+the dashboard, and the old `#dash/activity` address still opens it).
 
 The Pi keeps a log of everything changed from Pi-Manager, by anyone signed in, so you can see what was changed,
 when, and from which device.
