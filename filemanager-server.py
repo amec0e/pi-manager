@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.0"
+VERSION = "2.22.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -2848,24 +2848,35 @@ def _vtuple(v):
         return (0,)
 
 
-def pm_latest():
-    """The newest Pi-Manager: the VERSION file on the main branch of UPDATE_REPO (cached for an hour)
-    -> (version, page with the changes, error). Only that public file is read: nothing about this Pi is sent."""
+def pm_latest(fresh=False):
+    """The newest Pi-Manager: the VERSION file on the main branch of UPDATE_REPO
+    -> (version, page with the changes, error). Only that public file is read: nothing about this Pi is sent.
+    The page's own checks are cached for an hour. fresh (Check for updates / Check again) asks GitHub now: through
+    its API, which answers with what's on main this second (raw.githubusercontent.com keeps a copy for up to
+    5 minutes after a push, whatever the request says), and the raw file if the API doesn't answer."""
     now = time.time()
-    if now - _pm_latest["t"] < 3600 and (_pm_latest["v"] or _pm_latest["err"]):
+    age = now - _pm_latest["t"]
+    if (age < 3600 and not fresh or age < 15 and _pm_latest.get("fresh")) and (_pm_latest["v"] or _pm_latest["err"]):
         return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
     import urllib.request
     v, err = None, None
-    try:
-        rq = urllib.request.Request("%s/%s/main/VERSION" % (UPDATE_RAW, UPDATE_REPO), headers={"User-Agent": "pi-manager", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(rq, timeout=10) as r:
-            txt = r.read(256).decode("utf-8", "replace").strip()
-        m = re.match(r"^v?(\d{1,3}\.\d{1,3}\.\d{1,3})$", txt)
-        v = m.group(1) if m else None
-        err = None if v else "its VERSION file doesn't hold a version"
-    except Exception as e:  # noqa
-        err = str(e)[:120]
-    _pm_latest.update(t=now, v=v, url="https://github.com/%s/commits/main" % UPDATE_REPO,
+    urls = [("%s/%s/main/VERSION" % (UPDATE_RAW, UPDATE_REPO), {})]
+    if fresh:
+        urls.insert(0, ("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, UPDATE_REPO), {"Accept": "application/vnd.github.raw"}))
+    for url, hdr in urls:
+        try:
+            h = {"User-Agent": "pi-manager", "Cache-Control": "no-cache"}
+            h.update(hdr)
+            with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=10) as r:
+                txt = r.read(256).decode("utf-8", "replace").strip()
+            m = re.match(r"^v?(\d{1,3}\.\d{1,3}\.\d{1,3})$", txt)
+            v = m.group(1) if m else None
+            err = None if v else "its VERSION file doesn't hold a version"
+        except Exception as e:  # noqa
+            err = str(e)[:120]
+        if v:
+            break
+    _pm_latest.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % UPDATE_REPO,
                       err=None if v else ("Couldn't check GitHub for a new version (%s)." % err))
     return _pm_latest["v"], _pm_latest["url"], _pm_latest["err"]
 
@@ -7275,7 +7286,7 @@ class H(BaseHTTPRequestHandler):
         vt = ventoy_installed()
         latest, err = ventoy_latest()
         sup, why = ventoy_support()
-        pv, purl, perr = pm_latest()
+        pv, purl, perr = pm_latest(self._q("fresh") == "1")
         su = self_update_status()
         if su and su.get("state") == "done" and _vtuple(str(su.get("version") or "0.0.0")) <= _vtuple(VERSION):   # it worked: nothing to say
             su = None

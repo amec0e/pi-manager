@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.0
+# Pi-Manager v2.22.1
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -242,7 +242,9 @@ The **Versions** card lists Pi-Manager itself and everything it uses: Ventoy, SD
 with its version (lighttpd, 7-Zip and Python as they report it, the rest as apt's version without its packaging
 suffix). Each says **(Up to date)** in green, or **(X available)** with an **Update** button. The labels come from
 the same check as below (apt's package lists on the Pi, Ventoy's GitHub releases and Pi-Manager's VERSION file, looked up at
-most once an hour); a line that couldn't be checked has no label.
+most once an hour when the page opens); a line that couldn't be checked has no label. **Check for updates** and
+**Check again** always ask afresh (since 2.22.1): for Pi-Manager they read `VERSION` through GitHub's API, which
+shows a push straight away, where the plain file can lag up to 5 minutes behind.
 
 * **Pi-Manager itself** (since 2.20.8) is checked against the `VERSION` file on the main branch of
   [amec0e/pi-manager](https://github.com/amec0e/pi-manager) (since 2.21.1; before, its releases). When it's newer, its line says

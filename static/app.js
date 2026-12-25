@@ -2759,21 +2759,24 @@
     $('verInfo').textContent = VER.view === 'info' ? 'Hide info' : 'Info';
     $('verCheck').textContent = VER.view === 'list' ? 'Check again' : 'Check for updates';
   }
-  async function verFetch() {
-    var d = await api('versions/check', undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
-    if (d.status === 200) VER.data = d;
+  var verSeq = 0;
+  async function verFetch(fresh) {               // fresh: Check for updates / Check again ask GitHub now, not the hour-old answer
+    var n = ++verSeq;
+    var d = await api('versions/check' + (fresh ? '?fresh=1' : ''), undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
+    d.stale = n !== verSeq;                       // a newer check was asked for while this one ran: its answer wins
+    if (d.status === 200 && !d.stale) VER.data = d;
     return d;
   }
   async function verQuiet() {   // on load, and after an update: labels for the short view, no flash on failure
-    await verFetch(); verKvPaint();
+    var d = await verFetch(); if (!d.stale) verKvPaint();
   }
   async function verCheck() {
     var b = $('verCheck'); b.disabled = true; b.textContent = 'Checking\u2026';
-    var d = await verFetch();
+    var d = await verFetch(true);
     b.disabled = false;
     if (d.status === 401) { verBtns(); return; }
     if (d.status !== 200) { verBtns(); errorFlash(d); return; }
-    VER.view = 'list'; verPaint(); verBtns(); verBackLater();
+    VER.view = 'list'; verPaint(); verKvPaint(); verBtns(); verBackLater();   // (the short view, hidden for now, gets the new answer too)
   }
   function verBackLater() {
     clearTimeout(VER.back);
