@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.2
+# Pi-Manager v2.22.3
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -146,9 +146,12 @@ with an **Update** button. Updating needs the admin password (for that one chang
    must match, with no file more or less. If main moved on since the check, it stops and asks you to check again.
 3. It runs the new `setup.sh --keep-settings`, on its own (a separate systemd unit), so it carries on while
    Pi-Manager restarts. Nothing is asked, and every setting is kept.
-4. The page waits for the new version to answer, then reloads itself to the sign-in page, which says the new
-   version is installed. **A new version signs everyone out** (since 2.22.2), so every device signs in again on a
-   freshly loaded page instead of running the old page's code against the new service. Other devices that still
+4. The page waits for the new version to answer, then says **Pi-Manager X is installed** (your settings were
+   kept). Press **OK** to sign out: the page reloads to the new version's sign-in page, and you sign in again.
+   **A new version signs everyone out** (since 2.22.2), so every device signs in again on a freshly loaded page
+   instead of running the old page's code against the new service. Each version's `app.js` and `app.css` are loaded from their own
+   address (`app.js?v=2.22.3`), and a phone that shows a page it kept in memory checks the version when you come
+   back to it, so nobody is left on the old version's page. Other devices that still
    have Pi-Manager open reload to the sign-in page by themselves the next time they talk to the Pi. Running setup
    again on the same version keeps you signed in.
 
@@ -412,7 +415,9 @@ when, and from which device.
   and wrong passwords a red **failed** tag. Things that only look (listing folders, reading files, the dashboard)
   aren't logged.
 * **Each entry** has the date and time, what was done (with the path or drive), the browser and system it came from
-  (for example *Safari on iPhone*), and the address. Entries from the device you're using say **This device**. The
+  (for example *Safari on iPhone*), and the device's name and address, such as *my-laptop (192.168.1.23)* (since
+  2.22.3; the name comes from a reverse lookup on your network, usually your router's DNS, and only the address
+  shows when the network doesn't know a name). Entries from the device you're using say **This device**. The
   log never holds passwords or session tokens: a device is told apart by a short tag made from a hash.
 * **Pages**: **Show 25 / 50 / 100 per page** (25 is the default, and your choice is remembered in that browser), with
   **Newer** / **Older** and first / last page buttons. The top shows how many entries there are and how much room

@@ -234,6 +234,7 @@
 
   // ---------------------------------------------------------------- login
   function showLogin(msg, ok) {
+    if (S.selfUpd) return;            // updating Pi-Manager: the new version signs everyone out, but "it's installed" comes first
     if (!$('login').hidden && /^Your session ended/.test(msg || '')) return;   // a late reply after signing out: keep the message
     S.csrf = ''; stopPoll(); $('app').hidden = true; $('login').hidden = false;
     $('loginMsg').textContent = '';
@@ -292,7 +293,7 @@
   function refreshState() {
     return fetch('api/state', { credentials: 'same-origin' }).then(parse).then(function (d) {
       if (d.version && !S.pageVer) S.pageVer = d.version;
-      else if (d.version && d.version !== S.pageVer) { newVersion(d.version); return null; }
+      else if (d.version && d.version !== S.pageVer && !S.selfUpd) { newVersion(d.version); return null; }
       if (d.auth) { S.csrf = d.csrf; applyState(d); }
       return d;
     }, function () { return null; });
@@ -301,8 +302,12 @@
   // to the sign-in page of the new one, which says why.
   function newVersion(v) {
     try { sessionStorage.setItem('pfm.updated', v); } catch (e) { /* private mode: no note, still reloads */ }
-    location.reload();
+    location.reload();                               // the page is never cached, and its files carry the version in their address
   }
+  // Phones keep a page in memory when you switch apps or tabs, and show it again as it was (with the old code).
+  // Coming back to one: if Pi-Manager was updated meanwhile, load the new one.
+  window.addEventListener('pageshow', function (e) { if (e.persisted && S.pageVer) refreshState(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && S.pageVer && !S.selfUpd) refreshState(); });
   function paintAdmin() {
     var left = adminLeft();
     var bar = left > 0 && !ONCE.on;                  // a one-change unlock shows no admin bar: it locks by itself
@@ -404,7 +409,8 @@
     if (d.page > d.pages && d.total) { alogLoad(d.pages); return; }      // the log got shorter (cleared, or trimmed)
     var list = $('alogList'); list.textContent = '';
     d.items.forEach(function (e) {
-      var who = el('small', { cls: 'alog-who', text: [e.who && e.who === d.me ? 'This device' : '', e.dev, e.ip].filter(Boolean).join(' \u00b7 ') });
+      var where = e.host ? e.host + (e.ip ? ' (' + e.ip + ')' : '') : e.ip;   // the device's name when the network knows it
+      var who = el('small', { cls: 'alog-who', text: [e.who && e.who === d.me ? 'This device' : '', e.dev, where].filter(Boolean).join(' \u00b7 ') });
       var t = el('time', { cls: 'alog-t', text: fullTime(e.t) }); t.setAttribute('datetime', new Date(e.t * 1000).toISOString());
       list.appendChild(el('div', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [t,
         el('div', { cls: 'alog-what' }, [el('span', { cls: 'alog-txt', text: e.what }), e.admin ? el('span', { cls: 'chip', text: 'admin' }) : null,
@@ -2960,12 +2966,13 @@
     ask({ title: 'Update Pi-Manager to ' + ver + '?', input: false, ok: 'Update', wide: true,
       text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
         '\n\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close (anything in tmux keeps running).' +
-        '\nWhen it\u2019s done, you\u2019re signed out and the page reloads to the sign-in page of the new version: sign in again to carry on. Other devices are signed out too.' }).then(function (ok) {
+        '\nWhen it\u2019s done, a message says so. Press OK to sign out, then sign in again on the new version. Other devices are signed out too.' }).then(function (ok) {
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
     });
   }
   async function verSelfWait(j) {     // setup restarts the service: wait for the new version to answer
     var ver = j.version;
+    S.selfUpd = true;
     VER.polling = true; VER.sig = '';
     flash('ok', 'Installing Pi-Manager ' + ver + '. The site is restarting\u2026');
     var t0 = Date.now(), seen = false;
@@ -2982,7 +2989,16 @@
     VER.polling = false; VER.sig = '';
     actOne('ver', Object.assign({}, j, { state: seen ? 'done' : 'error', ended: Date.now() / 1000, log: '',
       error: seen ? null : 'Pi-Manager ' + ver + ' didn\u2019t come up. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
-    if (seen) { newVersion(ver); return; }           // the new version signed everyone out: its sign-in page says it's installed else flash('error', 'Pi-Manager ' + ver + ' didn\u2019t come up. If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
+    if (seen) {                                      // first say so here; OK goes to the new version's sign-in page (it signed everyone out)
+      stopPoll();
+      ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, info: true, ok: 'OK',
+        text: 'The update finished and your settings were kept.\nPress OK to sign out. Then sign in again on the new version.' }).then(function () {
+        api('logout', {}, { quiet: true, timeout: 3000 }).catch(function () {}).then(function () { newVersion(ver); });
+      });
+      return;
+    }
+    S.selfUpd = false;
+    flash('error', 'Pi-Manager ' + ver + ' didn\u2019t come up. If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
     await verFetch().catch(function () {}); verKvPaint();
   }
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }

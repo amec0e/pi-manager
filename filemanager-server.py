@@ -54,7 +54,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.2"
+VERSION = "2.22.3"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -420,8 +420,40 @@ def act_who(csrf):
     return hashlib.sha256(("act:" + str(csrf)).encode()).hexdigest()[:6] if csrf else ""
 
 
+_act_hosts = {}
+
+
+def act_host(ip):
+    """The device's name from a reverse lookup of its address (your router's DNS, or mDNS where the Pi has it),
+    remembered for an hour. "" when it has none, or the lookup takes longer than a second."""
+    if not ip:
+        return ""
+    now = time.time()
+    c = _act_hosts.get(ip)
+    if c and now - c[1] < 3600:
+        return c[0]
+    out = []
+
+    def look():
+        try:
+            out.append(socket.gethostbyaddr(ip)[0])
+        except (OSError, UnicodeError):
+            pass
+    th = threading.Thread(target=look, daemon=True)
+    th.start()
+    th.join(1.0)
+    name = out[0] if out else ""
+    if name == ip or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$", name):
+        name = ""
+    if len(_act_hosts) > 500:
+        _act_hosts.clear()
+    _act_hosts[ip] = (name, now)
+    return name
+
+
 def act_add(what, ip="", ua="", who="", ok=True, admin=False):
-    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "dev": _act_device(ua), "who": who, "ok": bool(ok), "admin": bool(admin)}
+    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip), "dev": _act_device(ua), "who": who,
+         "ok": bool(ok), "admin": bool(admin)}
     line = json.dumps(e) + "\n"
     with act_lock:
         try:
@@ -6389,6 +6421,8 @@ class H(BaseHTTPRequestHandler):
             # with a one-time nonce instead of allowing inline styles in general
             nonce = secrets.token_urlsafe(18)
             b = b.replace(b'name="pfm-nonce" content=""', b'name="pfm-nonce" content="' + nonce.encode() + b'"')
+            v = VERSION.encode()                         # each version's files have their own address, so no browser or
+            b = b.replace(b'href="app.css"', b'href="app.css?v=' + v + b'"').replace(b'src="app.js"', b'src="app.js?v=' + v + b'"')   # proxy can hand out an old copy
             csp = CSP.replace("style-src 'self'", "style-src 'self' 'nonce-%s'" % nonce)
             mt = re.search(r"(?:^|;)\s*pfm-theme=(light|dark)\b", self.headers.get("Cookie", ""))
             if mt:                                       # the light/dark toggle's choice: send the page already in it
