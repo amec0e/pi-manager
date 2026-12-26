@@ -4,6 +4,13 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.3 (drive and partition IDs on the Storage page and in Partition Manager)
+
+- The Storage page and Partition Manager show each drive's ID (its partition table's disk identifier) and, for each
+  partition, its PARTUUID and its file system's UUID. An ID that another plugged-in drive also has is marked in
+  amber with a warning sign, and pointing at it says which drive has it too (a copy of a card has the same IDs as
+  the card, and the Pi can mix such drives up).
+
 ## 2.27.2 (a copy of the Pi's card can no longer take over its boot files)
 
 - A copy of the Pi's card (an SD card in a USB reader, say) has the same partition IDs as the card. If it's plugged in

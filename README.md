@@ -1,4 +1,4 @@
-# Pi-Manager v2.27.2
+# Pi-Manager v2.27.3
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.

@@ -1221,6 +1221,7 @@
     var d = await api('storage');
     if (d.status !== 200) { if (d.status !== 401) $('stSum').textContent = d.error || 'Couldn\u2019t list the drives.'; return null; }
     DV.data = d;
+    idIndex();
     bootNotes();
     return d;
   }
@@ -1278,6 +1279,7 @@
       var t = el('div', { cls: 'disk-title' });
       t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
       t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.pttype ? ' \u00b7 ' + (k.pttype === 'gpt' ? 'GPT' : 'MBR') : ' \u00b7 no partition table') + (k.backing ? ' \u00b7 ' + k.backing : '') }));
+      if (k.ptuuid) t.appendChild(el('div', { cls: 'idline' }, [idChip('ID', k.ptuuid, k.name)]));
       head.appendChild(t);
       if (k.protect) head.appendChild(el('span', { cls: 'badge ' + (/starts from/.test(k.protect) ? 'boot' : 'lock'), text: /starts from/.test(k.protect) ? '\ud83d\udd12 Boot drive' : '\ud83d\udd12 Protected' }));
       var acts = el('div', { cls: 'disk-actions' });
@@ -1311,6 +1313,7 @@
         var tr = el('tr');
         var n = el('td'); n.appendChild(seg(el('span', { cls: 'swatch' }), FS_COLOR[p.fstype] || '#6b7385'));
         n.appendChild(el('strong', { text: partName(p) })); n.appendChild(el('div', { cls: 'muted mono', text: p.path }));
+        var ids = idLine(p, k.name); if (ids) n.appendChild(ids);
         tr.appendChild(n);
         tr.appendChild(el('td', { text: fsName(p) + ' \u00b7 ' + fmt(p.size) }));
         var u = el('td', { cls: 'use' });
@@ -1483,6 +1486,28 @@
     var b = k.copyOf ? diskByName(k.copyOf) : DV.data && DV.data.disks.filter(function (x) { return /starts from/.test(x.protect || ''); })[0];
     return b ? (b.kind === 'sd' ? 'the SD card' : b.model) + ' (' + b.path + ')' : 'the drive it started from';
   }
+  // Drive and partition IDs (the partition table's ID, each partition's PARTUUID and its file system's UUID). A copy of
+  // a card has the same ones; IDs another plugged-in drive also has are marked, since the Pi can mix such drives up.
+  var ID_OWN = {};
+  function idIndex() {
+    ID_OWN = {};
+    var add = function (v, disk) { v = String(v || '').toLowerCase(); if (!v) return; (ID_OWN[v] = ID_OWN[v] || {})[disk] = 1; };
+    (DV.data.disks || []).forEach(function (k) { add(k.ptuuid, k.name); k.parts.forEach(function (p) { add(p.partuuid, k.name); add(p.uuid, k.name); }); });
+  }
+  function idOthers(v, disk) {                      // the other drives with this ID
+    return Object.keys(ID_OWN[String(v || '').toLowerCase()] || {}).filter(function (n) { return n !== disk; });
+  }
+  function idChip(label, v, disk) {                 // "ID 1a2b3c4d", marked when another drive has it too
+    var o = idOthers(v, disk), c = el('span', { cls: 'idv' + (o.length ? ' shared' : ''), text: label + ' ' + v });
+    c.title = o.length ? 'Another drive has the same ID: ' + o.map(function (n) { return '/dev/' + n; }).join(', ') + ' (one is a copy of the other)' : label === 'ID' ? 'The partition table\u2019s ID (disk identifier)' : label === 'PARTUUID' ? 'The partition\u2019s ID' : 'The file system\u2019s ID';
+    return c;
+  }
+  function idLine(p, disk) {                        // a partition's IDs, for its row
+    var box = el('div', { cls: 'idline' });
+    if (p.partuuid) box.appendChild(idChip('PARTUUID', p.partuuid, disk));
+    if (p.uuid) box.appendChild(idChip('UUID', p.uuid, disk));
+    return box.firstChild ? box : null;
+  }
   function bootFixable() { return !!(DV.data && DV.data.bootCopy && DV.data.bootCopy.length); }
   async function bootFix(btn) {                      // the boot files from the drive the Pi runs from again (as at every start)
     if (!(await needAdmin('Moving the boot files'))) return;
@@ -1549,6 +1574,7 @@
     $('ptTable').hidden = locked || k.parts.some(function (p) { return p.inUse; });
     $('ptInfo').textContent = k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + (v.pttype ? (v.pttype === 'gpt' ? 'GPT' : 'MBR') + ' partition table' : 'no partition table yet') +
       (v.parts.length ? ' \u00b7 ' + v.parts.length + (v.parts.length === 1 ? ' partition' : ' partitions') : '') + (pmOps(k).length ? ' (after the pending changes)' : '');
+    if (k.ptuuid && !pmOps(k).length) { $('ptInfo').appendChild(document.createTextNode(' \u00b7 ')); $('ptInfo').appendChild(idChip('ID', k.ptuuid, k.name)); }
     var bar = diskBar(v, true); $('ptBar').replaceWith(bar); bar.id = 'ptBar';
     var lg = $('ptLegend'); lg.textContent = '';
     var seen = {};
@@ -1572,6 +1598,7 @@
       [['File system', fsName(p)], ['Size', fmt(p.size)], ['Starts at', fmt(p.start)], ['Used', p.total ? fmt(p.used) + ' of ' + fmt(p.total) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
        ['Mounted at', p.mounts.join(', ') || 'not mounted'], ['Label', p.label || '\u2013']].forEach(function (r) { var s2 = el('span'); s2.appendChild(document.createTextNode(r[0] + ': ')); s2.appendChild(el('b', { text: r[1] })); kv.appendChild(s2); });
       box.appendChild(kv);
+      var pids = !p.pend && idLine(p, k.name); if (pids) box.appendChild(pids);
       if (p.inUse) box.appendChild(el('p', { cls: 'pm-inuse', text: 'In use: the running system needs this partition (' + (p.mounts.join(', ') || 'swap') + '), so it can\u2019t be changed while the Pi runs from it.' }));
       else if (!locked) {
         if (!p.pend && !q) { if (p.mounts.length) b('Unmount', function () { stMount(k, p, false); }, 'ghost'); else if (p.fstype) b('Mount', function () { stMount(k, p, true); }, 'ghost'); }
