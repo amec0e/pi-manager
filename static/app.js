@@ -153,6 +153,7 @@
   // lost change comes back as an error (status 0) the page shows, instead of a promise that never ends and a
   // greyed-out button. opts.timeout (ms) stops waiting for a reply that never comes.
   var SAFE_AGAIN = { chmod: 1, chown: 1, save: 1, 'upload/start': 1, 'upload/finish': 1, 'zip/cancel': 1, 'admin/lock': 1 };
+  var TOUCH = (navigator.maxTouchPoints || 0) > 1;
   function api(ep, body, opts) {
     if (!ONCE.on || ep === 'admin/lock') return api1(ep, body, opts);
     var post = body !== undefined, done = function () { ONCE.busy--; if (post) ONCE.last = Date.now(); };
@@ -165,6 +166,7 @@
     function once() {
       var init = { method: post ? 'POST' : 'GET', credentials: 'same-origin', headers: {} }, ctl = null, tm = null;
       if (post) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); init.headers['X-PFM-CSRF'] = S.csrf; }
+      if (post && TOUCH) init.headers['X-PFM-Touch'] = '1';   // for the activity log's device type: Safari on an iPad says it's a Mac
       if (opts.timeout && window.AbortController) { ctl = new AbortController(); init.signal = ctl.signal; tm = setTimeout(function () { ctl.abort(); }, opts.timeout); }
       return fetch('api/' + ep, init).then(parse).then(function (d) {
         clearTimeout(tm);
@@ -416,6 +418,36 @@
     var d = new Date(t * 1000), z = function (n) { return (n < 10 ? '0' : '') + n; };
     return d.getDate() + ' ' + 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getMonth()] + ' ' + d.getFullYear() + ', ' + z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds());
   }
+  // Admin mode for one entry. Since 2.24.1 the log also says how it was on: a one-change unlock has ended by the time
+  // the change is logged, so it used to show No. Older entries only have yes or no.
+  function alogAdmin(e) {
+    if (!e.admin) return 'No';
+    return e.unlock === 'once' ? 'Yes: the admin password was accepted for this one change'
+      : e.unlock === 'system' ? 'Yes: the admin password was accepted for this one change, with the system drives'
+      : e.unlock === 'timed' ? 'Yes: unlocked for 10 minutes with the admin password' : 'Yes';
+  }
+  // An update whose changelog the page can open (Pi-Manager, SD Imager): which one, and the version it went to.
+  // Older entries don't say, so their line is read ("Updated Pi-Manager to 2.24.0").
+  function alogUpd(e) {
+    var NAMES = { self: 'Pi-Manager', sdimager: 'SD Imager' }, u = e.upd, m;
+    if (!e.ok) return null;
+    if (u && NAMES[u.what] && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(u.version || '')) return { what: u.what, name: NAMES[u.what], version: u.version };
+    if ((m = /^Updated Pi-Manager to (\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(e.what || ''))) return { what: 'self', name: 'Pi-Manager', version: m[1] };
+    if ((m = /^Installed SD Imager (\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(e.what || ''))) return { what: 'sdimager', name: 'SD Imager', version: m[1] };
+    return null;
+  }
+  // The device type (since 2.24.1). Older entries only have "Safari on iPhone": what that text shows, and an iPad's
+  // Safari called itself a Mac, so their Mac is "Mac or iPad".
+  function alogKind(e) {
+    if (e.kind) return e.kind;
+    var o = (/ on (.+)$/.exec(e.dev || '') || [])[1];
+    return { iPhone: 'iPhone', iPad: 'iPad', Android: 'Android phone or tablet', Windows: 'Windows PC', Mac: 'Mac or iPad',
+      ChromeOS: 'Chromebook', Linux: 'Linux PC' }[o] || 'Unknown';
+  }
+  function alogBrowser(dev) {               // just the browser (older entries say "Safari on iPhone")
+    var b = String(dev || '').replace(/ on .+$/, '');
+    return !b || b === 'a browser' ? 'Unknown' : b;
+  }
   async function alogLoad(page) {
     if (page) AL.page = page;
     if (AL.busy) return; AL.busy = true; $('alogRefresh').disabled = true;
@@ -434,11 +466,18 @@
           e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' })]),
         el('small', { cls: 'alog-who', text: [me ? 'This device' : '', e.host || e.ip].filter(Boolean).join(' \u00b7 ') })]);
       var kv = el('dl', { cls: 'alog-kv' });
-      [['Host name', e.host || 'Not known on your network'], ['IP address', e.ip || '\u2014'], ['Browser', e.dev || '\u2014'],
-        ['Device', me ? 'This device (the one you\u2019re using now)' : 'Another device or browser'],
-        ['Admin mode', e.admin ? 'Yes' : 'No'], ['Result', e.ok ? 'Done' : 'Failed']].forEach(function (r) {
+      [['Host name', e.host || 'Not known on your network'], ['IP address', e.ip || '\u2014'], ['Device type', alogKind(e)],
+        ['Browser', alogBrowser(e.dev)],
+        ['Admin mode', alogAdmin(e)], ['Result', e.ok ? 'Done' : 'Failed']].forEach(function (r) {
         kv.appendChild(el('dt', { text: r[0] })); kv.appendChild(el('dd', { text: r[1] }));
       });
+      var u = alogUpd(e);
+      if (u) {                                         // an update: what that version changed, from its changelog
+        var notes = el('button', { type: 'button', cls: 'btn small', text: 'Changelog for ' + u.version });
+        notes.title = 'What changed in ' + u.name + ' ' + u.version;
+        notes.addEventListener('click', function () { verChanges(u.what, u.name, notes, u.version); });
+        kv.appendChild(el('dt', { text: 'Changes' })); kv.appendChild(el('dd', {}, [notes]));
+      }
       var row = el('details', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [sum, kv]);
       if (AL.open[key]) row.open = true;
       row.addEventListener('toggle', function () { if (row.open) AL.open[key] = 1; else delete AL.open[key]; });
@@ -2820,12 +2859,25 @@
     b.addEventListener('click', function () { verChanges(what, name, b); });
     return b;
   }
-  async function verChanges(what, name, b) {
+  // The changelog is wrapped at 120 characters, with a bullet's next lines indented: join those back into one line,
+  // so the box wraps them to its own width (on a phone too) instead of breaking each line twice.
+  function verUnwrap(t) { return String(t || '').replace(/\n[ \t]{2,}(?=\S)/g, ' '); }
+  // ver: only that version (the Changelog button on an update in Activity or in Notifications)
+  async function verChanges(what, name, b, ver) {
     if (b) b.disabled = true;
-    var d = await api('versions/changes?what=' + what, undefined, { timeout: 30000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
+    var d = await api('versions/changes?what=' + what + (ver ? '&version=' + encodeURIComponent(ver) : ''), undefined, { timeout: 30000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
     if (b) b.disabled = false;
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
-    var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + x.text; }).join('\n\n');
+    if (ver) {
+      var it = d.items[0];
+      ask({ title: 'What changed in ' + name + ' ' + ver, input: false, info: true, ok: 'Close', wide: true,
+        pre: it ? it.version + (it.title ? ' (' + it.title + ')' : '') + '\n' + verUnwrap(it.text) : '',
+        text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
+          : it ? 'From ' + name + '\u2019s changelog on GitHub:'
+          : name + '\u2019s changelog doesn\u2019t list ' + ver + '. It\u2019s at github.com/' + d.repo + '/blob/main/CHANGELOG.md.' });
+      return;
+    }
+    var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + verUnwrap(x.text); }).join('\n\n');
     var vd = VER.data || {}, upd = what === 'self' ? !!(vd.self && vd.self.newer) : !!(vd.sdimager && vd.sdimager.remote);   // a newer one is out
     ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, pre: txt,
       text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
@@ -4051,6 +4103,13 @@
       : ['critical', j.error || (src === 'net' ? 'Failed' : 'The update failed.')];
     o.stat.textContent = '';
     o.stat.appendChild(el('span', { cls: 'chip ' + c[0] }, [el('i'), c[1]]));
+    var cl = src === 'ver' && (j.kind === 'self' || j.kind === 'sdimager') && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(j.version || '');
+    if (cl) {                                        // Pi-Manager or SD Imager: what that version changes
+      var nm = j.kind === 'self' ? 'Pi-Manager' : 'SD Imager', clb = el('button', { type: 'button', cls: 'linkbtn act-notes', text: 'Changelog' });
+      clb.title = 'What changed in ' + nm + ' ' + j.version;
+      clb.addEventListener('click', function () { actOpen(false); verChanges(j.kind, nm, clb, j.version); });   // the panel sits above pop-ups
+      o.stat.appendChild(clb);
+    }
     o.bar.hidden = !run;
     (src === 'net' ? o.out : o.out.lastChild).textContent = j.log || '';
     o.out.hidden = !j.log;

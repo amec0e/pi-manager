@@ -984,6 +984,7 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
   background:var(--surface2);border:1px solid var(--line);border-radius:var(--r-sm);font-size:.84rem}
 .alog-kv dt{color:var(--muted)}
 .alog-kv dd{margin:0;overflow-wrap:anywhere;min-width:0}
+.act-item .upstat .act-notes{margin-left:.5rem;font-size:.82rem;padding:0 .1rem}
 .chip.bad{border-color:color-mix(in srgb,var(--danger) 45%,transparent);color:var(--danger)}
 .alog-per{display:flex;align-items:center;gap:.4rem;font-size:.86rem}
 .alog-per select{padding:.3rem .5rem;font:inherit;font-size:.86rem;color:var(--fg);background:var(--surface2);border:1px solid var(--line2);border-radius:var(--r-sm)}

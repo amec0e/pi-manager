@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.24.0"
+VERSION = "2.24.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -411,12 +411,48 @@ def act_describe(ep, d, resp):
 
 
 def _act_device(ua):
-    ua = ua or ""
-    b = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("CriOS/", "Chrome"), ("FxiOS/", "Firefox"),
-                             ("Chrome/", "Chrome"), ("Safari/", "Safari"), ("curl/", "curl")) if k in ua), "a browser")
-    o = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"),
-                             ("Mac OS X", "Mac"), ("CrOS", "ChromeOS"), ("Linux", "Linux")) if k in ua), "")
-    return b + (" on " + o if o else "")
+    """The browser, from its user agent (the device is _act_kind)."""
+    ua = (ua or "")[:1024]
+    return next((n for k, n in (("Edg/", "Edge"), ("EdgA/", "Edge"), ("EdgiOS/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser/", "Samsung Internet"),
+                                ("Firefox/", "Firefox"), ("CriOS/", "Chrome"), ("FxiOS/", "Firefox"), ("Chrome/", "Chrome"),
+                                ("Safari/", "Safari"), ("curl/", "curl")) if k in ua), "Unknown")
+
+
+# What the browsers' own Sec-CH-UA-Platform header may say (Chromium-based browsers send it on https by themselves)
+CH_PLATFORMS = {"Android": "Android", "Chrome OS": "ChromeOS", "Chromium OS": "ChromeOS", "iOS": "iOS", "Linux": "Linux",
+                "macOS": "Mac", "Windows": "Windows"}
+
+
+def _act_kind(ua, ch_platform="", ch_mobile="", touch=False):
+    """The kind of device, for the activity log: iPhone, iPad, Android phone, Android tablet, Windows PC, Mac,
+    Chromebook, Linux PC or Unknown. From the user agent, the client hints Chromium browsers send (platform, and
+    mobile or not) and whether the page has a touch screen (Safari on an iPad says it's a Mac). A browser can claim
+    anything, so it's only a label: it never decides what anyone may do."""
+    ua = (ua or "")[:1024]
+    if any(k in ua for k in ("SMART-TV", "SmartTV", "Tizen", "Web0S", "webOS", "CrKey", "PlayStation", "Xbox", "Nintendo", "OculusBrowser")):
+        return "Unknown"                                 # TVs, consoles and headsets: not one of the kinds above
+    plat = CH_PLATFORMS.get((ch_platform or "").strip()[:40].strip('"'))
+    mobile = {"?1": True, "?0": False}.get((ch_mobile or "").strip())
+    if "iPhone" in ua or "iPod" in ua:
+        return "iPhone"
+    if "iPad" in ua:
+        return "iPad"
+    if "Android" in ua:
+        if mobile is not None:
+            return "Android phone" if mobile else "Android tablet"
+        return "Android phone" if "Mobile" in ua and "Tablet" not in ua else "Android tablet"   # phones say Mobile (Firefox: Tablet)
+    if plat == "Android":                                # "desktop site" on: a phone says it isn't mobile too
+        return "Android phone" if mobile else "Android device"
+    # the user agent's own system first (the hints only fill in where it has none); Android's "desktop site" is above
+    if "CrOS" in ua:
+        return "Chromebook"
+    if "Windows" in ua:
+        return "Windows PC"
+    if "Macintosh" in ua or "Mac OS X" in ua:
+        return "iPad" if touch and plat != "Mac" else "Mac"      # no Mac has a touch screen; Chrome on a Mac says macOS
+    if "Linux" in ua:
+        return "Linux PC or Android device" if touch and not plat else "Linux PC"   # Firefox's "desktop site" on Android
+    return {"iOS": "iPhone or iPad", "ChromeOS": "Chromebook", "Windows": "Windows PC", "Mac": "Mac", "Linux": "Linux PC"}.get(plat, "Unknown")
 
 
 def act_who(csrf):
@@ -455,9 +491,16 @@ def act_host(ip):
     return name
 
 
-def act_add(what, ip="", ua="", who="", ok=True, admin=False):
+def act_add(what, ip="", ua="", who="", ok=True, admin=False, unlock=None, upd=None, kind=""):
+    """unlock: how admin mode was on ("once" or "system": the admin password was accepted for this one change;
+    "timed": unlocked for 10 minutes). Only that the password was accepted, never the password. upd: an update
+    whose changelog the page can open ({"what": "self" or "sdimager", "version"})."""
     e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip), "dev": _act_device(ua), "who": who,
-         "ok": bool(ok), "admin": bool(admin)}
+         "ok": bool(ok), "admin": bool(admin), "kind": kind or _act_kind(ua)}
+    if admin and unlock in ("once", "system", "timed"):
+        e["unlock"] = unlock
+    if isinstance(upd, dict):
+        e["upd"] = upd
     line = json.dumps(e) + "\n"
     with act_lock:
         try:
@@ -2965,9 +3008,10 @@ def ventoy_latest():
 _changes = {}
 
 
-def gh_changes(repo, installed, fresh=False):
+def gh_changes(repo, installed, fresh=False, only=None):
     """-> {"items": [{"version", "text"}], "newer": n, "url", "error"}: the versions newer than installed (or, with
-    none newer, the newest few), newest first."""
+    none newer, the newest few), newest first. only: just that version (an update in the activity log); items is
+    empty when the changelog doesn't list it."""
     now = time.time()
     c = _changes.get(repo)
     if not c or now - c["t"] > (60 if fresh else 600):
@@ -2993,6 +3037,9 @@ def gh_changes(repo, installed, fresh=False):
         c = _changes[repo] = {"t": now, "items": items, "err": err if not items else None}
     inst = _vtuple(installed) if installed else (0,)
     newer = [x for x in c["items"] if _vtuple(x["version"]) > inst]
+    if only:
+        return {"items": [x for x in c["items"] if x["version"] == only][:1], "newer": len(newer), "error": c["err"], "only": only,
+                "url": "https://github.com/%s/blob/main/CHANGELOG.md" % repo}
     return {"items": (newer or c["items"][:5])[:30], "newer": len(newer), "error": c["err"],
             "url": "https://github.com/%s/blob/main/CHANGELOG.md" % repo}
 
@@ -6373,6 +6420,10 @@ class H(BaseHTTPRequestHandler):
                 return v
         return ""
 
+    def _act_kind(self):
+        h = self.headers
+        return _act_kind(h.get("User-Agent", ""), h.get("Sec-CH-UA-Platform", ""), h.get("Sec-CH-UA-Mobile", ""), h.get("X-PFM-Touch", "") == "1")
+
     def _cookie(self, value, max_age):
         if self._https():
             c = "__Host-pfm=%s; Path=/; Secure; HttpOnly; SameSite=Strict" % value
@@ -6414,7 +6465,7 @@ class H(BaseHTTPRequestHandler):
 
     def _handle(self):
         self._consumed = False
-        self._act_body = self._resp = self._act = self._code = self._sess = None
+        self._act_body = self._resp = self._act = self._code = self._sess = self._act_admin = None
         if not self._host_ok():
             self._drain()
             return self._text(421, "This file manager doesn't answer to that host name. Use the Pi's IP address, "
@@ -6470,8 +6521,13 @@ class H(BaseHTTPRequestHandler):
             if self._code == 429:
                 what += " (locked out for a while)"
         csrf = sess.get("csrf") or (self._resp.get("csrf") if isinstance(self._resp, dict) else "") or ""
-        act_add(what, self._ip(), self.headers.get("User-Agent", ""), act_who(csrf), ok,
-                bool(sess) and bool(elev_left(sess)) and ep not in ("admin/unlock", "login", "logout"))
+        unlock = self._act_admin if ep not in ("admin/unlock", "login", "logout") else None
+        upd = None
+        if ok and ep in ("versions/self", "versions/sdimager") and isinstance(self._act_body, dict):
+            v = str(self._act_body.get("version") or "")
+            if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
+                upd = {"what": "self" if ep == "versions/self" else "sdimager", "version": v}    # its changelog can be opened
+        act_add(what, self._ip(), self.headers.get("User-Agent", ""), act_who(csrf), ok, bool(unlock), unlock, upd, self._act_kind())
 
     do_GET = do_HEAD = do_POST = do_PUT = _handle
 
@@ -6571,6 +6627,9 @@ class H(BaseHTTPRequestHandler):
             return self._admin_api(ep)
         tok = self._token()
         sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job"))   # polling doesn't keep you signed in
+        # admin mode as the request came in, for the activity log: a one-change unlock has ended by the time it's logged
+        self._act_admin = (("system" if sess.get("elev_sys") else "once" if sess.get("elev_once") else "timed")
+                           if sess and elev_left(sess) else None)
 
         if ep == "state" and m in ("GET", "HEAD"):
             d = {"auth": bool(sess), "version": VERSION, "passwordSet": bool(auth_rec()),
@@ -6638,7 +6697,8 @@ class H(BaseHTTPRequestHandler):
                     os.unlink(ACT_FILE)
                 except FileNotFoundError:
                     pass
-            act_add("Cleared the activity log", self._ip(), self.headers.get("User-Agent", ""), act_who(sess["csrf"]), True, True)
+            act_add("Cleared the activity log", self._ip(), self.headers.get("User-Agent", ""), act_who(sess["csrf"]), True, True,
+                    self._act_admin, None, self._act_kind())
             log("activity log cleared from", self._ip())
             return self._json(200, {"ok": True})
 
@@ -7406,7 +7466,10 @@ class H(BaseHTTPRequestHandler):
             repo, inst = UPDATE_REPO, VERSION
         else:
             raise Fail(400, "Bad request.")
-        return self._json(200, dict(gh_changes(repo, inst, self._q("fresh") == "1"), repo=repo, installed=inst))
+        only = self._q("version")
+        if only and not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", only):
+            raise Fail(400, "Bad version.")
+        return self._json(200, dict(gh_changes(repo, inst, self._q("fresh") == "1", only or None), repo=repo, installed=inst))
 
     def api_versions_check(self):
         pk = packages_state()

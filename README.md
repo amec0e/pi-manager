@@ -1,4 +1,4 @@
-# Pi-Manager v2.24.0
+# Pi-Manager v2.24.1
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -510,9 +510,19 @@ when, and from which device.
   aren't logged.
 * **Each entry** is one short row: the date and time, what was done (with the path or drive), and the device's
   name (or address). Tap it to open the details, each on its own line: **Host name** (from a reverse lookup on your
-  network, usually your router's DNS; since 2.22.3), **IP address**, **Browser** (for example *Safari on iPhone*),
-  **Device** (*This device* for the one you're using), **Admin mode** and **Result**. Sign-ins show as
-  **Successful sign-in** (since 2.22.4). The log never holds passwords or session tokens: a device is told apart by
+  network, usually your router's DNS; since 2.22.3), **IP address**, **Device type**, **Browser** (for example
+  *Safari*), **Admin mode** and **Result**. The row shows **This device** when the change was made in the sign-in
+  you're using now. **Device type** (since 2.24.1) is *iPhone*, *iPad*, *Android phone*, *Android tablet*,
+  *Windows PC*, *Mac*, *Chromebook*, *Linux PC* or *Unknown*. It comes from the browser's user agent, the
+  platform and mobile hints Chrome, Edge and other Chromium browsers send by themselves, and whether the page has a
+  touch screen (Safari on an iPad says it's a Mac). A browser can claim to be anything, so it's a label, never a
+  check. Where those don't settle it, it says so (*Android device* for Android's "desktop site" mode). Entries from
+  before 2.24.1 only show what their browser text says, so a Mac there is *Mac or iPad*. **Admin mode** also says
+  how it was on (since 2.24.1): *the admin password was accepted for this one change* (an unlock pop-up) or
+  *unlocked for 10 minutes*; only that the password was accepted is kept, never the password. Entries from before
+  2.24.1 only say *Yes* or *No*, and a change made with a one-change unlock showed *No* there. An update of
+  Pi-Manager or SD Imager also has **Changelog for x.y.z**, which shows what that version changed (from the same
+  changelog as **Changes** on the Versions card). Sign-ins show as **Successful sign-in** (since 2.22.4). The log never holds passwords or session tokens: a device is told apart by
   a short tag made from a hash.
 * **Pages**: **Show 25 / 50 / 100 per page** (25 is the default, and your choice is remembered in that browser), with
   **Newer** / **Older** and first / last page buttons. The top shows how many entries there are and how much room

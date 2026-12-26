@@ -4,6 +4,25 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.24.1 (the activity log shows when the admin password was accepted)
+
+- Activity: a change made with a one-change admin unlock (the password pop-up, used for updates, partition changes,
+  SD Imager and Ventoy) said **Admin mode: No**, because the unlock had already ended when the entry was written.
+  It now says **Yes: the admin password was accepted for this one change**, and the **admin** tag shows. Changes made
+  while admin mode was unlocked for 10 minutes say so too. Only that the password was accepted is kept, never the
+  password. Entries logged before 2.24.1 are left as they are.
+- Activity: an update of Pi-Manager or SD Imager has a **Changelog for x.y.z** button in its details that shows what
+  that version changed. The same button is on finished and running Pi-Manager and SD Imager updates under
+  Notifications.
+- Activity: the **Device** line ("This device" or "Another device or browser") is replaced by **Device type**:
+  iPhone, iPad, Android phone, Android tablet, Windows PC, Mac, Chromebook, Linux PC or Unknown. It uses the user
+  agent, the platform and mobile hints Chromium browsers send, and whether the page has a touch screen, so an iPad
+  whose Safari says it's a Mac shows as an iPad. It's only a label. **Browser** shows just the browser now. Older
+  entries show what their browser text supports (a Mac there is "Mac or iPad"). The **This device** tag on the row
+  stays, for changes made in your current sign-in.
+- What's new (the **Changes** button on the Versions card, and the new **Changelog** buttons) joins each point back
+  into one paragraph, so it wraps to the width of the box instead of breaking every line in two on a phone.
+
 ## 2.24.0 (choose the port, and a certificate your devices can trust)
 
 - Own-port mode can use a small certificate authority (CA) made just for this Pi instead of a self-signed
