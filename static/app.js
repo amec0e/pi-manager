@@ -1232,7 +1232,7 @@
     var box = el('div', { cls: 'dlines' });
     box.appendChild(kvList([['Device', k.path, 'mono'], ['Type', KIND[k.kind] || 'Drive'],
       ['Partitions', k.parts && k.parts.length ? k.parts.map(partName).join(', ') : null]], 'tight'));
-    (notes || []).forEach(function (n) { if (n) box.appendChild(el('div', { cls: 'dnote', text: n })); });
+    (notes || []).forEach(function (n) { if (n) box.appendChild(el('div', { cls: 'dnote' + (n.charAt(0) === '\u26a0' ? ' copy-warn' : ''), text: n })); });   // a warning in gold
     return box;
   }
   // a partition's cells, as on the Storage page: name and device, file system and size, room used, where it's mounted
@@ -1331,7 +1331,7 @@
       head.appendChild(acts);
       card.appendChild(head);
       if (k.protect && !k.bootMount) card.appendChild(el('p', { cls: 'disk-why', text: 'Can\u2019t be changed here: ' + k.protect + '.' }));
-      if (k.copyOf || k.bootMount) card.appendChild(el('p', { cls: 'disk-why' + (k.bootMount ? ' warn' : ''), text: copyNote(k, k.bootMount && bootFixable()) }));
+      if (k.copyOf || k.bootMount) card.appendChild(el('p', { cls: 'disk-why ' + (k.bootMount ? 'warn' : 'copy-warn'), text: copyNote(k, k.bootMount && bootFixable()) }));
       if (k.bootMount && bootFixable()) {
         var fb = el('button', { type: 'button', cls: 'btn small primary disk-fix', text: 'Mount the boot files from ' + bootName(k) });
         fb.addEventListener('click', function () { bootFix(fb); });
@@ -1561,7 +1561,7 @@
       ' this drive and restart the Pi.';
     return 'A copy of ' + bootName(k) + ', with the same partition IDs. Unplug it before restarting the Pi.';
   }
-  function pmLocked(k) { return !!(k && k.protect && !k.sysEdit); }
+  function pmLocked(k) { return !!(k && k.protect); }      // protected drives are shown read-only
   function pmAdd(k, o) {
     (DV.qs[k.name] = DV.qs[k.name] || []).push(o);
     ptRender();
@@ -1572,8 +1572,8 @@
     sel.textContent = '';
     var first = null;
     disks.forEach(function (k) {
-      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.bootMount ? '  (boot files mounted from it)' : k.sysEdit ? '  (system drive)' : '  (protected: ' + k.protect + ')') : '') });
-      if (k.protect && !k.sysEdit) o.disabled = true; else if (!first || (diskByName(first).protect && !k.protect)) first = k.name;
+      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.bootMount ? '  (boot files mounted from it, locked)' : /starts from/.test(k.protect) ? '  (the Pi runs from it, locked)' : '  (locked)') : '') });
+      if (!first || (diskByName(first).protect && !k.protect)) first = k.name;      // a drive that can be changed comes up first
       sel.appendChild(o);
     });
     Object.keys(DV.qs).forEach(function (n) {               // a drive that went away or changed: its list is dropped
@@ -1581,7 +1581,7 @@
       if (!k2 || (DV.qs[n].fp && DV.qs[n].fp !== k2.fp)) { delete DV.qs[n]; flash('error', 'The pending changes for ' + n + ' were dropped: the drive changed or went away.'); }
     });
     var k = diskByName(want);
-    if (!k || (k.protect && !k.sysEdit)) k = diskByName(first);
+    if (!k) k = diskByName(first);
     if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptQueue').hidden = true; $('ptSys').hidden = true; return; }
     sel.value = k.name;
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
@@ -1590,8 +1590,10 @@
     $('ptCopy').hidden = !k.copyOf || !!k.bootMount; $('ptCopy').textContent = $('ptCopy').hidden ? '' : copyNote(k);
     if (k.protect) {
       $('ptSysTxt').textContent = k.bootMount ? copyNote(k) + ' Until then, nothing on this drive can be changed.'
-        : 'This is a system drive (' + k.protect + '). You can line up changes to the partitions the running system isn\u2019t using; ' +
-        'Apply asks for the admin password, for those changes only. Partitions it uses (marked In use) always stay locked.';
+        : /starts from/.test(k.protect) ? 'The Pi runs from this drive, so it\u2019s shown here read-only. Changing the partitions of a running ' +
+          'system can stop it from starting, and the Pi can\u2019t use a new layout while they\u2019re in use. To change it, shut the Pi down and ' +
+          'put the card in another computer (or a USB reader on another Pi).'
+        : 'Shown read-only: ' + k.protect + '.';
     }
     $('ptTable').hidden = locked || k.parts.some(function (p) { return p.inUse; });
     var pend = pmOps(k).length > 0;
@@ -1688,7 +1690,7 @@
       warn: (erase ? 'Are you sure? ' + W('Deleting or formatting a partition, or a new partition table, erases its files for good: there is no undo once it runs.') + ' ' : 'Are you sure? ') +
         'The changes run in this order. Resizing rewrites the file system, so back up anything important first. Don\u2019t unplug the drive or switch off the Pi until it\u2019s finished.' +
         (m.length ? ' Mounted partitions are unmounted first (' + m.join(', ') + ').' : '') }))) return false;
-    if (k.protect && !(await unlockSys('apply'))) return false;      // a system drive: the password covers just this Apply
+    if (k.protect) { flash('error', k.name + ' is locked: ' + k.protect + '.'); return false; }      // (never offered: protected drives are read-only)
     flash('ok', 'Applying ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.name + '\u2026 this can take a while.');
     var d = await api('disk/apply', { dev: k.name, fp: k.fp, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; return x; }) });
     if (d.status === 200 || d.done) delete DV.qs[k.name];
@@ -1779,8 +1781,8 @@
     if (DV.qs[k.name]) DV.qs[k.name].fp = k.fp;
     ptRender();
   }
-  // The extra unlock for the drives the Pi runs from: for one change only (one backup, or one Apply in Partition
-  // Manager). The Pi ends it as that starts; the backup or the changes carry on to the end. what: 'backup' | 'apply'
+  // The extra unlock for the drive the Pi runs from: for one live backup only (SD Imager; nothing on it is ever changed).
+  // The Pi ends it as the backup starts; the backup carries on to the end. what: 'backup'
   async function unlockSys(what) {
     if (!S.adminAvailable) { flash('error', 'This needs admin unlock, which is turned off. Re-run setup to turn it on.'); return false; }
     var err = '';
@@ -1890,7 +1892,7 @@
   function sdInstPaint() { if (SD.info) { toolCard('sd', 'SD Imager', SD.info); sdCheck(); } }
   $('sdInstBtn').addEventListener('click', function () { toolInstall('sd', 'SD Imager', 'versions/sdimager', SD.info, sdLoad); });
   function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased, sys: system drives can be picked (live backup)}
-    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysEdit); }) : [];
+    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysBackup); }) : [];
     var cur = (box.querySelector('input:checked') || {}).value;
     box.textContent = '';
     if (opt.none) {
@@ -1907,7 +1909,7 @@
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
       t.appendChild(diskLines(k, [ro ? 'Read-only (is the card\u2019s lock switch on?)' : '',
         k.protect ? (k.bootMount ? 'The Pi\u2019s boot files are mounted from it' : 'System drive') + ': copied live, asks for the admin password' : '',
-        k.copyOf ? 'A copy of the drive the Pi runs from' : '']));
+        k.copyOf ? '\u26a0\ufe0e A copy of the drive the Pi runs from (the same partition IDs)' : '']));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No card found. Put the card in a USB reader and plug it in (the card the Pi starts from is never offered).' }));
@@ -1952,7 +1954,7 @@
   $('sdBkGo').addEventListener('click', async function () {
     var k = sdDisk('sdbkdisk'); if (!k) return;
     if (!k.protect && !(await needAdmin('SD Imager'))) return;
-    k = diskByName(k.name); if (!k || (k.protect && !k.sysEdit)) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
+    k = diskByName(k.name); if (!k || (k.protect && !k.sysBackup)) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
       text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + '. ' + (k.protect

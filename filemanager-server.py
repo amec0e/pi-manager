@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.4"
+VERSION = "2.27.5"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -4830,9 +4830,12 @@ def disks():
         disk["protect"] = prot.get(n)
         m = re.match(r"the Pi's boot files \((\S+)\)", disk["protect"] or "")
         disk["bootMount"] = m.group(1) if m else None
-        if disk["bootMount"]:
-            disk["sysEdit"] = False          # no changes at all while the Pi's boot files come from it
-        disk["sysEdit"] = bool(disk["protect"]) and disk["protect"] != PROT_CFG     # can be opened with the extra unlock
+        # The drive the Pi runs from and drives the system uses are never changed here (changing the partitions of a
+        # running system can stop it from starting, and the kernel can't take a new layout while they're in use):
+        # they're shown read-only. A live backup with SD Imager only reads it (with the extra unlock); a copy that
+        # holds the Pi's boot files right now isn't backed up either, until they're mounted from the right drive.
+        disk["sysEdit"] = False
+        disk["sysBackup"] = bool(disk["protect"]) and disk["protect"] != PROT_CFG and not disk["bootMount"]
         disk["fp"] = fingerprint(disk)
         disk["mounts"] = mnt.get(n, [])
         parts = []
@@ -4899,19 +4902,18 @@ def find_disk(name):
 
 
 def disk_for_change(d, destructive=True, sys=False, read=False):
-    """Look the drive up again, refuse protected ones, and check it is the drive the page was shown. sys: a system
-    drive is allowed when the extra unlock is on (the partitions the running system uses are still refused, per change).
-    read: only reading it (its layout), which a system drive allows without the unlock."""
+    """Look the drive up again, refuse protected ones, and check it is the drive the page was shown. Protected drives
+    (the one the Pi runs from, ones the system uses) are never changed. read (with sys): only reading its layout,
+    which a system drive allows (not one locked in config.json)."""
     name = str(d.get("dev") or "")
     if not DISK_RE.match(name):
         raise Fail(400, "Choose a drive.")
     disk = find_disk(name)
     if not disk:
         raise Fail(404, "That drive isn't connected any more.", refresh=True)
-    if disk["protect"] and not (sys and disk["sysEdit"] and (read or req_sys())):
-        if sys and disk["sysEdit"]:
-            raise Fail(403, "%s is a system drive (%s). It needs the admin password for this change: try again." % (name, disk["protect"]), sysLocked=True)
-        raise Fail(403, "%s can't be changed here: %s." % (name, disk["protect"]), noAdmin=True)
+    if disk["protect"] and not (sys and read and disk["protect"] != PROT_CFG):
+        raise Fail(403, "%s can't be changed here: %s.%s" % (name, disk["protect"], " Changing the drive a running system uses could stop it from "
+                        "starting; shut the Pi down and change it from another computer." if disk["protect"] != PROT_CFG else ""), noAdmin=True)
     if disk["ro"]:
         raise Fail(403, "%s is read-only (check the lock switch on an SD card)." % name, noAdmin=True)
     if not hmac.compare_digest(str(d.get("fp") or ""), disk["fp"]):
@@ -5666,7 +5668,7 @@ def _sdimg_disk(d, write):
     if not disk:
         raise Fail(404, "That drive isn't connected any more.", refresh=True)
     if disk["protect"]:
-        if write or not disk["sysEdit"]:
+        if write or not disk["sysBackup"]:
             raise Fail(403, "%s can't be used here: %s." % (name, disk["protect"]), noAdmin=True)
         if not req_sys():
             raise Fail(403, "%s is a system drive (%s). It needs the admin password for this change: try again." % (name, disk["protect"]), sysLocked=True)

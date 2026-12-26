@@ -514,6 +514,8 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .badge.boot{color:var(--danger);border-color:rgba(255,107,107,.4);background:rgba(255,107,107,.1)}
 .disk-why{font-size:.8rem;color:var(--muted);margin:.45rem 0 0}
 .disk-why.warn{color:var(--fg)}
+.disk-why.copy-warn,.dlines .dnote.copy-warn{color:var(--warn-text);font-weight:600}
+.disk-why.copy-warn::before{content:'\26A0\FE0E  '}
 .idline{display:grid;justify-items:start;gap:.1rem;margin-top:.15rem}
 .idv{font-family:var(--mono);font-size:.72rem;color:var(--muted);overflow-wrap:anywhere}
 .idv.shared{color:var(--warn-text);font-weight:600}

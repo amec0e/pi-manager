@@ -1,4 +1,4 @@
-# Pi-Manager v2.27.4
+# Pi-Manager v2.27.5
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -174,8 +174,9 @@ so an XSS bug in one of them could act as you. Choose its own port if any site o
 
 These can erase data for good. Back up first.
 
-* **The drive the Pi starts from**, and drives the system uses, are locked. Changing a partition on them that isn't
-  in use needs the admin password for that one change; partitions the running system uses can never be changed.
+* **The drive the Pi starts from**, and drives the system uses, are locked: Partition Manager shows them read-only,
+  and nothing else writes to them. To change the Pi's own card, shut the Pi down and use another computer. SD Imager
+  can still back it up live (with the admin password, for that one backup).
   You can also lock any drive for good with `"protected_drives": ["sda"]` in `conf/config.json`
   (then `sudo systemctl restart pi-manager-admin`).
 * **A copy of the Pi's card** (an SD card in a USB reader, say) has the same partition IDs as the card. If it's

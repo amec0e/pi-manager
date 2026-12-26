@@ -4,6 +4,18 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.5 (the drive the Pi runs from is locked; the copy warning in gold)
+
+- The drive the Pi runs from, and drives the system uses, can no longer be changed at all: the extra unlock for
+  changing their unused partitions is gone. Partition Manager still shows them, read-only (details, partitions, IDs,
+  no buttons), and says why: changing the partitions of a running system can stop it from starting, and the Pi can't
+  use a new layout while they're in use. Shut the Pi down and change its card from another computer. SD Imager can
+  still back the card up live (that only reads it).
+- A copy of the Pi's card that has the Pi's boot files mounted from it right now is really locked now: the Pi-Manager
+  service had let it be opened like a system drive.
+- "A copy of the SD card … with the same partition IDs" is shown in the same gold as the matching IDs, with a warning
+  sign, on the Storage page, in Partition Manager and in SD Imager's list.
+
 ## 2.27.4 (download several files as one zip; details on their own lines; a partition list in Partition Manager)
 
 - Files: select files and folders and press **Download as zip** (next to Move and Copy, and in the ⋯ menu of a
