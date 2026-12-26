@@ -1,4 +1,4 @@
-# Pi-Manager v2.27.6
+# Pi-Manager v2.27.7
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -10,7 +10,8 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 
 * **Dashboard**: CPU (per core, with a live graph), temperature, voltage and throttling warnings, memory, disks,
   network, uptime, OS and failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates,
-  shows each update's steps as they happen, and how much space the add-ons that aren't installed would take.
+  shows each update's steps as they happen, and how much space the add-ons that aren't installed would take. With
+  several updates, **Update all** does them in one go, with Pi-Manager's own update always last.
 * **Files**: browse the whole filesystem (or one folder). Upload (resumable, drag and drop), download, edit,
   create, rename, move, copy, delete, and change permissions and owner in plain words. Replacing a file keeps its
   owner and permissions. Several files and folders (or one folder) download as one .zip, made as it's sent, so

@@ -4,6 +4,14 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.7 (Update all)
+
+- When several updates are available, the Versions card has an **Update all** button (on the dashboard and in the
+  full list). It updates everything in one go, one after another: packages, then Ventoy, SD Imager and ISOImager,
+  and Pi-Manager itself always last, because its update restarts the site. If one of them fails, it stops there and
+  the rest (Pi-Manager included) are left as they are. The pop-up lists what's updated and in which order. It
+  replaces the old "Update all" for packages in the full list, which only covered packages.
+
 ## 2.27.6 (saving the password in the browser; SD Imager locks the system drive)
 
 - Signing in lets the browser see straight away that it worked, so Safari offers to save the password right after

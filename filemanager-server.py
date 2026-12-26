@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.6"
+VERSION = "2.27.7"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -405,6 +405,9 @@ def act_describe(ep, d, resp):
         names = [str(x) for x in d["pkgs"][:8]]
         if ep == "versions/install":                    # the GitHub tools come as flags, not package names
             names += (["SD Imager"] if d.get("sdimager") is True else []) + (["ISOImager"] if d.get("isoimager") is True else [])
+        else:                                           # Update all: the other parts come as versions
+            names += ["%s %s" % (n, str(d[k])[:12]) for k, n in (("ventoy", "Ventoy"), ("sdimager", "SD Imager"), ("isoimager", "ISOImager"), ("self", "Pi-Manager"))
+                      if isinstance(d.get(k), str)]
         bits.append(", ".join(names))
     if ep in ("versions/ventoy", "versions/self", "versions/sdimager", "versions/isoimager") and d.get("version"):
         bits.append(str(d["version"]))
@@ -3595,10 +3598,10 @@ def apt_refresh_run(j):
     _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
 
 
-def apt_upgrade_run(j):
+def apt_upgrade_run(j, pkgs=None):
     j.setdefault("items", ["apt"])
     _apt(j, ["apt-get", "install", "-y", "-q", "--only-upgrade", "--no-install-recommends",
-             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + j["pkgs"], "apt", 1800, "Updating")
+             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Updating")
 
 
 def apt_install_run(j, pkgs=None):
@@ -3818,7 +3821,7 @@ def self_update_run(j):
         if n.startswith(("x-", ".part", "release")):
             pth = os.path.join(SELF_DIR, n)
             shutil_rmtree(pth) if os.path.isdir(pth) else os.unlink(pth)
-    j["items"] = ["self"]
+    j.setdefault("items", ["self"])                     # Update all keeps its own list (Pi-Manager is its last item)
     _upd_step(j, "check", "Asking GitHub for Pi-Manager %s\u2026" % v, item="self")
     # One question to GitHub's API (it answers only 60 an hour per address): main's list of files with their checksums.
     # The zip of main comes from codeload, which isn't counted. If main moves on in between, the checksums don't match
@@ -3939,7 +3942,7 @@ def _self_follow(j, v):
 def ventoy_update_run(j):
     """Like the first download, but for a newer release: its checksum comes from GitHub's sha256.txt and must
     match SourceForge's copy, since there's no checksum built into this version of the file manager for it."""
-    v = j["version"]
+    v = j.get("vtVersion") or j["version"]             # vtVersion: as part of Update all
     curl = tool("curl")
     if not curl:
         raise Fail(501, "curl isn't installed on the Pi (sudo apt install curl).")
@@ -3948,7 +3951,7 @@ def ventoy_update_run(j):
     os.chmod(VENTOY_HOME, 0o755)
     want = "ventoy-%s-linux.tar.gz" % v
     sums = []
-    j["items"] = ["ventoy"]
+    j.setdefault("items", ["ventoy"])
     _upd_step(j, "check", "Getting Ventoy %s's published checksums\u2026" % v, item="ventoy")
     _jlog(j, "Updating Ventoy to %s" % v)
     for url in VENTOY_SRC["sums"]:
@@ -8986,11 +8989,60 @@ class H(BaseHTTPRequestHandler):
         return self._upd_start("refresh", apt_refresh_run, items=[])
 
     def api_versions_update(self, d):
-        pk = d.get("pkgs")
+        """Update packages; with Update all (since 2.27.7) also Ventoy, SD Imager, ISOImager and Pi-Manager, each given
+        as the version the page showed. One job does them in that order, and Pi-Manager always last: its setup
+        restarts the site, so everything else is finished first. If one fails, the job stops there (so Pi-Manager
+        isn't updated after something that failed)."""
+        pk = d.get("pkgs") or []
         names = set(_pkg_names())
-        if not isinstance(pk, list) or not pk or any(not isinstance(x, str) or x not in names for x in pk):
+        if not isinstance(pk, list) or any(not isinstance(x, str) or x not in names for x in pk):
             raise Fail(400, "Choose packages from the list.")
-        return self._upd_start("upgrade", apt_upgrade_run, pkgs=sorted(set(pk)), items=["apt"])
+        pk = sorted(set(pk))
+        want = {}
+        for key in ("ventoy", "sdimager", "isoimager", "self"):
+            v = d.get(key)
+            if v is None or v is False:
+                continue
+            v = str(v)
+            if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
+                raise Fail(400, "Bad version.")
+            want[key] = v
+        if not pk and not want:
+            raise Fail(400, "Choose packages from the list.")
+        if not want:                                     # packages only, as before
+            return self._upd_start("upgrade", apt_upgrade_run, pkgs=pk, items=["apt"])
+        if "ventoy" in want:
+            ok, why = ventoy_support()
+            if not ok:
+                raise Fail(400, why, noAdmin=True)
+            cur = ventoy_installed()
+            if not cur or _vtuple(want["ventoy"]) <= _vtuple(cur["version"]):
+                raise Fail(400, "Ventoy %s is already the one in use." % (cur["version"] if cur else "\u2014"), noAdmin=True, refresh=True)
+        if "sdimager" in want:
+            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+            if not inst or _vtuple(want["sdimager"]) <= _vtuple(inst):
+                raise Fail(400, "SD Imager %s is already installed." % (inst or "\u2014"), noAdmin=True, refresh=True)
+        if "isoimager" in want:
+            inst = tool_installed("isoimager")
+            if not inst or _vtuple(want["isoimager"]) <= _vtuple(inst):
+                raise Fail(400, "ISOImager %s is already installed." % (inst or "\u2014"), noAdmin=True, refresh=True)
+        if "self" in want and _vtuple(want["self"]) <= _vtuple(VERSION):
+            raise Fail(400, "Pi-Manager %s is already the one in use." % VERSION, noAdmin=True, refresh=True)
+        order = [k for k in ("ventoy", "sdimager", "isoimager", "self") if k in want]
+
+        def run(j):
+            if pk:
+                apt_upgrade_run(j, pk)
+            if "ventoy" in want:
+                ventoy_update_run(j)
+            if "sdimager" in want:
+                sdimg_github_run(j)
+            if "isoimager" in want:
+                isoimg_github_run(j)
+            if "self" in want:                           # last: its setup restarts Pi-Manager
+                self_update_run(j)
+        return self._upd_start("all", run, pkgs=pk + [{"self": "pi-manager"}.get(k, k) for k in order], items=(["apt"] if pk else []) + order,
+                               version=want.get("self"), vtVersion=want.get("ventoy"), sdVersion=want.get("sdimager"), isoVersion=want.get("isoimager"))
 
     def api_versions_install(self, d):
         pk = d.get("pkgs") or []

@@ -3471,7 +3471,45 @@
   }
   // What isn't installed, how much space installing it takes (about: apt's own figures, and the scripts' sizes on
   // GitHub), and the free space, with a warning when it wouldn't fit. Install all only when there are several.
+  // Update all (since 2.27.7): every update the card shows, in one go, when there are several. Pi-Manager is
+  // always the last one, because its setup restarts the site.
+  function verUpdates() {
+    var d = VER.data, u = { pkgs: [], names: [], n: 0 };
+    if (!d) return u;
+    (d.packages || []).forEach(function (p) { if (p.installed && p.candidate && p.candidate !== p.installed) u.pkgs.push(p.pkg); });
+    u.names = u.pkgs.slice();
+    var vt = d.ventoy, sdi = d.sdimager, isi = d.isoimager, me = d.self, t;
+    if (vt && vt.installed && vt.newer && vt.latest) { u.ventoy = vt.latest; u.names.push('Ventoy ' + vt.latest); }
+    if (sdi && sdi.installed && (t = sdTarget(sdi))) { u.sdimager = t.ver; u.names.push('SD Imager ' + t.ver); }
+    if (isi && isi.installed && (t = sdTarget(isi))) { u.isoimager = t.ver; u.names.push('ISOImager ' + t.ver); }
+    if (me && me.newer && me.latest) { u.self = me.latest; u.names.push('Pi-Manager ' + me.latest); }
+    u.n = u.names.length;
+    return u;
+  }
+  function verUpPaint() {
+    var u = verUpdates(), on = u.n > 1 && !verBusy();
+    $('verUpAll').hidden = !on;
+    if (!on) return;
+    $('verUpTxt').textContent = u.n + ' updates are available: ' + u.names.join(', ') + '.' + (u.self ? ' Pi-Manager goes last, once the rest are done.' : '');
+    $('verUpAllBtn').textContent = 'Update all ' + u.n;
+  }
+  $('verUpAllBtn').addEventListener('click', function () { verUpdateAll(); });
+  function verUpdateAll() {
+    var u = verUpdates(); if (u.n < 2) return;
+    var pk = u.pkgs;
+    ask({ title: 'Install ' + u.n + ' updates?', input: false, ok: 'Update all', wide: !!u.self,
+      text: 'Updates them one after another, in this order: ' + u.names.join(', ') + '.' + (u.self ? ' Pi-Manager is always last, so everything else is finished first.' : '') +
+        ' If one of them fails, the rest are left as they are.' +
+        (pk.length ? '\nPackages come from your OS\u2019s package servers with apt (your settings in /etc are kept). Ventoy, SD Imager and ISOImager are only used if they match the checksums published for them, as with their own Update buttons.' : '') +
+        (pk.indexOf('lighttpd') >= 0 || pk.indexOf('lighttpd-mod-openssl') >= 0 ? '\n' + W('lighttpd restarts as part of its update, so this page and your other sites blink for a moment.') : '') +
+        (pk.indexOf('python3') >= 0 && !u.self ? '\n' + W('Pi-Manager keeps using the Python it started with until it restarts') + ' (sudo systemctl restart pi-manager pi-manager-admin).' : '') +
+        (u.self ? '\n' + W('\u26a0 When Pi-Manager updates, the site restarts, so this page stops answering for a minute or so. Open terminal tabs close') + ' (anything in tmux keeps running). ' +
+          W('When it\u2019s done, press OK to sign out, then sign in again on the new version. Other devices are signed out too.') : '') }).then(function (ok) {
+      if (ok) verStart('versions/update', { pkgs: pk, ventoy: u.ventoy || null, sdimager: u.sdimager || null, isoimager: u.isoimager || null, self: u.self || null }, 'Updating');
+    });
+  }
   function verMissPaint() {
+    verUpPaint();
     var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(), n = m.length + (sd ? 1 : 0) + (iso ? 1 : 0);
     var s = VER.data && VER.data.sizes, vt = s && s.ventoy, on = (n > 0 || !!vt) && !verBusy();
     $('verMissing').hidden = !on;
@@ -3532,7 +3570,7 @@
     return String(x || '').replace(/^\d+:/, '').replace(/-[^-]*$/, '').replace(/[+~].*$/, '') || x;
   }
   function verPaint() {
-    var d = VER.data, list = $('verList'), foot = $('verFoot'), ups = [];
+    var d = VER.data, list = $('verList'), foot = $('verFoot');
     $('verKv').hidden = true; list.hidden = false; list.textContent = ''; foot.hidden = false; foot.textContent = '';
     ['What', 'Installed', 'Latest'].forEach(function (h) { list.appendChild(el('div', { cls: 'vh', text: h })); });
     function row(name, role, inst, st, key) {
@@ -3576,7 +3614,7 @@
     (d.packages || []).forEach(function (p) {
       var st;
       if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' + verSizeTxt('apt:' + p.pkg, true) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
-      else if (p.candidate && p.candidate !== p.installed) { ups.push(p.pkg); st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
+      else if (p.candidate && p.candidate !== p.installed) { st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
       else st = status('ok', '\u2713 Up to date');
       row(p.label, p.role + (p.label !== p.pkg ? '\npackage ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
     });
@@ -3586,7 +3624,6 @@
     if (VER.job && VER.job.state === 'running' && VER.job.kind === 'refresh') foot.appendChild(el('span', { cls: 'ver-run', text: verStepText(VER.job) }));
     if (!busy) {
       var rf = el('button', { type: 'button', cls: 'btn small', text: 'Refresh package lists' }); rf.addEventListener('click', verRefresh); foot.appendChild(rf);
-      if (ups.length > 1) foot.appendChild(upBtn('Update all ' + ups.length, function () { verApt(ups); }));
     }
     verMissPaint();
   }
@@ -3664,13 +3701,14 @@
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
   async function verPoll(j) {                        // its progress, result and apt's output show in Notifications
     VER.polling = true; clearTimeout(VER.back);
-    if (j.kind === 'self') S.selfUpd = true;       // from now on the new version's sign-out mustn't show the sign-in page first
+    var selfish = j.kind === 'self' || (j.items || []).indexOf('self') >= 0;   // Pi-Manager itself (alone, or last in Update all)
+    if (j.kind === 'self') S.selfUpd = true;       // from now on the new version's sign-out mustn't show the sign-in page first (Update all: once it gets to Pi-Manager)
     var misses = 0;
     actOne('ver', j);
     for (;;) {
       await sleep(1500);
       var d = await api('versions/job').catch(function () { return null; });
-      if (j.kind === 'self' && (!d || d.status >= 500 || d.status === 0 || (d.status === 200 && (!d.job || d.job.id !== j.id)))) {
+      if ((j.kind === 'self' || (selfish && j.item === 'self')) && (!d || d.status >= 500 || d.status === 0 || (d.status === 200 && (!d.job || d.job.id !== j.id)))) {
         VER.polling = false; verSelfWait(j, 'gone'); return;   // setup took over and restarted it
       }
       if (!d || d.status >= 500 || d.status === 0) { if (++misses > 80) { flash('error', 'Lost contact with the Pi. The update may still finish; check again later.'); break; } continue; }
@@ -3678,17 +3716,18 @@
       if (d.status === 401) break;
       if (!d.job || d.job.id !== j.id) { flash('error', 'The Pi lost track of this update (did it restart?). Check again to see where things stand.'); break; }
       j = d.job; actOne('ver', j);
+      if (selfish && j.item === 'self') S.selfUpd = true;
       if (j.state === 'running') continue;
-      if (j.state === 'done' && j.kind === 'self') { VER.polling = false; verSelfWait(j, 'done'); return; }
+      if (j.state === 'done' && selfish) { VER.polling = false; verSelfWait(j, 'done'); return; }
       if (j.state === 'done') {
         flash('ok', j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Installed.' : 'Updated.');
-        if (j.kind === 'install' || j.kind === 'sdimager') sdLoad();
-        if (j.kind === 'install' || j.kind === 'isoimager') isoLoad();
+        if (j.kind === 'install' || j.kind === 'sdimager' || (j.kind === 'all' && (j.items || []).indexOf('sdimager') >= 0)) sdLoad();
+        if (j.kind === 'install' || j.kind === 'isoimager' || (j.kind === 'all' && (j.items || []).indexOf('isoimager') >= 0)) isoLoad();
       } else flash('error', j.error || 'The update failed.');
       break;
     }
     VER.polling = false;
-    if (j.kind === 'self') S.selfUpd = false;
+    if (selfish) S.selfUpd = false;
     if (VER.view === 'list') await verCheck();   // shows the new state, then goes back to the short view 15 s later
     else if (VER.view === 'info') { await verFetch(); verPaint(); VER.sig = ''; }
     else {
@@ -4745,7 +4784,7 @@
       : (j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Install ' : 'Update ') + verPkgs(j);
   }
   // The GitHub tools go by their own names here; apt packages keep their package names.
-  function verPkgs(j) { return (j.pkgs || []).map(function (p) { return p === 'isoimager' ? 'ISOImager' : p === 'sdimager' ? 'SD Imager' : p; }).join(', '); }
+  function verPkgs(j) { return (j.pkgs || []).map(function (p) { return { isoimager: 'ISOImager', sdimager: 'SD Imager', ventoy: 'Ventoy', 'pi-manager': 'Pi-Manager' }[p] || p; }).join(', '); }
   function actOne(src, j) {
     if (!j || !j.id) return null;
     var m = ACT_ONE[src], o = m[j.id], run = j.state === 'running';
