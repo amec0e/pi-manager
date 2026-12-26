@@ -4,6 +4,25 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.2 (a copy of the Pi's card can no longer take over its boot files)
+
+- A copy of the Pi's card (an SD card in a USB reader, say) has the same partition IDs as the card. If it's plugged in
+  when the Pi starts, Raspberry Pi OS's fstab can mount the boot files (/boot/firmware) from the copy instead of the
+  card, and kernel and firmware updates then go to the copy. Pi-Manager now checks every time it starts (so at every
+  boot): when the boot files come from another drive than the one the Pi runs from, and that drive has the matching
+  partition, it mounts them from there again, with the same options. It holds dpkg's locks meanwhile, so no update
+  can be writing there, and leaves everything as it was if the folder is in use (it tries again for a few minutes)
+  or the mount fails. If files on the copy's boot partition are newer than the card's, it says which and how to
+  install them on the card. The copy's IDs are left as they are. `"boot_guard": false` in config.json turns this
+  off.
+- When the boot files do come from a copy, Notifications says so, with **Fix it**, and the copy's card on the
+  Storage page has a button that does the same (admin). Nothing on that drive can be changed or written meanwhile
+  (Partition Manager, SD Imager, ISOImager and Ventoy all refuse it).
+- Fixed: that drive was shown as a "system drive". Only the drive holding / is the system drive now. The copy says
+  plainly that the Pi runs from the SD card but has mounted its boot files from it, and Partition Manager names it
+  "(boot files mounted from it)". A copy that isn't mounted gets a one-line note to unplug it before restarting the
+  Pi, and SD Imager's drive list marks it as a copy.
+
 ## 2.27.1 (a copy of the Pi's card is no longer taken for the Pi's own drive, and network hiccups are retried)
 
 - Fixed: a drive holding a copy of the Pi's system (an SD card in a USB reader, say) could be shown everywhere as the

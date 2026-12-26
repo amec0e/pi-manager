@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.1"
+VERSION = "2.27.2"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -339,6 +339,7 @@ ACT_VERB = {
     "upload/cancel": "Cancelled an upload", "zip/start": "Compressed", "zip/cancel": "Cancelled a compress or extract",
     "unzip/start": "Extracted", "procs/signal": "Sent a signal to a process", "services/action": "Service",
     "storage/mount": "Mounted", "storage/unmount": "Unmounted", "storage/eject": "Ejected",
+    "storage/bootfix": "Mounted the boot files from the drive the Pi runs from",
     "disk/table": "New partition table on", "disk/create": "New partition on", "disk/delete": "Deleted a partition on",
     "disk/format": "Formatted a partition on", "disk/flag": "Changed a partition flag on", "disk/resize": "Resized a partition on",
     "disk/apply": "Applied partition changes to", "image/cancel": "Stopped writing an image",
@@ -4213,6 +4214,7 @@ def _by_tag(tag, val):
 
 
 PROT_CFG = "it is listed in protected_drives in config.json"
+PROT_BOOTFILES = "the Pi's boot files (%s) are mounted from it right now"
 
 
 def swap_devs():
@@ -4255,7 +4257,7 @@ def protected_disks():
             prot.setdefault(d, why)
     ms = mounts()
     mounted = {kn for kn, mp, fst, src in ms if kn}
-    for kn, mp, fst, src in ms:          # (a drive with only /boot/firmware on it is "used by the system", below)
+    for kn, mp, fst, src in ms:
         if mp == "/":
             mark(kn, "the Pi starts from this drive")
     # The kernel's root= only when / isn't on a drive that can be seen (an overlay, say): what's really mounted is
@@ -4275,6 +4277,11 @@ def protected_disks():
                 kns = [k for k in kns if k in mounted] or kns
             for kn in kns:
                 mark(kn, "the Pi starts from this drive")
+    # /boot/firmware from another drive than /: a copy of the card (the same partition IDs) that the system's fstab
+    # mounted instead of the card's own. Its mounted partition stays untouched, but it isn't the drive the Pi runs from.
+    for kn, mp, fst, src in ms:
+        if kn and mp in BOOT_MPS:
+            mark(kn, PROT_BOOTFILES % mp)
     for kn, mp, fst, src in ms:
         if kn and not mp.startswith(USER_AREAS):
             mark(kn, "the system uses it (mounted at %s)" % mp)
@@ -4283,6 +4290,200 @@ def protected_disks():
         if dev.startswith("/dev/"):
             mark(os.path.basename(os.path.realpath(dev)), "it holds active swap")
     return prot
+
+
+# -- The Pi's boot files mounted from a copy of the drive it runs from. A copy of the card (an SD card in a USB reader,
+#    say) has the same partition IDs, and Raspberry Pi OS's fstab mounts /boot/firmware by its ID: if the copy is
+#    plugged in when the Pi starts, it can win, and kernel and firmware updates then go to the copy. The admin helper
+#    checks when it starts (After=local-fs.target, so at every boot) and mounts them from the drive the Pi runs from
+#    again; the Storage page offers the same as a button. "boot_guard": false in config.json turns the check off.
+BOOT_MPS = ("/boot", "/boot/firmware", "/boot/efi")
+boot_guard_note = {}                     # what the check at start found and did (admin helper)
+
+
+def _part_info(kn):
+    def walk(ds):
+        for d in ds:
+            if (d.get("kname") or d.get("name")) == kn:
+                return d
+            r = walk(d.get("children") or [])
+            if r:
+                return r
+        return None
+    try:
+        return walk(_lsblk()) or {}
+    except (Fail, OSError, subprocess.SubprocessError):
+        return {}
+
+
+def boot_from_copy():
+    """-> [{"mp", "fstype", "now", "to"}]: boot mounts that come from another drive than /, where the drive with /
+    has a partition with the same PARTUUID (not mounted anywhere): "now" is the copy's partition, "to" the twin."""
+    ms = mounts()
+    root = next((kn for kn, mp, fst, src in ms if mp == "/" and kn), "")
+    rdisks = parent_disks(root) if root else set()
+    out = []
+    if not rdisks:
+        return out
+    used = {kn for kn, mp, fst, src in ms if kn}
+    for kn, mp, fst, src in ms:
+        if not kn or mp not in BOOT_MPS or parent_disks(kn) & rdisks:
+            continue
+        pu = str(_part_info(kn).get("partuuid") or "")
+        if not pu:
+            continue
+        twins = [k for k in _tag_all("partuuid", pu) if k != kn and parent_disks(k) & rdisks]
+        if len(twins) == 1 and twins[0] not in used:
+            out.append({"mp": mp, "fstype": fst, "now": kn, "to": twins[0]})
+    return out
+
+
+class _dpkg_hold:
+    """Hold dpkg's locks (as apt does) while the boot files move, so no package can be installing kernel or firmware
+    files meanwhile. Busy: Fail 409."""
+    LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock")
+
+    def __enter__(self):
+        self.fds = []
+        for f in self.LOCKS:
+            if not os.path.exists(f):
+                continue
+            fd = os.open(f, os.O_RDWR)
+            self.fds.append(fd)
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.__exit__()
+                raise Fail(409, "Packages are being installed or updated right now (they may be writing the boot files), "
+                                "so nothing was moved. Try again when that's finished.")
+        return self
+
+    def __exit__(self, *a):
+        for fd in self.fds:
+            try:
+                os.close(fd)                 # (closing drops the lock)
+            except OSError:
+                pass
+        self.fds = []
+
+
+def _mount_opts(mp):
+    """The options a mount has now (its own and its file system's), to mount the other partition the same way."""
+    for line in _sys("/proc/self/mountinfo").splitlines():
+        a = line.split(" - ")
+        if len(a) != 2:
+            continue
+        l, r = a[0].split(), a[1].split()
+        if len(l) >= 6 and len(r) >= 3 and _unesc(l[4]) == mp:
+            opts = l[5].split(",")
+            opts += [o for o in r[2].split(",") if o not in opts and o not in ("rw", "ro")]
+            return ",".join(o for o in opts if re.match(r"^[A-Za-z0-9_=.-]+$", o)) or "defaults"
+    return "defaults"
+
+
+def _boot_newer(b):
+    """Files on the copy's boot partition newer than (or missing from) the ones now mounted: what the Pi may have
+    installed onto the copy since it started. Read with the copy mounted read-only for a moment. -> [names] or None"""
+    tmp = None
+    try:
+        tmp = tempfile.mkdtemp(prefix="bootcopy-", dir="/run" if os.path.isdir("/run") else None)
+        code, out = run_root(["mount", "-t", b["fstype"], "-o", "ro", "/dev/" + b["now"], tmp], ok=None, timeout=60)
+        if code:
+            return None
+        try:
+            newer = []
+            for root, dirs, files in os.walk(tmp):
+                for f in files:
+                    src = os.path.join(root, f)
+                    rel = os.path.relpath(src, tmp)
+                    dst = os.path.join(b["mp"], rel)
+                    try:
+                        st = os.lstat(src)
+                        dt = os.lstat(dst) if os.path.lexists(dst) else None
+                    except OSError:
+                        continue
+                    if dt is None or (st.st_mtime > dt.st_mtime + 2 and (st.st_size != dt.st_size or _file_differs(src, dst))):
+                        newer.append(rel)
+            return sorted(newer)
+        finally:
+            run_root(["umount", tmp], ok=None, timeout=60)
+    except (Fail, OSError):
+        return None
+    finally:
+        if tmp:
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
+
+
+def _file_differs(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(1 << 20), fb.read(1 << 20)
+                if x != y:
+                    return True
+                if not x:
+                    return False
+    except OSError:
+        return True
+
+
+def boot_move(b):
+    """Mount b["mp"] from the drive the Pi runs from (b["to"]) instead of the copy (b["now"]): with dpkg's locks
+    held, unmount it (refused while anything has a file open there) and mount the twin with the same options; if
+    that fails, mount the copy again. -> what happened, in words"""
+    if upd_job.get("state") == "running":
+        raise Fail(409, "An update is running, so the boot files weren't moved. Try again when it's finished.")
+    with _dpkg_hold():
+        opts = _mount_opts(b["mp"])
+        run_root(["sync"], ok=None, timeout=120)
+        code, out = run_root(["umount", b["mp"]], ok=None, timeout=60)
+        if code:
+            raise Fail(409, "%s is in use right now (%s), so it was left as it is. Try again in a minute."
+                       % (b["mp"], (out.strip().splitlines() or ["busy"])[-1][:200]))
+        code, out = run_root(["mount", "-t", b["fstype"], "-o", opts, "/dev/" + b["to"], b["mp"]], ok=None, timeout=60)
+        if code:
+            c2, o2 = run_root(["mount", "-t", b["fstype"], "-o", opts, "/dev/" + b["now"], b["mp"]], ok=None, timeout=60)
+            raise Fail(500, "Couldn't mount %s from /dev/%s (%s), so %s" % (
+                b["mp"], b["to"], (out.strip().splitlines() or ["mount failed"])[0].strip()[:200],
+                "it's mounted from the copy again." if not c2 else "it isn't mounted now: restart the Pi with the copy unplugged."))
+    log("admin: %s moved from /dev/%s (a copy) to /dev/%s, on the drive the Pi runs from" % (b["mp"], b["now"], b["to"]))
+    msg = "The Pi's boot files (%s) are mounted from /dev/%s again, on the drive it runs from, instead of /dev/%s on the copy." % (
+        b["mp"], b["to"], b["now"])
+    newer = _boot_newer(b)
+    if newer:
+        msg += (" %d file%s on the copy's boot partition %s newer (%s), so the Pi may have installed kernel or firmware updates "
+                "onto the copy since it started. To put them on this drive too: sudo apt install --reinstall raspi-firmware "
+                "linux-image-$(uname -r)" % (len(newer), "" if len(newer) == 1 else "s", "is" if len(newer) == 1 else "are",
+                                             ", ".join(newer[:3]) + (", \u2026" if len(newer) > 3 else "")))
+    return msg
+
+
+def boot_guard():
+    """At start (admin helper): if the boot files come from a copy, mount them from the drive the Pi runs from. Tries
+    for a few minutes when packages are busy or the folder is in use."""
+    if CFG.get("boot_guard") is False:
+        return
+    time.sleep(3)
+    for n in range(10):
+        try:
+            found = boot_from_copy()
+        except Exception as e:  # noqa
+            log("boot check failed:", e)
+            return
+        if not found:
+            return
+        try:
+            for b in found:
+                boot_guard_note.update(t=time.time(), ok=True, msg=boot_move(b))
+            return
+        except Fail as e:
+            boot_guard_note.update(t=time.time(), ok=False, msg="The Pi's boot files are mounted from a copy of the drive it "
+                                                                 "runs from, and moving them back didn't work yet: " + e.msg)
+            log("boot check:", e.msg)
+        time.sleep(30)
 
 
 def _kind(d):
@@ -4538,6 +4739,10 @@ def disks():
         disk["model"] = (" ".join(x for x in ((d.get("vendor") or "").strip(), (d.get("model") or "").strip()) if x)
                          or {"sd": "SD card", "image": "Image file", "nvme": "NVMe drive"}.get(disk["kind"], "Drive"))
         disk["protect"] = prot.get(n)
+        m = re.match(r"the Pi's boot files \((\S+)\)", disk["protect"] or "")
+        disk["bootMount"] = m.group(1) if m else None
+        if disk["bootMount"]:
+            disk["sysEdit"] = False          # no changes at all while the Pi's boot files come from it
         disk["sysEdit"] = bool(disk["protect"]) and disk["protect"] != PROT_CFG     # can be opened with the extra unlock
         disk["fp"] = fingerprint(disk)
         disk["mounts"] = mnt.get(n, [])
@@ -8040,6 +8245,7 @@ class H(BaseHTTPRequestHandler):
                   "zip/start": self.api_zip_start, "move": self.api_move, "unzip/start": self.api_unzip_start, "unzip/info": self.api_unzip_info, "zip/cancel": self.api_zip_cancel, "zip/dismiss": self.api_zip_dismiss, "procs/signal": self.api_signal,
                   "services/action": self.api_service_action, "storage/mount": self.api_storage_mount,
                   "storage/unmount": self.api_storage_unmount, "storage/eject": self.api_storage_eject,
+                  "storage/bootfix": self.api_storage_bootfix,
                   "disk/table": self.api_disk_table, "disk/create": self.api_disk_create, "disk/delete": self.api_disk_delete,
                   "disk/format": self.api_disk_format, "disk/flag": self.api_disk_flag, "disk/resize": self.api_disk_resize, "disk/apply": self.api_disk_apply,
                   "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
@@ -8249,7 +8455,16 @@ class H(BaseHTTPRequestHandler):
     # -- storage
     def api_storage(self):
         return self._json(200, {"disks": disks(), "tools": fs_tools(), "fsNames": FS_NAMES, "labelMax": LABEL_MAX,
-                                "flags": FLAGS, "root": ADMIN, "busy": dict(disk_busy)})
+                                "flags": FLAGS, "root": ADMIN, "busy": dict(disk_busy), "bootCopy": boot_from_copy(),
+                                "bootGuard": dict(boot_guard_note) or None})
+
+    def api_storage_bootfix(self, d):
+        found = boot_from_copy()
+        if not found:
+            return self._json(200, {"ok": True, "already": True, "msg": "The Pi's boot files already come from the drive it runs from."})
+        msgs = [boot_move(b) for b in found]
+        boot_guard_note.clear()
+        return self._json(200, {"ok": True, "msg": " ".join(msgs)})
 
     def _part_of(self, disk, d):
         try:
@@ -9953,6 +10168,7 @@ if __name__ == "__main__":
         if uid > 0:
             os.chown(path, uid, -1)            # 0600, owned by the service user: nobody else can connect
         log("version", VERSION, "admin helper ready on", path, "(nothing is unlocked)")
+        threading.Thread(target=boot_guard, name="boot-guard", daemon=True).start()
         srv.serve_forever()
     load_sessions()
     if not os.path.exists(FLOG_FILE):

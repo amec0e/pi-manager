@@ -1,4 +1,4 @@
-# Pi-Manager v2.27.1
+# Pi-Manager v2.27.2
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -177,6 +177,11 @@ These can erase data for good. Back up first.
   in use needs the admin password for that one change; partitions the running system uses can never be changed.
   You can also lock any drive for good with `"protected_drives": ["sda"]` in `conf/config.json`
   (then `sudo systemctl restart pi-manager-admin`).
+* **A copy of the Pi's card** (an SD card in a USB reader, say) has the same partition IDs as the card. If it's
+  plugged in when the Pi starts, Raspberry Pi OS can mount its boot files (`/boot/firmware`) from the copy, and
+  kernel updates then go there. Pi-Manager checks every time it starts and mounts them from the card again (the
+  Storage page has a button for it too); `"boot_guard": false` in `conf/config.json` turns that off. A drive the
+  boot files are mounted from can't be changed or written until then. Unplug copies before restarting the Pi.
 * **Partition Manager**: a new partition table, delete and format erase data. Nothing happens until **Apply**, and
   you type the drive's name to confirm. Don't unplug the drive while it runs.
 * **SD Imager → Restore**, **ISOImager → Write** and **Ventoy → Install** erase the whole card or stick. Stopping

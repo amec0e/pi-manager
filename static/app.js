@@ -1221,6 +1221,7 @@
     var d = await api('storage');
     if (d.status !== 200) { if (d.status !== 401) $('stSum').textContent = d.error || 'Couldn\u2019t list the drives.'; return null; }
     DV.data = d;
+    bootNotes();
     return d;
   }
   async function driveShow(v) {
@@ -1295,8 +1296,13 @@
       }
       head.appendChild(acts);
       card.appendChild(head);
-      if (k.protect) card.appendChild(el('p', { cls: 'disk-why', text: 'Can\u2019t be changed here: ' + k.protect + '.' }));
-      if (k.copyOf) card.appendChild(el('p', { cls: 'disk-why', text: copyNote(k) }));
+      if (k.protect && !k.bootMount) card.appendChild(el('p', { cls: 'disk-why', text: 'Can\u2019t be changed here: ' + k.protect + '.' }));
+      if (k.copyOf || k.bootMount) card.appendChild(el('p', { cls: 'disk-why' + (k.bootMount ? ' warn' : ''), text: copyNote(k, k.bootMount && bootFixable()) }));
+      if (k.bootMount && bootFixable()) {
+        var fb = el('button', { type: 'button', cls: 'btn small primary disk-fix', text: 'Mount the boot files from ' + bootName(k) });
+        fb.addEventListener('click', function () { bootFix(fb); });
+        card.appendChild(fb);
+      }
       card.appendChild(diskFree(k));
       card.appendChild(diskBar(k, false));
       var tb = el('table', { cls: 'ptable2' }), body = el('tbody');
@@ -1473,10 +1479,40 @@
     return v;
   }
   function pmNextN(v) { var n = 1; while (v.parts.some(function (p) { return p.partn === n; })) n++; return n; }
-  function copyNote(k) {                             // a copy of the drive the Pi starts from: just so it's known
-    var b = diskByName(k.copyOf), nm = b ? (b.kind === 'sd' ? 'the SD card' : b.model) + ' (' + b.path + ')' : k.copyOf;
-    return 'This drive has the same partition IDs as ' + nm + ', the drive the Pi starts from (one is a copy of the other). ' +
-      'If both are plugged in when the Pi starts, it may start from this one: unplug it first.';
+  function bootName(k) {                             // the drive the Pi runs from, in words
+    var b = k.copyOf ? diskByName(k.copyOf) : DV.data && DV.data.disks.filter(function (x) { return /starts from/.test(x.protect || ''); })[0];
+    return b ? (b.kind === 'sd' ? 'the SD card' : b.model) + ' (' + b.path + ')' : 'the drive it started from';
+  }
+  function bootFixable() { return !!(DV.data && DV.data.bootCopy && DV.data.bootCopy.length); }
+  async function bootFix(btn) {                      // the boot files from the drive the Pi runs from again (as at every start)
+    if (!(await needAdmin('Moving the boot files'))) return;
+    if (btn) { btn.disabled = true; btn.textContent = 'Moving the boot files\u2026'; }
+    var d = await api('storage/bootfix', {}, { timeout: 180000 });
+    if (d.status === 200) flash('ok', d.msg || 'Done.'); else if (d.status !== 401) errorFlash(d);
+    await driveLoad(); driveRender();
+  }
+  var bootSeen = {};
+  function bootNotes() {                             // once a session: the boot files came from a copy (moved at start, or still)
+    var g = DV.data && DV.data.bootGuard, c = DV.data && DV.data.bootCopy;
+    if (g && !bootSeen['g' + g.t]) { bootSeen['g' + g.t] = 1; flash(g.ok ? 'ok' : 'error', g.msg); }
+    if (c && !c.length && bootSeen.msg) {           // fixed (here, on another device, or a restart): the warning goes
+      ACT.rows.filter(function (x) { return x.kind === 'note' && x.msg === bootSeen.msg; }).forEach(actRemove);
+      Object.keys(bootSeen).forEach(function (x) { if (x === 'msg' || x.charAt(0) === 'c') delete bootSeen[x]; });
+    }
+    if (c && c.length && !(g && !g.ok) && !bootSeen['c' + c[0].now]) {
+      bootSeen['c' + c[0].now] = 1;
+      var b = el('button', { type: 'button', cls: 'btn small', text: 'Fix it' });
+      b.addEventListener('click', function () { bootFix(null); });
+      bootSeen.msg = 'The Pi\u2019s boot files (' + c[0].mp + ') are mounted from /dev/' + c[0].now + ', a copy of the drive it runs from, so kernel ' +
+        'updates would go to the copy. Fix it, or unplug the copy and restart the Pi.';
+      flash('error', bootSeen.msg, b);
+    }
+  }
+  function copyNote(k, btn) {                        // a copy of the drive the Pi runs from (the same partition IDs); btn: a fix button follows
+    if (k.bootMount) return 'The Pi runs from ' + bootName(k) + ', but it has mounted its boot files (' + k.bootMount + ') from this drive, a copy of it. ' +
+      'Kernel updates would go here. ' + (btn ? 'Move them back with the button below, or unplug' : bootFixable() ? 'Fix it on the Storage page, or unplug' : 'Unplug') +
+      ' this drive and restart the Pi.';
+    return 'A copy of ' + bootName(k) + ', with the same partition IDs. Unplug it before restarting the Pi.';
   }
   function pmLocked(k) { return !!(k && k.protect && !k.sysEdit); }
   function pmAdd(k, o) {
@@ -1489,7 +1525,7 @@
     sel.textContent = '';
     var first = null;
     disks.forEach(function (k) {
-      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.sysEdit ? '  (system drive)' : '  (protected: ' + k.protect + ')') : '') });
+      var o = el('option', { value: k.name, text: k.model + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + k.path + (k.protect ? (k.bootMount ? '  (boot files mounted from it)' : k.sysEdit ? '  (system drive)' : '  (protected: ' + k.protect + ')') : '') });
       if (k.protect && !k.sysEdit) o.disabled = true; else if (!first || (diskByName(first).protect && !k.protect)) first = k.name;
       sel.appendChild(o);
     });
@@ -1504,9 +1540,10 @@
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
     var v = pmSim(k), locked = pmLocked(k);
     $('ptSys').hidden = !k.protect;
-    $('ptCopy').hidden = !k.copyOf; $('ptCopy').textContent = k.copyOf ? copyNote(k) : '';
+    $('ptCopy').hidden = !k.copyOf || !!k.bootMount; $('ptCopy').textContent = $('ptCopy').hidden ? '' : copyNote(k);
     if (k.protect) {
-      $('ptSysTxt').textContent = 'This is a system drive (' + k.protect + '). You can line up changes to the partitions the running system isn\u2019t using; ' +
+      $('ptSysTxt').textContent = k.bootMount ? copyNote(k) + ' Until then, nothing on this drive can be changed.'
+        : 'This is a system drive (' + k.protect + '). You can line up changes to the partitions the running system isn\u2019t using; ' +
         'Apply asks for the admin password, for those changes only. Partitions it uses (marked In use) always stay locked.';
     }
     $('ptTable').hidden = locked || k.parts.some(function (p) { return p.inUse; });
@@ -1791,7 +1828,7 @@
       r.addEventListener('change', sdCheck);
       l.appendChild(r); l.appendChild(diskIcon(k.kind));
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') + (k.protect ? ' \u00b7 system drive: copied live, asks for the admin password' : '') }));
+      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') + (k.protect ? ' \u00b7 ' + (k.bootMount ? 'the Pi\u2019s boot files are mounted from it' : 'system drive') + ': copied live, asks for the admin password' : '') + (k.copyOf ? ' \u00b7 a copy of the drive the Pi runs from' : '') }));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No card found. Put the card in a USB reader and plug it in (the card the Pi starts from is never offered).' }));
