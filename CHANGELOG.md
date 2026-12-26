@@ -4,6 +4,43 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.0 (updates show each step as it happens, and how much space add-ons take)
+
+- Every update and install from the Versions card (Pi-Manager, Ventoy, SD Imager, ISOImager and apt packages, one
+  at a time or with **Install all**) shows the step it's on, live, both in Notifications and on that item's row in
+  the Versions card: checking, downloading, checking the checksums, installing, restarting, done or failed. A
+  download shows how much has arrived, with a percentage and a filling bar when the server says how big it is.
+  apt's own progress is shown as it goes: downloading file n of m, then unpacking and setting up each package, with
+  apt's percentage. **Install all** shows which item it's on, which are done and which are waiting their turn. The
+  same steps show when SD Imager or ISOImager is installed from its own page, and on another device or after a
+  reload.
+- Updating Pi-Manager itself follows the new setup's steps until it restarts Pi-Manager, then shows the restart
+  while the page waits for the new version, and ends on the usual "installed" message and sign-out. A setup that
+  stops before the restart now ends the update straight away with its exit code, instead of after a wait.
+- The Versions card shows roughly how much disk space each add-on that isn't installed would take: apt's own
+  figure for packages, counting what each one needs, and the script's size on GitHub for SD Imager and ISOImager
+  (Ventoy's size once set up is shown too). The bar under the list adds it all up (a package two add-ons share is
+  counted once), shows the free space next to it, and warns when it wouldn't fit. A size that can't be worked out
+  says so. The sizes are worked out on the Pi in the background and kept until packages change, and the
+  install pop-up shows the size too. The bar now also shows when only one add-on is missing (**Install all** only
+  appears when there are several).
+- ISOImager is installed and updated from amec0e/ISOImager, its repository's own name.
+- ISOImager → **Create** has a picker instead of a single folder box: browse like the Files page and tick files and
+  folders. A ticked folder takes everything in it (hidden files too); untick something inside it and the folder
+  shows as partly picked. Each square shows whether it's empty, the whole item or only some of it, and the picker
+  adds up how many files and how much space you've picked. The Pi checks every ticked path itself, with the same
+  rules as the Files page (nothing outside the managed folder, no symbolic links, at most 1000 ticked items), and
+  the ISO can't be saved inside what goes in it. One folder on its own works as before: its contents go at the top
+  of the ISO, so an unpacked installer still boots, or tick **Put the folder itself in the ISO** to keep it as a
+  folder. Several files and folders go at the top of the ISO under their own names; two ticked items with the same
+  name (upper and lower case count as the same, as on Windows) are flagged before anything starts. Several items,
+  or a folder kept as itself, need ISOImager 1.1.0 or later; with an older one the page says to update it from the
+  Versions card.
+- Fixed: **Install all** failed when it included SD Imager or ISOImager together with apt packages, because their
+  names were passed to apt as if they were packages.
+- The downloads for updating Pi-Manager, Ventoy, SD Imager and ISOImager may take up to 15 minutes on a slow
+  connection (it was 2 minutes, which a big Ventoy download could run past).
+
 ## 2.26.1 (coloured service status and log, Changelog next to Update)
 
 - Processes → Services → **Status and recent log** is coloured like a terminal: the state green when it's running,

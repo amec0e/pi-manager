@@ -1744,10 +1744,10 @@
     var d = await api('versions/sdimager', { source: 'github', version: SD.info && SD.info.latest });
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     $('sdInstBtn').disabled = true; $('sdInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
-    for (var i = 0; i < 40; i++) {
+    for (var i = 0; i < 300; i++) {
       await sleep(1000);
       var j = await api('versions/job').catch(function () { return null; });
-      if (j && j.status === 200 && j.job) actOne('ver', j.job);
+      if (j && j.status === 200 && j.job) { actOne('ver', j.job); if (j.job.state === 'running') $('sdInstBtn').textContent = verStepShort(j.job); }
       if (j && j.status === 200 && j.job && j.job.state !== 'running') {
         if (j.job.state === 'done') flash('ok', 'SD Imager is installed.'); else flash('error', j.job.error || 'Installing SD Imager failed.');
         break;
@@ -1902,7 +1902,7 @@
   var ISO_PAGES = {
     write: 'Writes an ISO to a USB stick or drive and reads it back to check it. Linux ISOs are copied as they are; Windows ISOs get a stick of their own (the big install file is split to fit FAT32) so they start on UEFI PCs.',
     verify: 'Checks an ISO against the SHA-256 its makers publish, or against their signature. Nothing is written.',
-    create: 'Makes an ISO from a folder. It can start a PC if the folder has the files to boot from (an unpacked installer, say).',
+    create: 'Makes an ISO from files and folders. It can start a PC if a single folder has the files to boot from (an unpacked installer, say).',
     backup: 'Copies a CD or DVD to an ISO file, with a USB disc drive plugged into the Pi. Scratched discs can be read in rescue mode.' };
   var ISO_OP = { write: 'Write', verify: 'Verify', create: 'Create', backup: 'Back up' };
   function cap(x) { return x[0].toUpperCase() + x.slice(1); }
@@ -1932,10 +1932,10 @@
     var d = await api('versions/isoimager', { source: 'github', version: ISO.info && ISO.info.latest });
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     $('isoInstBtn').disabled = true; $('isoInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
-    for (var i = 0; i < 40; i++) {
+    for (var i = 0; i < 300; i++) {
       await sleep(1000);
       var j = await api('versions/job').catch(function () { return null; });
-      if (j && j.status === 200 && j.job) actOne('ver', j.job);
+      if (j && j.status === 200 && j.job) { actOne('ver', j.job); if (j.job.state === 'running') $('isoInstBtn').textContent = verStepShort(j.job); }
       if (j && j.status === 200 && j.job && j.job.state !== 'running') {
         if (j.job.state === 'done') flash('ok', 'ISOImager is installed.'); else flash('error', j.job.error || 'Installing ISOImager failed.');
         break;
@@ -2033,11 +2033,126 @@
     });
     if (!ds.length) box.appendChild(el('div', { cls: 'muted', text: 'No CD/DVD drive found. Plug a USB disc drive into the Pi, then press Refresh.' }));
   }
+  // ---------------------------------------------------------------- ISOImager Create: the picker (since 2.27.0)
+  // Browse like the Files page and tick files and folders. IP.sel holds the ticked paths, each meaning the whole
+  // item; a folder shows filled when it (or a folder it's in) is ticked, partly filled when only some of what's in
+  // it is, and empty otherwise. Unticking something inside a ticked folder unticks the folder and ticks everything
+  // else on the way down to it. The Pi checks every path, and adds up the size, itself (isoimager/pick).
+  var IP = { path: null, sel: {}, lists: {}, sum: null, err: '', seq: 0, t: null };
+  function ipUnder(p, a) { return p === a || p.indexOf(a + '/') === 0; }
+  function ipState(rel, dir) {
+    var k;
+    for (k in IP.sel) if (ipUnder(rel, k)) return 'full';
+    if (dir) for (k in IP.sel) if (k.indexOf(rel + '/') === 0) return 'part';
+    return 'none';
+  }
+  function ipOk(e) { return e.type === 'dir' || e.type === 'file'; }
+  async function ipList(path) {                      // every entry, hidden ones too: a ticked folder takes them all
+    if (IP.lists[path]) return IP.lists[path];
+    var d = await api('list' + q(path) + '&hidden=1');
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return null; }
+    IP.lists[path] = d.entries; return d.entries;
+  }
+  function ipToward(cur, rel) { var seg = (cur ? rel.slice(cur.length + 1) : rel).split('/')[0]; return join(cur, seg); }
+  async function ipToggle(rel, dir) {
+    var st = ipState(rel, dir), k;
+    if (st === 'full' && IP.sel[rel]) delete IP.sel[rel];
+    else if (st === 'full') {                        // inside a ticked folder: that folder becomes partly filled
+      var anc = Object.keys(IP.sel).filter(function (x) { return ipUnder(rel, x); })[0], add = {}, cur = anc;
+      while (cur !== rel) {
+        var lst = await ipList(cur); if (!lst) return;
+        var next = ipToward(cur, rel);
+        lst.forEach(function (e) { var pth = join(cur, e.name); if (pth !== next && ipOk(e)) add[pth] = true; });
+        cur = next;
+      }
+      delete IP.sel[anc];
+      for (k in add) IP.sel[k] = true;
+    } else {                                         // empty or partly filled: the whole item
+      for (k in IP.sel) if (k.indexOf(rel + '/') === 0) delete IP.sel[k];
+      IP.sel[rel] = true;
+    }
+    if (Object.keys(IP.sel).length && !$('isoCrName').value.trim()) $('isoCrName').value = (base(rel) || 'files').replace(/\.[^.\/]*$/, '') + '.iso';
+    ipPaint(); ipSumLater();
+  }
+  async function ipOpen(path) {
+    var keep = IP.lists[path]; delete IP.lists[path];     // what's in it now, not when it was last opened
+    var lst = await ipList(path);
+    if (!lst) { if (keep) IP.lists[path] = keep; if (IP.path !== null) ipPaint(); return; }
+    IP.path = path; ipPaint();
+    $('isoPickList').scrollTop = 0;
+  }
+  function ipPaint() {
+    var path = IP.path, lst = IP.lists[path] || [], box = $('isoPickList'), hid = !$('showHidden').checked, nh = 0;
+    var crumbs = $('isoPickPath'); crumbs.textContent = '';
+    var a0 = el('a', { href: '#', text: S.whole ? '/' : 'Top' }); a0.addEventListener('click', function (ev) { ev.preventDefault(); ipOpen(''); }); crumbs.appendChild(a0);
+    var acc = '';
+    (path ? path.split('/') : []).forEach(function (seg, i) {
+      acc = join(acc, seg); var to = acc;
+      if (i || !S.whole) crumbs.appendChild(el('span', { text: '/' }));
+      var a = el('a', { href: '#', text: seg }); a.addEventListener('click', function (ev) { ev.preventDefault(); ipOpen(to); }); crumbs.appendChild(a);
+    });
+    $('isoPickUp').disabled = !path;
+    box.textContent = '';
+    lst.forEach(function (e) {
+      if (hid && e.name[0] === '.') { nh++; return; }
+      var rel = join(path, e.name), dir = e.type === 'dir', ok = ipOk(e), st = ok ? ipState(rel, dir) : 'none';
+      var cb = el('input', { type: 'checkbox', cls: 'ipick-cb' });
+      cb.checked = st === 'full'; cb.indeterminate = st === 'part'; cb.disabled = !ok;
+      cb.setAttribute('aria-label', (st === 'full' ? 'Untick ' : 'Tick ') + e.name + (st === 'part' ? ' (some of it is ticked)' : ''));
+      cb.addEventListener('click', function (ev) { ev.preventDefault(); ipToggle(rel, dir); });
+      var nm = dir ? el('button', { type: 'button', cls: 'nm', text: e.name + '/' }) : el('span', { cls: 'nm', text: e.name });
+      if (dir) nm.addEventListener('click', function () { ipOpen(rel); });
+      box.appendChild(el('div', { cls: 'ipick-row' + (ok ? '' : ' off'), role: 'listitem' }, [cb, icon(e), nm,
+        el('small', { text: e.type === 'link' ? 'link, not followed' : e.type === 'other' ? 'not a file' : dir ? (st === 'part' ? 'some of it' : '') : fmt(e.size || 0) })]));
+    });
+    if (!box.firstChild) box.appendChild(el('div', { cls: 'ipick-empty', text: nh ? 'Only hidden items here (turn on hidden files on the Files page to see them).' : 'This folder is empty.' }));
+    else if (nh) box.appendChild(el('div', { cls: 'ipick-empty', text: nh + ' hidden item' + (nh === 1 ? '' : 's') + ' (a ticked folder takes them too).' }));
+    ipSumPaint();
+  }
+  function ipSumLater() { clearTimeout(IP.t); IP.t = setTimeout(ipSum, 350); }
+  async function ipSum() {
+    var items = Object.keys(IP.sel), n = ++IP.seq;
+    if (!items.length) { IP.sum = null; IP.err = ''; ipSumPaint(); return; }
+    IP.sum = null; IP.err = ''; ipSumPaint(true);
+    var d = await api('isoimager/pick', { items: items, p: sdRel($('isoCrDir').value), name: $('isoCrName').value.trim() }, { timeout: 30000 });
+    if (n !== IP.seq) return;                        // ticked something else meanwhile
+    if (d.status === 200) IP.sum = d; else { IP.err = d.error || 'The Pi didn\u2019t answer.'; if (d.refresh) { IP.lists = {}; ipOpen(IP.path || ''); } }
+    ipSumPaint();
+  }
+  function ipReady() {
+    var s = IP.sum;
+    return !!(s && !IP.err && Object.keys(IP.sel).length && (s.folder || (ISO.info && ISO.info.multi && !s.clash)));
+  }
+  function ipSumPaint(busy) {
+    var box = $('isoPickSum'), n = Object.keys(IP.sel).length, s = IP.sum;
+    box.textContent = ''; box.className = '';
+    $('isoPickClear').hidden = !n;
+    if (!n) box.textContent = 'Nothing ticked yet.';
+    else if (IP.err) { box.className = 'err'; box.textContent = IP.err; }
+    else if (busy || !s) box.textContent = n + ' ticked. Adding up\u2026';
+    else {
+      var t = (s.items.length === 1 ? '1 item' : s.items.length + ' items') + ': ' + s.files + ' file' + (s.files === 1 ? '' : 's') +
+        (s.dirs ? ' in ' + s.dirs + ' folder' + (s.dirs === 1 ? '' : 's') : '') + ', ' + (s.capped ? 'over ' : 'about ') + fmt(s.bytes) + (s.capped ? ' (stopped counting)' : '') + '.';
+      if (s.unreadable) t += ' ' + s.unreadable + ' couldn\u2019t be read.';
+      var multi = !!(ISO.info && ISO.info.multi), whole = s.folder && multi && $('isoCrWhole').checked;
+      t += s.folder ? (whole ? ' The folder goes at the top of the ISO.' : ' What\u2019s inside it goes at the top of the ISO.') : ' Each goes at the top of the ISO under its own name.';
+      box.textContent = t;
+      if (!s.folder && !multi) box.appendChild(el('span', { cls: 'err', text: ' Your ISOImager takes one folder at a time: tick a single folder, or update ISOImager (Dashboard \u2192 Versions) to put several files and folders in one ISO.' }));
+      else if (!s.folder && s.clash) box.appendChild(el('span', { cls: 'err', text: ' Two ticked items are both called ' + s.clash + ', and only one can be at the top of the ISO: untick one of them.' }));
+    }
+    $('isoCrWholeL').hidden = !(n && s && !IP.err && s.folder && ISO.info && ISO.info.multi);
+    isoCheck();
+  }
+  $('isoPickUp').addEventListener('click', function () { if (IP.path) ipOpen(parent(IP.path)); });
+  $('isoPickClear').addEventListener('click', function () { IP.sel = {}; ipPaint(); ipSumLater(); });
+  $('isoCrWhole').addEventListener('change', function () { ipSumPaint(); });
+  $('showHidden').addEventListener('change', function () { if (IP.path !== null) ipPaint(); });
   function isoRender() {
     isoDiskList($('isoWrDisks'), 'isowrdisk', { write: true });
     isoDiskList($('isoVfDisks'), 'isovfdisk', { none: 'Don\u2019t compare with a stick' });
     isoDriveList();
     ['isoCrDir', 'isoBkDir'].forEach(function (id) { if (!$(id).value) $(id).value = show(S.home || ''); });
+    if (IP.path === null) { IP.path = ''; ipOpen(S.home || ''); }
     if (!$('isoBkName').value) $('isoBkName').value = 'disc-' + new Date().toISOString().slice(0, 10) + '.iso';
     isoCheck();
   }
@@ -2053,10 +2168,11 @@
     var off = !inst || run;
     $('isoWrGo').disabled = off || !isoDisk('isowrdisk') || !ISO_RE.test($('isoWrIso').value.trim());
     $('isoVfGo').disabled = off || !ISO_RE.test($('isoVfIso').value.trim());
-    $('isoCrGo').disabled = off || !sdRel($('isoCrSrc').value) || !ISO_RE.test($('isoCrName').value.trim());
+    $('isoCrGo').disabled = off || !ipReady() || !ISO_RE.test($('isoCrName').value.trim());
     $('isoBkGo').disabled = off || !isoDrive() || !ISO_RE.test($('isoBkName').value.trim());
   }
-  ['isoWrIso', 'isoVfIso', 'isoCrSrc', 'isoCrName', 'isoBkName', 'isoCrDir', 'isoBkDir'].forEach(function (id) { $(id).addEventListener('input', isoCheck); });
+  ['isoWrIso', 'isoVfIso', 'isoCrName', 'isoBkName', 'isoCrDir', 'isoBkDir'].forEach(function (id) { $(id).addEventListener('input', isoCheck); });
+  ['isoCrDir', 'isoCrName'].forEach(function (id) { $(id).addEventListener('change', ipSumLater); });
   var ISO_FILE_RE = /\.iso$/i, ANY_RE = /./;
   $('isoWrBrowse').addEventListener('click', function () { isoPick('isoWrIso', 'Choose the ISO to write', ISO_FILE_RE); });
   $('isoWrChkBrowse').addEventListener('click', function () { isoPick('isoWrChk', 'Choose the checksum file', ANY_RE); });
@@ -2065,13 +2181,11 @@
   $('isoVfChkBrowse').addEventListener('click', function () { isoPick('isoVfChk', 'Choose the checksum file', ANY_RE); });
   $('isoVfSigBrowse').addEventListener('click', function () { isoPick('isoVfSig', 'Choose the signature', ANY_RE); });
   $('isoVfKeyBrowse').addEventListener('click', function () { isoPick('isoVfKey', 'Choose the public key', ANY_RE); });
-  $('isoCrBrowse').addEventListener('click', function () { isoPick('isoCrSrc', 'Choose the folder to make an ISO from', null, true); });
   $('isoCrDirBrowse').addEventListener('click', function () { isoPick('isoCrDir', 'Choose where to save the ISO', null, true); });
   $('isoBkBrowse').addEventListener('click', function () { isoPick('isoBkDir', 'Choose where to save the ISO', null, true); });
   $('isoWrRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
   $('isoBkRefresh').addEventListener('click', function () { isoLoad().then(isoRender); });
   // a folder picked for Create suggests the ISO's name
-  $('isoCrSrc').addEventListener('change', function () { var b = base(sdRel($('isoCrSrc').value)); if (b && !$('isoCrName').value.trim()) { $('isoCrName').value = b + '.iso'; isoCheck(); } });
   // a checksum is hex; anything else is a file on the Pi
   function isoChk(id) { var v = $(id).value.trim(); return /^[0-9a-fA-F]{32,128}$/.test(v) ? v : v ? sdRel(v) : ''; }
   $('isoWrGo').addEventListener('click', async function () {
@@ -2094,8 +2208,8 @@
   });
   $('isoCrGo').addEventListener('click', async function () {
     if (!(await needAdmin('ISOImager'))) return;
-    isoStart({ op: 'create', src: sdRel($('isoCrSrc').value), p: sdRel($('isoCrDir').value), name: $('isoCrName').value.trim(), label: $('isoCrLabel').value.trim(),
-      boot: $('isoCrBoot').checked, overwrite: $('isoCrOver').checked });
+    isoStart({ op: 'create', items: Object.keys(IP.sel), p: sdRel($('isoCrDir').value), name: $('isoCrName').value.trim(), label: $('isoCrLabel').value.trim(),
+      boot: $('isoCrBoot').checked, overwrite: $('isoCrOver').checked, whole: !$('isoCrWholeL').hidden && $('isoCrWhole').checked });
   });
   $('isoBkGo').addEventListener('click', async function () {
     var x = isoDrive(); if (!x) return;
@@ -3032,10 +3146,12 @@
     var d = await api('versions/check' + (fresh ? '?fresh=1' : ''), undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
     d.stale = n !== verSeq;                       // a newer check was asked for while this one ran: its answer wins
     if (d.status === 200 && !d.stale) VER.data = d;
+    if (d.status === 200 && !(d.sizes && d.sizes.pending)) verSizeTries = 0;   // sizes known: a later change may ask again
     return d;
   }
-  async function verQuiet() {   // on load, and after an update: labels for the short view, no flash on failure
-    var d = await verFetch(); if (!d.stale) verKvPaint();
+  async function verQuiet() {   // on load, and after an update: labels for the short view (or the list, if it's open), no flash on failure
+    var d = await verFetch(); if (d.stale) return;
+    if (VER.view === 'kv' || !VER.data) { VER.sig = ''; verKvPaint(); } else verPaint();
   }
   async function verCheck() {
     var b = $('verCheck'); b.disabled = true; b.textContent = 'Checking\u2026';
@@ -3065,22 +3181,80 @@
     for (var i = 0; i < names.length; i++) for (var k = 0; k < ps.length; k++) if (ps[k].pkg === names[i] && ps[k].installed) return ps[k];
     return null;
   }
+  // An update or install running (from this card, the SD Imager or ISOImager page, or another device): no new ones
+  function verBusy() { return VER.polling || !!(VER.job && VER.job.state === 'running'); }
+  // Since 2.27.0 a job says which row it's on (item), its step and, when really known, a percentage. A row it covers
+  // shows that live instead of its buttons: the step it's on, waiting its turn (Install all), or done.
+  function verStepText(j) {
+    var t = j.phase || 'Working\u2026';
+    if (j.step === 'download' && j.done) t += ' ' + (j.total ? j.pct + '% (' + fmt(j.done) + ' of ' + fmt(j.total) + ')' : fmt(j.done) + ' so far');
+    else if (typeof j.pct === 'number') t += ' ' + j.pct + '%';
+    return t;
+  }
+  function verStepShort(j) {
+    return ({ check: 'Checking\u2026', download: 'Downloading\u2026', verify: 'Checking checksums\u2026', install: 'Installing\u2026' }[j.step] || 'Installing\u2026') +
+      (typeof j.pct === 'number' ? ' ' + j.pct + '%' : '');
+  }
+  function verJobFor(key) {           // key: self, ventoy, sdimager, isoimager or apt:<package>
+    var j = VER.job; if (!j || j.state !== 'running') return null;
+    var it = key.indexOf('apt:') === 0 ? 'apt' : key, items = j.items || [];
+    if (items.indexOf(it) < 0 || (it === 'apt' && (j.pkgs || []).indexOf(key.slice(4)) < 0)) return null;
+    if (j.item === it || (!j.item && items[0] === it)) return { run: true, text: verStepText(j), pct: j.pct };
+    if ((j.itemsDone || []).indexOf(it) >= 0) return { run: false, text: '\u2713 Done. Finishing the rest\u2026' };
+    return { run: false, text: 'Waiting its turn\u2026' };
+  }
+  function verJobEl(b, cls) {
+    return el(cls === 'ver-st' ? 'div' : 'span', { cls: cls + ' run' }, [el('span', { text: b.text }),
+      b.run && typeof b.pct === 'number' ? el('progress', { cls: 'ver-prog', max: 100, value: b.pct }) : null]);
+  }
+  // Sizes (since 2.27.0): what installing each missing add-on would take, from apt (dependencies included) or the
+  // script's size on GitHub; worked out on the Pi in the background, so the first answer can still be pending.
+  function verSize(key) {
+    var s = VER.data && VER.data.sizes; if (!s) return null;
+    if (key === 'ventoy') return s.ventoy;
+    if (key.indexOf('apt:') === 0) {
+      if (!s.apt) return s.pending ? { pending: true } : null;
+      if (s.apt.err) return { err: s.apt.err };
+      return s.apt.pkgs[key.slice(4)] || (s.pending ? { pending: true } : null);
+    }
+    var t = s.tools && s.tools[key];
+    return t ? (t.size ? { size: t.size } : { err: t.err }) : s.pending ? { pending: true } : null;
+  }
+  function verSizeTxt(key, long) {
+    var z = verSize(key); if (!z) return '';
+    if (z.pending) return ' \u00b7 working out its size\u2026';
+    if (!z.size) return ' \u00b7 size not known';
+    return ' \u00b7 about\u00a0' + fmt(z.size).replace(' ', '\u00a0') + (long ? (z.n > 1 ? ' with the ' + (z.n - 1) + ' package' + (z.n > 2 ? 's' : '') + ' it needs' : '') + (key === 'ventoy' ? ' once set up' : ' to install') : '');
+  }
+  var verSizeTries = 0;
+  function verSizesLater() {          // the Pi is still working the sizes out: ask again in a few seconds
+    if (VER.sizeT || verSizeTries > 20) return;
+    VER.sizeT = setTimeout(async function () {
+      VER.sizeT = null; verSizeTries++;
+      var d = await verFetch(); if (d.status !== 200 || d.stale) return;
+      if (VER.view === 'kv') { VER.sig = ''; verKvPaint(); } else verPaint();
+    }, 4000);
+  }
   function verUpBtn(label, fn) { var x = el('button', { type: 'button', cls: 'btn small primary', text: label }); x.addEventListener('click', fn); return x; }
   function verKvPaint() {
     var v = VER.v; if (!v) return;
-    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.sdimager, d && d.isoimager, d && d.self, VER.polling, VER.view]);
+    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.sdimager, d && d.isoimager, d && d.self, d && d.sizes, VER.polling, VER.view, VER.job]);
     if (sig === VER.sig) return;      // the dashboard repaints every 2 s: rebuild only when something changed
     VER.sig = sig;
     var dl = $('verKv');
     dl.textContent = '';
-    function row(name, text, st) {
+    if (d && d.sizes && d.sizes.pending) verSizesLater();
+    var busy = verBusy();
+    function row(name, text, st, key) {
       if (text === null || text === undefined || text === '') return;
+      var jb = key && verJobFor(key);
+      if (jb) st = verJobEl(jb, 'ver-tag');
       dl.appendChild(el('dt', { text: name }));
       dl.appendChild(el('dd', {}, [el('span', { text: String(text) }), st || null]));
     }
     function stOf(p, upd) {            // p: {installed, candidate, short}
       if (p.candidate && p.candidate !== p.installed)
-        return el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + p.short + ' available)' }), VER.polling ? null : verUpBtn('Update', upd)]);
+        return el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + p.short + ' available)' }), busy ? null : verUpBtn('Update', upd)]);
       return el('span', { cls: 'ver-tag ok', text: '(Up to date)' });
     }
     function aptSt(p) {   // a packaging-only update (same upstream version) shows apt's full version, so it doesn't read "8.5.0 available" next to 8.5.0
@@ -3092,23 +3266,23 @@
     var me = d && d.self;
     row('Pi-Manager', v.fileManager, !me || !me.latest ? null : me.newer
       ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + me.latest + ' available)' }), el('span', { cls: 'ver-btns' }, [
-        VER.polling ? null : verUpBtn('Update', function () { verSelf(me); }), verChangesBtn('self', 'Pi-Manager')])])
-      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
+        busy ? null : verUpBtn('Update', function () { verSelf(me); }), verChangesBtn('self', 'Pi-Manager')])])
+      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }), 'self');
     if (me && me.last && me.last.state === 'error') row('Last update', 'to ' + me.last.version + ' failed', el('span', { cls: 'ver-tag bad', text: '(setup stopped with code ' + me.last.rc + ')' }));
     var vtv = (vt && vt.installed) || v.ventoy;
-    row('Ventoy', vtv || (vt && !vt.supported ? 'Not available' : 'Not installed'), vtv ? vtSt : vt && vt.supported && !VER.polling ? verVtBtn() : null);
+    row('Ventoy', vtv || (vt && !vt.supported ? 'Not available' : 'Not installed' + verSizeTxt('ventoy')), vtv ? vtSt : vt && vt.supported && !busy ? verVtBtn() : null, 'ventoy');
     var sdi = d && d.sdimager, sdv = (sdi && sdi.installed) || v.sdimager;
     var sdt = sdTarget(sdi);
-    row('SD Imager', sdv || 'Not installed', !sdi ? null : !sdv ? (sdt && !VER.polling ? verSdBtn('Install') : null)
+    row('SD Imager', sdv || 'Not installed' + verSizeTxt('sdimager'), !sdi ? null : !sdv ? (sdt && !busy ? verSdBtn('Install') : null)
       : sdt ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + sdt.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
-        VER.polling ? null : verUpBtn('Update', verSdInstall), verChangesBtn('sdimager', 'SD Imager')])])
-      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
+        busy ? null : verUpBtn('Update', verSdInstall), verChangesBtn('sdimager', 'SD Imager')])])
+      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }), 'sdimager');
     var isi = d && d.isoimager, isv = (isi && isi.installed) || v.isoimager;
     var ist = sdTarget(isi);
-    row('ISOImager', isv || 'Not installed', !isi ? null : !isv ? (ist && !VER.polling ? verIsoBtn('Install') : null)
+    row('ISOImager', isv || 'Not installed' + verSizeTxt('isoimager'), !isi ? null : !isv ? (ist && !busy ? verIsoBtn('Install') : null)
       : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
-        VER.polling ? null : verUpBtn('Update', verIsoInstall), verChangesBtn('isoimager', 'ISOImager')])])
-      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
+        busy ? null : verUpBtn('Update', verIsoInstall), verChangesBtn('isoimager', 'ISOImager')])])
+      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }), 'isoimager');
     verMissPaint();
     if (!(d && d.packages)) {          // not checked yet, or no apt: what the file manager can see by itself
       row('lighttpd', v.lighttpd || 'not found');
@@ -3119,8 +3293,8 @@
     // lighttpd, 7-Zip and Python show the version they report themselves; the rest, apt's version without its packaging suffix
     var own = { lighttpd: v.lighttpd, python3: v.python, '7zip': v.sevenZip, 'p7zip-full': v.sevenZip };
     d.packages.forEach(function (p) {
-      if (!p.installed) { row(p.label, 'Not installed' + (p.optional ? ' (optional)' : ''), p.candidate && !VER.polling ? verInstBtn([p.pkg]) : null); return; }
-      row(p.label, own[p.pkg] && own[p.pkg] !== 'installed' ? own[p.pkg] : verShortVer(p.installed), aptSt(p));
+      if (!p.installed) { row(p.label, 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? verSizeTxt('apt:' + p.pkg) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null, 'apt:' + p.pkg); return; }
+      row(p.label, own[p.pkg] && own[p.pkg] !== 'installed' ? own[p.pkg] : verShortVer(p.installed), aptSt(p), 'apt:' + p.pkg);
     });
   }
   function verMissing() {           // add-ons apt can install that aren't there yet
@@ -3193,10 +3367,38 @@
       if (ok) verStart('versions/isoimager', { source: 'github', version: t.ver }, (i.installed ? 'Updating' : 'Installing') + ' ISOImager');
     });
   }
+  // What isn't installed, how much space installing it takes (about: apt's own figures, and the scripts' sizes on
+  // GitHub), and the free space, with a warning when it wouldn't fit. Install all only when there are several.
   function verMissPaint() {
-    var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(), n = m.length + (sd ? 1 : 0) + (iso ? 1 : 0), on = n > 1 && !VER.polling;
+    var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(), n = m.length + (sd ? 1 : 0) + (iso ? 1 : 0);
+    var s = VER.data && VER.data.sizes, vt = s && s.ventoy, on = (n > 0 || !!vt) && !verBusy();
     $('verMissing').hidden = !on;
-    if (on) $('verMissTxt').textContent = n + ' add-ons aren\u2019t installed: ' + (sd ? ['SD Imager'] : []).concat(iso ? ['ISOImager'] : [], m).join(', ') + '.';
+    $('verInstAll').hidden = n < 2;
+    if (!on) return;
+    var box = $('verMissTxt'), names = (sd ? ['SD Imager'] : []).concat(iso ? ['ISOImager'] : [], m);
+    box.textContent = '';
+    var t = n ? (n === 1 ? names[0] + ' isn\u2019t installed.' : n + ' add-ons aren\u2019t installed: ' + names.join(', ') + '.') : '';
+    if (s && n) {
+      var a = s.apt, inst = 0, dl = 0, unknown = [], pend = false;
+      m.forEach(function (p) { var z = verSize('apt:' + p); if (z && z.pending) pend = true; else if (!z || !z.size) unknown.push(p); });
+      if (a && a.all && m.length) { inst += a.all.size; dl += a.all.dl; }
+      [['sdimager', sd, 'SD Imager'], ['isoimager', iso, 'ISOImager']].forEach(function (x) {
+        if (!x[1]) return; var z = verSize(x[0]);
+        if (z && z.pending) pend = true; else if (z && z.size) inst += z.size; else unknown.push(x[2]);
+      });
+      if (pend) t += ' Working out how much space ' + (n === 1 ? 'it takes' : 'they take') + '\u2026';
+      else if (inst) {
+        t += ' ' + (n === 1 ? 'It takes' : 'Installing them all takes') + ' about ' + fmt(inst + dl) + (dl ? ' (' + fmt(inst) + ' installed, plus ' + fmt(dl) + ' of downloaded packages apt keeps in its cache)' : '') + '.';
+        if (unknown.length) t += ' That doesn\u2019t count ' + unknown.join(', ') + ', whose size isn\u2019t known.';
+      } else if (unknown.length) t += ' How much space ' + (n === 1 ? 'it takes' : 'they take') + ' isn\u2019t known' + (a && a.err ? ' (' + a.err + ')' : '') + '.';
+      if (typeof s.free === 'number') t += ' ' + fmt(s.free) + ' is free.';
+      box.appendChild(document.createTextNode(t));
+      if (!pend && typeof s.free === 'number' && inst + dl + (vt ? vt.size + vt.dl : 0) > s.free) box.appendChild(el('strong', { cls: 'ver-nospace', text: ' That\u2019s more than the free space, so it won\u2019t all fit.' }));
+      t = '';
+    }
+    if (vt) t += (n ? ' ' : '') + 'Ventoy isn\u2019t set up: it takes about ' + fmt(vt.size) + ' once set up (Drives \u2192 Ventoy).' + (!n && typeof s.free === 'number' ? ' ' + fmt(s.free) + ' is free.' : '');
+    if (t) box.appendChild(document.createTextNode(t));
+    if (!n && vt && typeof s.free === 'number' && vt.size + vt.dl > s.free) box.appendChild(el('strong', { cls: 'ver-nospace', text: ' That\u2019s more than the free space.' }));
   }
   $('verInstAll').addEventListener('click', function () { var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(); if (m.length || sd || iso) verInstall(m, sd, iso); });
   function verInstall(pkgs, sd, iso) {
@@ -3205,9 +3407,24 @@
       text: (pkgs.length ? 'Runs apt to install ' + pkgs.join(', ') + ' from your OS\u2019s package servers (signed, made for this OS).' : '') +
         (sd ? (pkgs.length ? ' ' : '') + 'Downloads SD Imager (sdimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') +
         (iso ? (pkgs.length || sd ? ' ' : '') + 'Downloads ISOImager (isoimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') + ' Nothing else is changed.' +
-        (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that on the Firewall page.' : '') }).then(function (ok) {
+        (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that on the Firewall page.' : '') + verInstSize(pkgs, sd, iso) }).then(function (ok) {
       if (ok) verStart('versions/install', { pkgs: pkgs, sdimager: !!sd, isoimager: !!iso }, 'Installing add-ons');
     });
+  }
+  function verInstSize(pkgs, sd, iso) {   // "It takes about ..." for the Install pop-up, when every part of it is known
+    var s = VER.data && VER.data.sizes, sum = 0, dl = 0, i, z;
+    if (!s) return '';
+    for (i = 0; i < pkgs.length; i++) { z = verSize('apt:' + pkgs[i]); if (!z || !z.size) return ''; }
+    if (pkgs.length === 1) { z = verSize('apt:' + pkgs[0]); sum += z.size; dl += z.dl || 0; }
+    else if (pkgs.length > 1) {                    // several: apt's total for all that's missing (shared packages once)
+      if (!(s.apt && s.apt.all) || verMissing().length !== pkgs.length) return '';
+      sum += s.apt.all.size; dl += s.apt.all.dl;
+    }
+    var tools = (sd ? ['sdimager'] : []).concat(iso ? ['isoimager'] : []);
+    for (i = 0; i < tools.length; i++) { z = verSize(tools[i]); if (!z || !z.size) return ''; sum += z.size; }
+    if (!sum) return '';
+    return '\nIt takes about ' + fmt(sum + dl) + (dl ? ' (' + fmt(sum) + ' installed, plus ' + fmt(dl) + ' of downloaded packages apt keeps)' : '') + '.' +
+      (typeof s.free === 'number' ? ' ' + fmt(s.free) + ' is free.' : '') + (typeof s.free === 'number' && sum + dl > s.free ? ' ' + W('That\u2019s more than the free space.') : '');
   }
   function verShortVer(x) {   // 1:2022.10.3-1.2ubuntu3.2 -> 2022.10.3 (epoch and Debian revision dropped)
     return String(x || '').replace(/^\d+:/, '').replace(/-[^-]*$/, '').replace(/[+~].*$/, '') || x;
@@ -3216,51 +3433,55 @@
     var d = VER.data, list = $('verList'), foot = $('verFoot'), ups = [];
     $('verKv').hidden = true; list.hidden = false; list.textContent = ''; foot.hidden = false; foot.textContent = '';
     ['What', 'Installed', 'Latest'].forEach(function (h) { list.appendChild(el('div', { cls: 'vh', text: h })); });
-    function row(name, role, inst, st) {
+    function row(name, role, inst, st, key) {
+      var jb = key && verJobFor(key);
+      if (jb) st = verJobEl(jb, 'ver-st');
       list.appendChild(el('div', {}, [el('b', { text: name }), role ? el('small', { text: role }) : null]));
       list.appendChild(el('div', { cls: 'vi mono', text: inst || '\u2014' }));
       list.appendChild(st);
     }
     function status(cls, text, btn) { return el('div', { cls: 'ver-st ' + cls }, [el('span', { text: text }), btn || null]); }
     var upBtn = verUpBtn;
-    var busy = VER.polling;
+    var busy = verBusy();
+    if (d.sizes && d.sizes.pending) verSizesLater();
     var me = d.self || {};
     var notes = verChangesBtn('self', 'Pi-Manager');
     var selfSt = me.newer ? status('up', me.latest + ' is out', busy ? notes : el('span', { cls: 'ver-btns' }, [upBtn('Update', function () { verSelf(me); }), notes]))
       : me.latest ? status('ok', '\u2713 Up to date') : status('', me.error || 'Not checked yet.');
     if (me.last && me.last.state === 'error') selfSt.appendChild(el('small', { cls: 'ver-fail', text: 'The last update, to ' + me.last.version + ', failed (setup stopped with code ' + me.last.rc + '). Pi-Manager ' + d.fileManager + ' is still running. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
-    row('Pi-Manager', 'this dashboard and file manager', d.fileManager, selfSt);
+    row('Pi-Manager', 'this dashboard and file manager', d.fileManager, selfSt, 'self');
     var v = d.ventoy;
     if (!v.supported && !v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', 'Not available on this system.'));
-    else if (!v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', v.latest ? 'Not installed (' + v.latest + ' is the newest). Add it on the Ventoy page.' : 'Not installed. Add it on the Ventoy page.', busy ? null : verVtBtn()));
-    else if (v.newer) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('up', v.latest + ' is out', busy ? null : upBtn('Update', function () { verVentoy(v.latest); })));
+    else if (!v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', (v.latest ? 'Not installed (' + v.latest + ' is the newest). Add it on the Ventoy page.' : 'Not installed. Add it on the Ventoy page.') + verSizeTxt('ventoy', true).replace(' \u00b7 a', ' A') , busy ? null : verVtBtn()));
+    else if (v.newer) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('up', v.latest + ' is out', busy ? null : upBtn('Update', function () { verVentoy(v.latest); })), 'ventoy');
     else if (v.latest) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('ok', '\u2713 Up to date'));
     else row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('', v.error || 'Couldn\u2019t check.'));
     var sdi = d.sdimager || {}, sdt = sdTarget(sdi), sdRole = 'back up, restore, shrink and verify Pi cards (sdimager)';
     var sdNotes = sdi.latest ? verChangesBtn('sdimager', 'SD Imager') : null;
     var sdSt;
-    if (!sdi.installed) sdSt = status('', sdt ? 'Not installed (' + sdt.ver + ' is on GitHub).' : 'Not installed.', sdt && !busy ? verSdBtn('Install') : null);
+    if (!sdi.installed) sdSt = status('', (sdt ? 'Not installed (' + sdt.ver + ' is on GitHub)' : 'Not installed') + verSizeTxt('sdimager', true) + '.', sdt && !busy ? verSdBtn('Install') : null);
     else if (sdt) sdSt = status('up', sdt.ver + ' is out', busy ? sdNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verSdInstall), sdNotes]));
     else sdSt = status('ok', '\u2713 Up to date');
     if (sdi.latestErr) sdSt.appendChild(el('small', { cls: 'ver-note muted', text: sdi.latestErr }));   // its repo has no VERSION yet, or GitHub didn't answer
-    row('SD Imager', sdRole, sdi.installed, sdSt);
+    row('SD Imager', sdRole, sdi.installed, sdSt, 'sdimager');
     var isi = d.isoimager || {}, ist = sdTarget(isi), isNotes = isi.latest ? verChangesBtn('isoimager', 'ISOImager') : null, isSt;
-    if (!isi.installed) isSt = status('', ist ? 'Not installed (' + ist.ver + ' is on GitHub).' : 'Not installed.', ist && !busy ? verIsoBtn('Install') : null);
+    if (!isi.installed) isSt = status('', (ist ? 'Not installed (' + ist.ver + ' is on GitHub)' : 'Not installed') + verSizeTxt('isoimager', true) + '.', ist && !busy ? verIsoBtn('Install') : null);
     else if (ist) isSt = status('up', ist.ver + ' is out', busy ? isNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verIsoInstall), isNotes]));
     else isSt = status('ok', '\u2713 Up to date');
     if (isi.latestErr) isSt.appendChild(el('small', { cls: 'ver-note muted', text: isi.latestErr }));   // its repo isn't public yet, or GitHub didn't answer
-    row('ISOImager', 'write, verify, create and back up ISO files (isoimager)', isi.installed, isSt);
+    row('ISOImager', 'write, verify, create and back up ISO files (isoimager)', isi.installed, isSt, 'isoimager');
     if (!d.packages) row('Packages', '', null, status('', 'apt isn\u2019t available here, so packages can\u2019t be checked.'));
     (d.packages || []).forEach(function (p) {
       var st;
-      if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
+      if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' + verSizeTxt('apt:' + p.pkg, true) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
       else if (p.candidate && p.candidate !== p.installed) { ups.push(p.pkg); st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
       else st = status('ok', '\u2713 Up to date');
-      row(p.label, p.role + (p.label !== p.pkg ? ' \u00b7 ' + p.pkg : ''), p.installed, st);
+      row(p.label, p.role + (p.label !== p.pkg ? ' \u00b7 ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
     });
     foot.appendChild(el('span', { text: 'Packages come from apt (signed, made for this OS). ' + (d.listsTime ? 'Package lists last refreshed ' + ago(d.listsTime) + '.' : 'The package lists haven\u2019t been refreshed yet.') +
       ' Zip and tar need no package: Pi-Manager does those itself.' }));
     foot.appendChild(el('span', { cls: 'sp' }));
+    if (VER.job && VER.job.state === 'running' && VER.job.kind === 'refresh') foot.appendChild(el('span', { cls: 'ver-run', text: verStepText(VER.job) }));
     if (!busy) {
       var rf = el('button', { type: 'button', cls: 'btn small', text: 'Refresh package lists' }); rf.addEventListener('click', verRefresh); foot.appendChild(rf);
       if (ups.length > 1) foot.appendChild(upBtn('Update all ' + ups.length, function () { verApt(ups); }));
@@ -3296,25 +3517,36 @@
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
     });
   }
-  async function verSelfWait(j) {     // setup restarts the service: wait for the new version to answer
-    var ver = j.version;
+  // Pi-Manager's own update: its setup restarts the service. The steps shown here are what the page sees: the old
+  // version stops answering (restarting), answers again still on the old version (setup still at work: its step, when
+  // the old helper can still say), then the new version answers (done). A setup that stops ends it with its error.
+  async function verSelfWait(j, why) {
+    var ver = j.version, was = j;
     S.selfUpd = true;
     VER.polling = true; VER.sig = '';
+    function step(ph, more) { j = Object.assign({}, was, { state: 'running', step: 'restart', item: 'self', pct: null, done: null, total: null, phase: ph }, more || {}); actOne('ver', j); }
+    step(why === 'gone' ? 'Pi-Manager is restarting. This page reconnects by itself\u2026' : 'Setup finished. Pi-Manager restarts now\u2026');
     flash('ok', 'Installing Pi-Manager ' + ver + '. The site is restarting\u2026');
-    var t0 = Date.now(), seen = false;
+    var t0 = Date.now(), seen = false, err = null;
     while (Date.now() - t0 < 600000) {
       await sleep(3000);
       var d = await api('state', undefined, { quiet: true, timeout: 5000 }).catch(function () { return null; });
       if (d && d.status === 200 && d.version === ver) { seen = true; break; }
-      if (d && d.status === 200 && Date.now() - t0 > 20000) {   // back up but still the old one: did setup fail?
+      if (!d || d.status !== 200) { step('Pi-Manager is restarting. This page reconnects by itself\u2026'); continue; }
+      var jb = await api('versions/job', undefined, { quiet: true, timeout: 5000 }).catch(function () { return null; });
+      var cur = jb && jb.status === 200 && jb.job && jb.job.id === was.id ? jb.job : null;
+      if (cur && cur.state === 'error') { err = cur.error; break; }
+      if (cur && cur.state === 'running') { was = cur; actOne('ver', cur); continue; }   // the old helper still follows setup
+      step('Pi-Manager answers again (still ' + (d.version || S.pageVer) + '). Waiting for ' + ver + '\u2026');
+      if (Date.now() - t0 > 20000) {               // back up but still the old one: did setup fail?
         var c = await api('versions/check', undefined, { quiet: true }).catch(function () { return null; });
         var last = c && c.status === 200 && c.self && c.self.last;
-        if (last && last.version === ver && last.state === 'error') break;
+        if (last && last.version === ver && last.state === 'error') { err = 'Pi-Manager ' + ver + '\u2019s setup stopped with code ' + last.rc + '.'; break; }
       }
     }
     VER.polling = false; VER.sig = '';
-    actOne('ver', Object.assign({}, j, { state: seen ? 'done' : 'error', ended: Date.now() / 1000, log: '',
-      error: seen ? null : 'Pi-Manager ' + ver + ' didn\u2019t come up. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
+    actOne('ver', Object.assign({}, j, { state: seen ? 'done' : 'error', ended: Date.now() / 1000, pct: null,
+      error: seen ? null : (err || 'Pi-Manager ' + ver + ' didn\u2019t come up.') + ' Details: sudo cat /var/cache/pi-manager-update/update.log' }));
     if (seen) {                                      // first say so here; OK goes to the new version's sign-in page (it signed everyone out)
       stopPoll();
       ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, info: true, ok: 'OK',
@@ -3324,20 +3556,20 @@
       return;
     }
     S.selfUpd = false;
-    flash('error', 'Pi-Manager ' + ver + ' didn\u2019t come up. If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
-    await verFetch().catch(function () {}); verKvPaint();
+    flash('error', (err || 'Pi-Manager ' + ver + ' didn\u2019t come up.') + ' If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
+    await verQuiet();
   }
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
   async function verPoll(j) {                        // its progress, result and apt's output show in Notifications
     VER.polling = true; clearTimeout(VER.back);
-    if (VER.view !== 'kv' && VER.data) verPaint(); else verKvPaint();
+    if (j.kind === 'self') S.selfUpd = true;       // from now on the new version's sign-out mustn't show the sign-in page first
     var misses = 0;
     actOne('ver', j);
     for (;;) {
       await sleep(1500);
       var d = await api('versions/job').catch(function () { return null; });
       if (j.kind === 'self' && (!d || d.status >= 500 || d.status === 0 || (d.status === 200 && (!d.job || d.job.id !== j.id)))) {
-        VER.polling = false; actOne('ver', Object.assign({}, j, { phase: 'Installing. Pi-Manager is restarting\u2026' })); verSelfWait(j); return;   // setup took over and restarted it
+        VER.polling = false; verSelfWait(j, 'gone'); return;   // setup took over and restarted it
       }
       if (!d || d.status >= 500 || d.status === 0) { if (++misses > 80) { flash('error', 'Lost contact with the Pi. The update may still finish; check again later.'); break; } continue; }
       misses = 0;
@@ -3345,7 +3577,7 @@
       if (!d.job || d.job.id !== j.id) { flash('error', 'The Pi lost track of this update (did it restart?). Check again to see where things stand.'); break; }
       j = d.job; actOne('ver', j);
       if (j.state === 'running') continue;
-      if (j.state === 'done' && j.kind === 'self') { VER.polling = false; actOne('ver', Object.assign({}, j, { state: 'running', phase: 'Installing. Pi-Manager is restarting\u2026' })); verSelfWait(j); return; }
+      if (j.state === 'done' && j.kind === 'self') { VER.polling = false; verSelfWait(j, 'done'); return; }
       if (j.state === 'done') {
         flash('ok', j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Installed.' : 'Updated.');
         if (j.kind === 'install' || j.kind === 'sdimager') sdLoad();
@@ -3354,6 +3586,7 @@
       break;
     }
     VER.polling = false;
+    if (j.kind === 'self') S.selfUpd = false;
     if (VER.view === 'list') await verCheck();   // shows the new state, then goes back to the short view 15 s later
     else if (VER.view === 'info') { await verFetch(); verPaint(); VER.sig = ''; }
     else {
@@ -4407,7 +4640,8 @@
       m[j.id] = o; actAdd(o);
       if (!run) o.quiet = true;                      // finished while the page was away: no dot
     }
-    var c = run ? ['warning', j.phase || 'Running\u2026'] : j.state === 'done' ? ['good', src === 'net' ? 'Done' : verDone(j)]
+    if (src === 'ver') verJobSeen(j);
+    var c = run ? ['warning', src === 'ver' ? verStepText(j) : j.phase || 'Running\u2026'] : j.state === 'done' ? ['good', src === 'net' ? 'Done' : verDone(j)]
       : ['critical', j.error || (src === 'net' ? 'Failed' : 'The update failed.')];
     o.stat.textContent = '';
     o.stat.appendChild(el('span', { cls: 'chip ' + c[0] }, [el('i'), c[1]]));
@@ -4419,16 +4653,28 @@
       o.stat.appendChild(clb);
     }
     o.bar.hidden = !run;
+    if (run && src === 'ver' && typeof j.pct === 'number') { o.bar.max = 100; o.bar.value = j.pct; }   // a real percentage: a filling bar
+    else o.bar.removeAttribute('value');                                                            // otherwise a moving one
     (src === 'net' ? o.out : o.out.lastChild).textContent = j.log || '';
     o.out.hidden = !j.log;
     if (!run) actEnd(o, j.state === 'done' ? 'done' : 'err', o.quiet);
     return o;
   }
+  // The Versions card follows every update job it hears of (from this card, the SD Imager or ISOImager page, or
+  // after a reload), so the row being updated shows its step whichever part of the page started it.
+  function verJobSeen(j) {
+    var was = VER.job; VER.job = j;
+    if (!VER.v) return;
+    if (was && was.state === 'running' && j.state !== 'running' && was.id === j.id) return;   // the end: verPoll / the page repaints with fresh versions
+    if (VER.view === 'kv') verKvPaint(); else if (VER.data) verPaint();
+  }
   async function actOneRestore() {                   // after a reload: running ones, and finished ones not dismissed
     ['net', 'ver'].forEach(async function (src) {
       var ep = src === 'net' ? 'net/job' : 'versions/job';
       var d = await api(ep).catch(function () { return null; });
-      if (!d || d.status !== 200 || !d.job || !actOne(src, d.job)) return;
+      if (!d || d.status !== 200 || !d.job) return;
+      if (src === 'ver' && d.job.state === 'running' && !VER.polling) { verPoll(d.job); return; }
+      if (!actOne(src, d.job)) return;
       for (var j = d.job, n = 0; j.state === 'running' && n < 2400; n++) {   // follow it if nothing else on the page does
         await sleep(document.hidden ? 5000 : 2000);
         if ((src === 'net' && NT.busy) || (src === 'ver' && VER.polling)) continue;

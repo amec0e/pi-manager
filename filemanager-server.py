@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.26.1"
+VERSION = "2.27.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -331,7 +331,7 @@ def save_sessions():
 ACT_FILE = os.path.join(STATE, "activity.jsonl")
 ACT_MAX = 5000                                   # entries kept (the oldest go first)
 act_lock = threading.Lock()
-ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "net/rule/preview",
+ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick", "net/rule/preview",
             "admin/lock", "term/write", "term/resize", "term/close", "term/read", "activity/clear"}
 ACT_VERB = {
     "save": "Saved", "mkdir": "Made the folder", "mkfile": "Made the file", "delete": "Deleted", "rename": "Renamed",
@@ -371,6 +371,12 @@ def act_describe(ep, d, resp):
         return "Renamed %s to %s" % (_act_path(d.get("p")), str(d.get("to") or "")[:120])
     if ep == "delete" and isinstance(d.get("p"), list):
         items = d.get("p")
+    if ep == "isoimager/start" and items:               # Create: what was ticked, and the new ISO
+        names = [_act_path(x) for x in items if isinstance(x, str)]
+        bits.append(str(d.get("op") or ""))
+        bits.append(", ".join(names[:3]) + (" and %d more" % (len(names) - 3) if len(names) > 3 else ""))
+        bits.append("to " + _act_path(d.get("p"), d.get("name")))
+        return (verb + " " + " ".join(b for b in bits if b)).strip()[:300]
     if items:
         names = [str(x.get("name") if isinstance(x, dict) else x) for x in items]
         bits.append(", ".join(names[:5]) + (" and %d more" % (len(names) - 5) if len(names) > 5 else ""))
@@ -3154,46 +3160,286 @@ def apt_lists_time():
     return int(t) or None
 
 
+# -- How much disk space each add-on that isn't installed would take (the Versions card, since 2.27.0). apt says
+#    what it would add, dependencies included, in a simulated install (apt-get -s: no root needed, nothing changes):
+#    one for everything missing, so a dependency two add-ons share counts once in the total, and each add-on's own
+#    share is what it needs out of that. Sizes are apt's Installed-Size (approximate, as apt says) and download Size.
+#    SD Imager and ISOImager: the size of their script on GitHub (one plain-file question an hour, not the API).
+#    Worked out in the background and kept until dpkg or apt's package lists change.
+_size_state = {"key": None, "v": None, "busy": False, "tools": {}}
+
+
+def _apt_text(argv, timeout=120):
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=timeout,
+                       env={"PATH": TOOL_PATH, "LC_ALL": "C", "LANG": "C"})
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+def _apt_sim(pkgs):
+    """-> the packages apt would add to install pkgs (new ones only: an upgrade it would also do isn't counted)."""
+    code, out = _apt_text(["apt-get", "-s", "-q", "--no-install-recommends", "install"] + list(pkgs))
+    if code != 0:
+        errs = [l[3:].strip() for l in out.splitlines() if l.startswith("E:")]
+        raise ValueError((errs[-1] if errs else "apt-get -s stopped with code %d" % code)[:200])
+    return {m.group(1).split(":")[0] for m in re.finditer(r"(?m)^Inst (\S+) (?!\[)", out)}
+
+
+def _apt_deps(names):
+    """{package: the packages it depends on (pre-depends too; every alternative, and what provides a virtual one)}"""
+    code, out = _apt_text(["apt-cache", "depends", "--no-recommends", "--no-suggests", "--no-conflicts", "--no-breaks",
+                           "--no-replaces", "--no-enhances"] + sorted(names))
+    g, cur, virt = {}, None, False
+    for line in out.splitlines():
+        if line and not line.startswith(" "):
+            cur, virt = line.strip().split(":")[0], False
+            g.setdefault(cur, set())
+            continue
+        m = re.match(r"^ [ |](?:Pre)?Depends: (<)?([^>\s]+)", line)
+        if m and cur:
+            g[cur].add(m.group(2).split(":")[0])
+            virt = bool(m.group(1))
+        elif virt and cur and line.startswith("    "):
+            g[cur].add(line.strip().split(":")[0])
+        else:
+            virt = False
+    return g
+
+
+def _apt_sizes(names):
+    """{package: (installed bytes, download bytes)} for the version apt would install."""
+    if not names:
+        return {}
+    code, out = _apt_text(["apt-cache", "show", "--no-all-versions"] + sorted(names))
+    sz, cur = {}, None
+    for line in out.splitlines():
+        if line.startswith("Package:"):
+            cur = line.split(":", 1)[1].strip()
+            sz.setdefault(cur, [None, None])
+        elif cur and line.startswith("Installed-Size:"):
+            sz[cur][0] = int(line.split(":", 1)[1].strip() or 0) * 1024
+        elif cur and line.startswith("Size:"):
+            sz[cur][1] = int(line.split(":", 1)[1].strip() or 0)
+    return {k: tuple(v) for k, v in sz.items() if v[0] is not None and v[1] is not None}
+
+
+def apt_install_sizes(missing):
+    """-> {"pkgs": {pkg: {"size", "dl", "n"} or {"err"}}, "all": {"size", "dl", "n"} or None, "err"}"""
+    out = {"pkgs": {}, "all": None, "err": None}
+    if not missing:
+        return out
+    if not tool("apt-get") or not tool("apt-cache"):
+        out["err"] = "apt isn't available here, so the sizes aren't known."
+        return out
+    per = {}
+    try:
+        union = _apt_sim(missing)
+        g = _apt_deps(union)
+        for p in missing:
+            seen, todo = set(), [p]
+            while todo:
+                x = todo.pop()
+                if x in seen or x not in union:
+                    continue
+                seen.add(x)
+                todo.extend(g.get(x, ()))
+            per[p] = seen
+    except (ValueError, OSError, subprocess.SubprocessError):
+        union = set()                                    # one of them can't be installed: ask about each on its own
+        for p in missing:
+            try:
+                per[p] = _apt_sim([p])
+                union |= per[p]
+            except (ValueError, OSError, subprocess.SubprocessError) as e:
+                out["pkgs"][p] = {"err": "apt can't work it out (%s)" % str(e)[:150]}
+    try:
+        sz = _apt_sizes(union)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        sz = {}
+
+    def tot(names):
+        if not names or any(n not in sz for n in names):
+            return None
+        return {"size": sum(sz[n][0] for n in names), "dl": sum(sz[n][1] for n in names), "n": len(names)}
+    good = set()
+    for p, names in per.items():
+        t = tot(names) if p in names else None
+        out["pkgs"][p] = t or {"err": "apt doesn't list a size for everything it needs"}
+        if t:
+            good |= names
+    out["all"] = tot(good)
+    return out
+
+
+def _tool_size(key):
+    """The size of a GitHub tool's script on its main branch (Content-Length of the plain file). -> (bytes, error)"""
+    import urllib.request
+    T = GH_TOOLS[key]
+    try:
+        rq = urllib.request.Request("%s/%s/main/%s" % (UPDATE_RAW, T["repo"], T["path"]), method="HEAD",
+                                    headers={"User-Agent": "pi-manager", "Accept-Encoding": "identity"})
+        with urllib.request.urlopen(rq, timeout=10) as r:
+            n = int(r.headers.get("Content-Length") or 0)
+        return (n, None) if n > 0 else (None, "GitHub didn't say how big it is")
+    except Exception as e:  # noqa
+        return None, "Couldn't ask GitHub (%s)" % str(e)[:100]
+
+
+def _sizes_bg(key, missing, tools_need):
+    try:
+        if _size_state["key"] != key:
+            try:
+                v = apt_install_sizes(missing)
+            except Exception as e:  # noqa
+                v = {"pkgs": {}, "all": None, "err": "Couldn't work out the sizes (%s)." % e.__class__.__name__}
+            _size_state.update(key=key, v=v)
+        for k in tools_need:
+            c = _size_state["tools"].get(k)
+            if not c or time.time() - c["t"] > 3600:
+                n, err = _tool_size(k)
+                _size_state["tools"][k] = {"t": time.time(), "size": n, "err": err}
+    finally:
+        _size_state["busy"] = False
+
+
+def install_sizes(pk, vt_missing):
+    """What the Versions card shows about sizes: from the cache, with the work started in the background when
+    something changed (pending: ask again in a few seconds)."""
+    missing = sorted(p["pkg"] for p in (pk or []) if not p["installed"] and p["candidate"])
+    tools_need = [k for k in sorted(GH_TOOLS) if not os.access(GH_TOOLS[k]["bin"], os.X_OK)]
+    key = (tuple(missing), _pkg_cache.get("key"))
+    now = time.time()
+    st = _size_state
+    fresh = st["key"] == key and all(k in st["tools"] and now - st["tools"][k]["t"] <= 3600 for k in tools_need)
+    if not fresh and not st["busy"]:
+        st["busy"] = True
+        threading.Thread(target=_sizes_bg, args=(key, missing, tools_need), daemon=True).start()
+    try:
+        fs = os.statvfs("/usr")
+        free = fs.f_bavail * fs.f_frsize
+    except OSError:
+        free = None
+    tools = {}
+    for k in tools_need:
+        c = st["tools"].get(k)
+        tools[k] = {"size": c["size"], "err": c["err"]} if c else None
+    return {"apt": st["v"] if st["key"] == key else None, "tools": tools, "pending": not fresh, "free": free,
+            "ventoy": {"size": VENTOY_PIN["unpacked"], "dl": VENTOY_PIN["size"], "version": VENTOY_PIN["version"]} if vt_missing else None}
+
+
 upd_job = {}          # the one package / Ventoy update job (root helper)
+
+
+# Each update job says where it is, for Notifications and for its row on the Versions card (since 2.27.0):
+#   item  which row it's working on: "self", "ventoy", "sdimager", "isoimager" or "apt" (the packages in pkgs)
+#   step  check, download, verify, install or restart; phase is the same in words, as it happens
+#   pct   a real percentage when one is known (apt's own, bytes of a download whose size the server sent, files
+#         checked), else None; done/total: bytes downloaded and the download's size (total None when not sent)
+#   items, itemsDone: every row a job covers (Install all covers several) and the ones finished so far
+def _upd_step(j, step, phase, item=None, pct=None):
+    if item is not None and item != j.get("item"):
+        if j.get("item") and j["item"] not in j.setdefault("itemsDone", []):
+            j["itemsDone"].append(j["item"])
+        j["item"] = item
+    j["step"], j["phase"], j["pct"], j["done"], j["total"] = step, phase, pct, None, None
 
 
 def _upd_run(j, fn):
     try:
         fn(j)
         j["state"] = "done"
+        if j.get("item") and j["item"] not in j.setdefault("itemsDone", []):
+            j["itemsDone"].append(j["item"])
     except Fail as e:
         j["state"], j["error"] = "error", e.msg
     except Exception as e:  # noqa
         log("update failed:", repr(e))
         j["state"], j["error"] = "error", "The update failed (%s)." % (os_msg(e) if isinstance(e, OSError) else e.__class__.__name__)
+    j["pct"] = None
     j["ended"] = time.time()
 
 
-def _apt(j, argv, what, timeout):
-    code, out = run_root(argv, timeout=timeout, ok=None, env={"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"})
+APT_STATUS_RE = re.compile(r"^(dlstatus|pmstatus|pmerror|pmconffile|media-change):([^:]*):(-?[0-9.]+):(.*)$")
+
+
+def _apt_pct(x):
+    try:
+        return max(0, min(100, int(float(x))))
+    except ValueError:
+        return None
+
+
+def _apt(j, argv, what, timeout, verb=None):
+    """Run apt-get as root with its machine-readable progress (APT::Status-Fd) on the same output, so the job
+    shows apt's own steps and percentages as they happen: downloading file n of m, then unpacking and setting up
+    each package. verb: "Installing" or "Updating" (None: refreshing the package lists)."""
+    if not tool(argv[0]):
+        raise Fail(501, "%s isn't installed on the Pi." % argv[0])
+    argv = [argv[0], "-o", "APT::Status-Fd=1"] + list(argv[1:])
+    _upd_step(j, "check", "Reading the package lists\u2026", item=j.get("item") if verb is None else "apt")
+    p = popen_root(argv, extra_env={"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"}, tie=False)
+    late = []
+    timer = threading.Timer(timeout, lambda: (late.append(1), p.kill()))
+    timer.daemon = True
+    timer.start()
+    lines, fetched = [], False
+    try:
+        for raw in iter(p.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip("\n").split("\r")[-1].rstrip()
+            m = APT_STATUS_RE.match(line)
+            if not m:
+                if line.strip():
+                    lines.append(line)
+                    if len(lines) > 400:
+                        del lines[:200]
+                    j["log"] = "\n".join(lines)[-6000:]
+                    if line.startswith("Reading package lists") and fetched and verb is None:
+                        _upd_step(j, "install", "Reading the new package lists\u2026")
+                continue
+            kind, pkg, pct, msg = m.group(1), m.group(2), _apt_pct(m.group(3)), m.group(4).strip()
+            if kind == "dlstatus":
+                fetched = True
+                n = re.match(r"Retrieving file (\d+) of (\d+)", msg)
+                part = ("file %s of %s" % n.groups()) if n else msg[:80]
+                if verb is None:
+                    _upd_step(j, "download", "Refreshing the package lists: " + part, pct=pct or None)
+                else:
+                    _upd_step(j, "download", "Downloading the packages: " + part, pct=pct)
+            elif kind == "pmstatus":
+                msg = re.sub(r"\s*\([^)]*\)$", "", msg)          # "Unpacking zstd (arm64)" -> "Unpacking zstd"
+                what = "%s the packages" % (verb or "Installing")
+                _upd_step(j, "install", "%s: %s" % (what, msg[:100]) if msg and msg != "Running dpkg" else what + "\u2026", pct=pct)
+            elif kind == "pmerror":
+                lines.append("error: %s: %s" % (pkg, msg))
+                j["log"] = "\n".join(lines)[-6000:]
+        p.wait()
+    finally:
+        timer.cancel()
+    out = "\n".join(lines)
     j["log"] = out[-6000:]
-    if code != 0:
+    if late:
+        raise Fail(504, "%s took too long (over %d minutes), so it was stopped." % (what, timeout // 60))
+    if p.returncode != 0:
         busy = re.search(r"Could not get lock|is held by process|Unable to acquire the dpkg frontend lock", out)
         raise Fail(409 if busy else 500, ("apt is busy with something else right now (another update?). Try again in a few minutes."
-                                          if busy else "%s failed: %s" % (what, out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code)))
+                                          if busy else "%s failed: %s" % (what, out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % p.returncode)))
 
 
 def apt_refresh_run(j):
-    j["phase"] = "Refreshing the package lists (apt update)…"
+    j["items"] = []
     _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
 
 
 def apt_upgrade_run(j):
-    j["phase"] = "Updating %s (apt)…" % ", ".join(j["pkgs"])
+    j.setdefault("items", ["apt"])
     _apt(j, ["apt-get", "install", "-y", "-q", "--only-upgrade", "--no-install-recommends",
-             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + j["pkgs"], "apt", 1800)
+             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + j["pkgs"], "apt", 1800, "Updating")
 
 
-def apt_install_run(j):
+def apt_install_run(j, pkgs=None):
     """Install add-ons that aren't there yet (from the dashboard's Versions card)."""
-    j["phase"] = "Installing %s (apt)…" % ", ".join(j["pkgs"])
+    j.setdefault("items", ["apt"])
     _apt(j, ["apt-get", "install", "-y", "-q", "--no-install-recommends",
-             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + j["pkgs"], "apt", 1800)
+             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Installing")
 
 
 def _curl_small(curl, url, dst, limit):
@@ -3201,6 +3447,56 @@ def _curl_small(curl, url, dst, limit):
                     "--max-filesize", str(limit), "-o", dst, url], extra_env=_proxy_env())
     p.wait()
     msg = p.stdout.read().decode("utf-8", "replace").strip()
+    return p.returncode == 0, msg[-200:]
+
+
+def _dl_progress(j, dst, hdr):
+    """Bytes of dst so far, and the size the server sent for it (the last response's Content-Length in curl's
+    header dump, once that response is a 2xx: redirects and a proxy's own answers come first)."""
+    try:
+        j["done"] = os.path.getsize(dst)
+    except OSError:
+        j["done"] = 0
+    total = None
+    try:
+        with open(hdr, encoding="latin-1") as fh:
+            txt = fh.read(1 << 16)
+        blocks = re.split(r"(?mi)^(?=HTTP/\S+\s+\d{3})", txt)
+        last = blocks[-1] if blocks else ""
+        st = re.match(r"HTTP/\S+\s+(\d{3})", last)
+        cl = re.findall(r"(?mi)^content-length:\s*(\d+)\s*$", last)
+        if st and st.group(1).startswith("2") and cl and int(cl[-1]) > 0:
+            total = int(cl[-1])
+    except OSError:
+        pass
+    j["total"] = total
+    j["pct"] = min(100, int(100 * j["done"] / total)) if total else None
+
+
+def _curl_watch(j, curl, url, dst, limit, max_time=900):
+    """_curl_small for the bigger downloads, with the job's done/total/pct kept up to date while it runs."""
+    hdr = dst + ".hdr"
+    for f in (dst, hdr):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    p = popen_root([curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", str(max_time),
+                    "--max-filesize", str(limit), "-D", hdr, "-o", dst, url], extra_env=_proxy_env())
+    try:
+        j["done"], j["total"], j["pct"] = 0, None, None
+        while p.poll() is None:
+            time.sleep(0.4)
+            _dl_progress(j, dst, hdr)
+        _dl_progress(j, dst, hdr)
+        msg = p.stdout.read().decode("utf-8", "replace").strip()
+    finally:
+        if p.poll() is None:
+            p.kill()
+        try:
+            os.unlink(hdr)
+        except OSError:
+            pass
     return p.returncode == 0, msg[-200:]
 
 
@@ -3315,7 +3611,8 @@ def self_update_run(j):
         if n.startswith(("x-", ".part", "release")):
             pth = os.path.join(SELF_DIR, n)
             shutil_rmtree(pth) if os.path.isdir(pth) else os.unlink(pth)
-    j["phase"] = "Asking GitHub for Pi-Manager %s…" % v
+    j["items"] = ["self"]
+    _upd_step(j, "check", "Asking GitHub for Pi-Manager %s\u2026" % v, item="self")
     # One question to GitHub's API (it answers only 60 an hour per address): main's list of files with their checksums.
     # The zip of main comes from codeload, which isn't counted. If main moves on in between, the checksums don't match
     # and nothing is used.
@@ -3333,13 +3630,13 @@ def self_update_run(j):
             raise Fail(502, "This version holds something other than plain files (%s), so it wasn't used." % pth[:100])
         want[pth] = (bsha, mode == "100755")
     part = os.path.join(SELF_DIR, ".part-zip")
-    j["phase"] = "Downloading Pi-Manager %s…" % v
-    ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, UPDATE_REPO), part, 200 << 20)
+    _upd_step(j, "download", "Downloading Pi-Manager %s\u2026" % v)
+    ok, msg = _curl_watch(j, curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, UPDATE_REPO), part, 200 << 20)
     if not ok:
         raise Fail(502, "Couldn't download Pi-Manager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
     if os.stat(part).st_uid != 0:
         raise Fail(502, "The download isn't owned by root, so it wasn't used.")
-    j["phase"] = "Unpacking and checking every file…"
+    _upd_step(j, "verify", "Unpacking and checking every file against GitHub's checksums\u2026")
     work = tempfile.mkdtemp(prefix="x-", dir=SELF_DIR)
     os.chmod(work, 0o755)
     top = _zip_extract_safe(part, work)
@@ -3353,7 +3650,8 @@ def self_update_run(j):
         extra = sorted(set(got) ^ set(want))
         raise Fail(502, "The download doesn't hold the files GitHub lists for this version (%s), so it wasn't used. "
                         "If a new version was published just now, check again in a minute." % ", ".join(extra[:3]))
-    for rel, full in got.items():
+    for i, (rel, full) in enumerate(sorted(got.items())):
+        j["pct"] = int(100 * i / len(got))
         if not hmac.compare_digest(_git_blob_sha(full), want[rel][0]):
             raise Fail(502, "%s in the download doesn't match GitHub's checksum for it, so nothing was used. "
                             "If a new version was published just now, check again in a minute." % rel)
@@ -3375,8 +3673,12 @@ def self_update_run(j):
     except (KeyError, ValueError):
         user = ""
     env = dict(_proxy_env(), PATH=TOOL_PATH, LANG="C", SUDO_USER=user)
+    try:
+        os.unlink(os.path.join(SELF_DIR, "update.log"))   # an earlier update's: its steps aren't this one's
+    except OSError:
+        pass
     _self_status(version=v, state="running", started=time.time(), was=VERSION, tree=sha)
-    j["phase"] = "Installing Pi-Manager %s. Pi-Manager restarts now…" % v
+    _upd_step(j, "install", "Running Pi-Manager %s's setup (your settings are kept)\u2026" % v)
     argv = ["/bin/bash", runner, top, v, SELF_DIR]
     if _systemd():                                      # its own unit: outside this helper's limits, and it outlives our restart
         subprocess.run([tool("systemd-run"), "--quiet", "--collect", "--unit=pi-manager-update-%d" % int(time.time()),
@@ -3387,6 +3689,35 @@ def self_update_run(j):
         subprocess.Popen(argv, cwd=top, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)
     log("admin: Pi-Manager update to", v, "(commit %s) started" % sha[:12])
+    _self_follow(j, v)
+
+
+def _self_follow(j, v):
+    """Show the new setup's steps (its "==> ..." lines in update.log) until it restarts Pi-Manager, which ends this
+    process: the page then shows the restart. If setup stops before that, its result (status.json) ends the job."""
+    logf = os.path.join(SELF_DIR, "update.log")
+    t0, seen = time.time(), ""
+    while time.time() - t0 < 1800:
+        time.sleep(1)
+        st = self_update_status() or {}
+        if st.get("version") == v and st.get("state") in ("done", "error"):
+            j["log"] = str(st.get("log") or "")[-6000:]
+            if st["state"] == "error":
+                raise Fail(500, "Pi-Manager %s's setup stopped with code %s, so the version you had keeps running with its "
+                                "settings. Details: sudo cat %s" % (v, st.get("rc"), logf))
+            _upd_step(j, "restart", "Setup finished. Pi-Manager restarts now\u2026")
+            return
+        try:
+            with open(logf, encoding="utf-8", errors="replace") as fh:
+                txt = ANSI_RE.sub("", fh.read()[-20000:])
+        except OSError:
+            continue
+        steps = re.findall(r"(?m)^==> (.+)$", txt)
+        if steps and steps[-1] != seen:
+            seen = steps[-1]
+            j["phase"] = "Running the new setup: %s" % seen.strip()[:120]
+        j["log"] = txt[-6000:]
+    _upd_step(j, "restart", "The new setup is still running\u2026")
 
 
 def ventoy_update_run(j):
@@ -3401,7 +3732,8 @@ def ventoy_update_run(j):
     os.chmod(VENTOY_HOME, 0o755)
     want = "ventoy-%s-linux.tar.gz" % v
     sums = []
-    j["phase"] = "Getting Ventoy %s's published checksums…" % v
+    j["items"] = ["ventoy"]
+    _upd_step(j, "check", "Getting Ventoy %s's published checksums\u2026" % v, item="ventoy")
     for url in VENTOY_SRC["sums"]:
         part = os.path.join(VENTOY_HOME, ".sums.part")
         ok, msg = _curl_small(curl, url.format(v=v), part, 65536)
@@ -3432,23 +3764,26 @@ def ventoy_update_run(j):
                 os.unlink(part)
             except OSError:
                 pass
-            j["phase"] = "Downloading Ventoy %s…" % v
-            ok, msg = _curl_small(curl, url.format(v=v), part, 200 << 20)
+            _upd_step(j, "download", "Downloading Ventoy %s from %s\u2026" % (v, urllib.parse.urlsplit(url).hostname))
+            ok, msg = _curl_watch(j, curl, url.format(v=v), part, 200 << 20)
             if ok:
                 break
             errs.append("%s: %s" % (urllib.parse.urlsplit(url).hostname, msg or "failed"))
         else:
             raise Fail(502, "Couldn't download Ventoy %s. %s (Is the Pi online?)" % (v, " / ".join(errs)))
-        j["phase"] = "Checking the SHA-256 checksum…"
+        _upd_step(j, "verify", "Checking Ventoy %s's SHA-256 checksum\u2026" % v, pct=0)
         h = hashlib.sha256()
         with open(part, "rb") as fh:
             if os.fstat(fh.fileno()).st_uid != 0:
                 raise Fail(502, "The Ventoy download isn't owned by root, so it wasn't used.")
+            size, n = os.fstat(fh.fileno()).st_size or 1, 0
             for b in iter(lambda: fh.read(1 << 20), b""):
                 h.update(b)
+                n += len(b)
+                j["pct"] = min(100, int(100 * n / size))
         if not hmac.compare_digest(h.hexdigest(), sums[0]):
             raise Fail(502, "The Ventoy %s download doesn't match its published SHA-256 checksum, so it wasn't used." % v)
-        j["phase"] = "Unpacking…"
+        _upd_step(j, "install", "Unpacking Ventoy %s\u2026" % v)
         _ventoy_extract(part, v)
     finally:
         try:
@@ -4296,7 +4631,7 @@ def image_job_public(j):
 #  files) and a small boot partition (VTOYEFI). We use Ventoy's own Linux installer (Ventoy2Disk.sh), a pinned
 #  release whose SHA-256 is checked before it is unpacked into a root-only folder. It runs as root, through
 #  the same drive checks as everything else here (never the boot drive, admin mode, type the drive name).
-VENTOY_PIN = {"version": "1.1.19", "size": 20287824,
+VENTOY_PIN = {"version": "1.1.19", "size": 20287824, "unpacked": 24485888,   # unpacked: its folder's size on disk once set up
               "sha256": "7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9",
               "urls": ["https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz",
                        "https://sourceforge.net/projects/ventoy/files/v1.1.19/ventoy-1.1.19-linux.tar.gz/download"]}
@@ -4368,10 +4703,11 @@ def _proxy_env():
             if k.lower() in ("https_proxy", "http_proxy", "no_proxy") or k in ("SSL_CERT_FILE", "CURL_CA_BUNDLE")}
 
 
-def popen_root(argv, cwd="/", stdin=False, extra_env=None, unit=None, session=False):
+def popen_root(argv, cwd="/", stdin=False, extra_env=None, unit=None, session=False, tie=True):
     """Like run_root, but streams: -> Popen (stdout+stderr together). Under systemd it runs as its own unit
     (named `unit` if given, so it can be stopped with systemctl kill); otherwise, with session=True, in a
-    process group of its own (stopped with killpg)."""
+    process group of its own (stopped with killpg). tie=False: it isn't stopped if this process ends (apt, which
+    must never be cut off half-way)."""
     env = {"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C"}
     env.update(extra_env or {})
     cmd = list(argv)
@@ -4380,7 +4716,7 @@ def popen_root(argv, cwd="/", stdin=False, extra_env=None, unit=None, session=Fa
                "--working-directory=" + cwd] + (["--unit=" + unit] if unit else []) + \
             ["--setenv=%s=%s" % kv for kv in sorted(env.items())] + ["--"] + cmd
     return subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent, start_new_session=session)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent if tie else None, start_new_session=session)
 
 
 def _ventoy_extract(tgz, ver):
@@ -4625,7 +4961,7 @@ _sd_latest = {"t": 0, "v": None, "url": None, "err": None}
 # ISOImager (isoimager, since 2.26.0): the same kind of tool for ISO files, from its own repo, installed the same way.
 ISOIMG_BIN = CFG.get("isoimager_bin") or "/usr/local/sbin/isoimager"
 ISOIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "isoimager.sha256")  # SHA-256 of the copy Pi-Manager installed (root-only)
-ISOIMG_REPO = str(CFG.get("isoimager_repo") or "amec0e/isoimager")  # new versions of ISOImager: the main branch of this repo
+ISOIMG_REPO = str(CFG.get("isoimager_repo") or "amec0e/ISOImager")  # new versions of ISOImager: the main branch of this repo
 ISOIMG_REPO_PATH = "linux/isoimager"
 _iso_latest = {"t": 0, "v": None, "url": None, "err": None}
 
@@ -4676,7 +5012,8 @@ def tool_github_run(j, key, v):
     os.chown(SELF_DIR, 0, 0)
     work = tempfile.mkdtemp(prefix=T["tmp"], dir=SELF_DIR)
     try:
-        j["phase"] = "Asking GitHub for %s %s…" % (N, v)
+        j.setdefault("items", [key])
+        _upd_step(j, "check", "Asking GitHub for %s %s\u2026" % (N, v), item=key)
         # one API question (main's list of files and their checksums); the files come in the zip of main from codeload
         t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, repo), os.path.join(work, "tree"), N + "'s list of files")
         sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
@@ -4688,12 +5025,13 @@ def tool_github_run(j, key, v):
             raise Fail(502, "The main branch of %s doesn't have %s and a VERSION file at its top%s, so nothing was installed."
                        % (repo, name, " (GitHub's list of its files was cut short)" if t.get("truncated") else ""))
         part = os.path.join(work, "main.zip")
-        j["phase"] = "Downloading %s %s…" % (N, v)
-        ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, repo), part, 64 << 20)
+        _upd_step(j, "download", "Downloading %s %s\u2026" % (N, v))
+        ok, msg = _curl_watch(j, curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, repo), part, 64 << 20)
         if not ok:
             raise Fail(502, "Couldn't download %s %s%s. (Is the Pi online?)" % (N, v, (" (" + msg + ")") if msg else ""))
         if os.stat(part).st_uid != 0:
             raise Fail(502, "The download isn't owned by root, so it wasn't used.")
+        _upd_step(j, "verify", "Checking %s %s against GitHub's checksums\u2026" % (N, v))
         top = _zip_extract_safe(part, os.path.join(work, "x"))
         got = {}
         for n in (name, "VERSION"):
@@ -4710,7 +5048,7 @@ def tool_github_run(j, key, v):
             raise Fail(409, "%s on GitHub is now %s, not %s. Check again, then update." % (N, fv or "?", v))
         if sv != v:
             raise Fail(502, "%s's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (N, fv, sv or "nothing"))
-        j["phase"] = "Installing %s %s to %s…" % (N, v, T["bin"])
+        _upd_step(j, "install", "Installing %s %s to %s\u2026" % (N, v, T["bin"]))
         code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], T["bin"]], timeout=60, ok=None)
         j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (repo, sha[:12], name) + out[-2000:]
         if code != 0:
@@ -4865,9 +5203,9 @@ def _sdimg_extra(d):
 #  isoimager is the owner's own bash tool for ISO files, from its own repo (ISOIMG_REPO), installed like SD Imager.
 #  The page runs four of its commands: write (an ISO to a USB stick; always with --yes, since the page asks first and
 #  makes you type the drive name), verify (a checksum, a checksum file, a signature, a key, a stick), create (an ISO
-#  from a folder) and backup (a CD or DVD to an ISO). Its messages go to stderr ("== Step", "WARNING:", "ERROR:"), and
-#  it only shows progress when that is a terminal, so it runs on a pseudo-terminal here. Exit codes: 0 good, 3 error
-#  or failed check, 130 / 143 / 129 stopped. It is stopped like sdimager: SIGTERM to every process of its unit (or its
+#  from files and folders) and backup (a CD or DVD to an ISO). Its messages go to stderr ("== Step", "WARNING:",
+#  "ERROR:"), and it only shows progress when that is a terminal, so it runs on a pseudo-terminal here. Exit codes:
+#  0 good, 3 error or failed check, 130 / 143 / 129 stopped. It is stopped like sdimager: SIGTERM to every process of its unit (or its
 #  process group), never SIGKILL, so it cleans up (mounts, loop devices, a half-made ISO).
 ISOIMG_OPS = ("write", "verify", "create", "backup")
 ISO_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{56}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})\Z")
@@ -5108,6 +5446,163 @@ def _iso_out(d, exts=(".iso",)):
     finally:
         os.close(fd)
     return os.path.join(ROOT, *(folder + [name])), folder + [name]
+
+
+# What goes in a new ISO (since 2.27.0): the files and folders ticked in the Create tab's picker. The page sends a
+# list of paths; nothing in it is trusted. Each one is checked here like the Files page checks a path (inside the
+# managed folder, no "..", never through or at a symbolic link, never /proc, /sys or /dev), and must be a file or
+# a folder this server can open. A path inside a folder that's also picked is dropped (the folder takes it all).
+ISO_PICK_MAX = 1000                # paths in one pick
+ISO_PICK_WALK = 200000             # files and folders counted for the size before it stops counting
+ISO_PICK_SECONDS = 8
+
+
+ISOIMG_MULTI_MIN = "1.1.0"         # the first ISOImager whose create takes several inputs (and --keep-folder)
+
+
+_isoimg_multi_seen = {}
+
+
+def isoimg_multi():
+    """Does the installed ISOImager's create take several files and folders? It says its version itself (asked once
+    for each copy of it on disk: the picker asks on every tick)."""
+    if not ISOIMG_MULTI_MIN or not os.access(ISOIMG_BIN, os.X_OK):
+        return False
+    try:
+        st = os.stat(ISOIMG_BIN)
+    except OSError:
+        return False
+    key = (ISOIMG_BIN, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in _isoimg_multi_seen:
+        _isoimg_multi_seen.clear()
+        _isoimg_multi_seen[key] = _isoimg_multi_ask()
+    return _isoimg_multi_seen[key]
+
+
+def _isoimg_multi_ask():
+    try:
+        r = subprocess.run([ISOIMG_BIN, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=10, env={"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C", "HOME": "/root"})
+        m = re.search(r"(\d+\.\d+\.\d+)", r.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(m and _vtuple(m.group(1)) >= _vtuple(ISOIMG_MULTI_MIN))
+
+
+def iso_create_inputs(pk, whole=False):
+    """The ticked items -> (ISOImager create's options, its inputs). ISOImager 1.1.0 and later put each input at the
+    ISO's top under its own name (FOLDER/. puts what's inside the folder there instead); the page always passes
+    --keep-folder to them, so a folder means the folder itself. One folder: what's inside it goes at the top (an
+    unpacked installer still boots), or with whole, the folder itself. Older ISOImagers take one folder only, and
+    always put what's inside it at the top."""
+    multi = isoimg_multi()
+    if pk["folder"] and not whole:
+        path = os.path.join(ROOT, *pk["items"][0])
+        return (["--keep-folder"], [path + "/."]) if multi else ([], [path])
+    if not multi:
+        raise Fail(501, "Your ISOImager takes one folder at a time and puts what's inside it in the ISO. Update ISOImager "
+                        "(Dashboard \u2192 Versions) to put several files and folders, or a folder as itself, in one ISO.", noAdmin=True)
+    if pk["clash"]:
+        raise Fail(400, "Two ticked items are both called %s, and everything goes at the top of the ISO under its own "
+                        "name. Untick one of them." % pk["clash"])
+    return ["--keep-folder"], [os.path.join(ROOT, *x) for x in pk["items"]]
+
+
+def iso_pick(items, out_parts=None, count=True):
+    """-> {"items": [parts...], "base": parts, "folder": True if it's one folder (its contents go at the ISO's top),
+    "files", "dirs", "bytes", "capped", "unreadable"}. out_parts: where the ISO will be saved, which mustn't be
+    in the pick."""
+    if not isinstance(items, list) or not items:
+        raise Fail(400, "Tick the files and folders to put in the ISO.")
+    if len(items) > ISO_PICK_MAX:
+        raise Fail(400, "That's more than %d ticked items. Tick their folder instead." % ISO_PICK_MAX)
+    picked = []
+    for it in items:
+        parts = clean_rel(it if isinstance(it, str) else "")
+        if not parts:
+            raise Fail(400, "The top folder itself can't go in an ISO. Tick what's in it.")
+        if parts not in picked:
+            picked.append(parts)
+    picked.sort(key=len)
+    kept = []
+    for parts in picked:
+        if not any(parts[:len(k)] == k for k in kept):
+            kept.append(parts)
+    kinds = {}
+    for parts in kept:
+        with Entry(parts) as en:
+            st = en.lstat()
+            if st is None:
+                raise Fail(404, "/%s isn't there any more." % rel_str(parts), refresh=True)
+            if stat.S_ISLNK(st.st_mode):
+                raise Fail(400, "/%s is a symbolic link, which this file manager will not follow." % rel_str(parts))
+            if stat.S_ISDIR(st.st_mode):
+                os.close(open_dir(parts))                # through no link, not /proc etc., and it can be opened
+                kinds[tuple(parts)] = "dir"
+            elif stat.S_ISREG(st.st_mode):
+                try:
+                    os.close(os.open(en.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=en.dfd))
+                except OSError as e:
+                    raise Fail(403, "/%s can't be read (%s)." % (rel_str(parts), os_msg(e)))
+                kinds[tuple(parts)] = "file"
+            else:
+                raise Fail(400, "/%s isn't a file or a folder." % rel_str(parts))
+    if out_parts:
+        for parts in kept:
+            if out_parts[:len(parts)] == parts:
+                raise Fail(400, "The ISO can't be saved inside what goes in it (/%s). Save it somewhere else." % rel_str(parts))
+    one = len(kept) == 1 and kinds[tuple(kept[0])] == "dir"
+    if one:
+        base = kept[0]
+    else:
+        base = kept[0][:-1]
+        for parts in kept[1:]:
+            n = 0
+            while n < len(base) and n < len(parts) - 1 and base[n] == parts[n]:
+                n += 1
+            base = base[:n]
+    seen, clash = {}, None               # each goes at the ISO's top under its own name (Windows sees A and a as one)
+    for parts in kept:
+        k = parts[-1].lower()
+        if k in seen and not clash:
+            clash = parts[-1]
+        seen[k] = 1
+    out = {"items": kept, "base": base, "folder": one, "files": 0, "dirs": 0, "bytes": 0, "capped": False, "unreadable": 0,
+           "clash": clash}
+    if not count:
+        return out
+    t0, seen = time.time(), 0
+    for parts in kept:
+        if kinds[tuple(parts)] == "file":
+            with Entry(parts) as en:
+                st = en.lstat()
+            out["files"] += 1
+            out["bytes"] += st.st_size if st else 0
+            continue
+        out["dirs"] += 1
+        fd = open_dir(parts)
+        try:
+            for _root, dirs, files, rfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False,
+                                                     onerror=lambda e: out.__setitem__("unreadable", out["unreadable"] + 1)):
+                out["dirs"] += len(dirs)
+                for f in files:
+                    try:
+                        st = os.stat(f, dir_fd=rfd, follow_symlinks=False)
+                    except OSError:
+                        out["unreadable"] += 1
+                        continue
+                    out["files"] += 1
+                    if stat.S_ISREG(st.st_mode):
+                        out["bytes"] += st.st_size
+                seen += len(dirs) + len(files)
+                if seen > ISO_PICK_WALK or time.time() - t0 > ISO_PICK_SECONDS:
+                    out["capped"] = True
+                    break
+        finally:
+            os.close(fd)
+        if out["capped"]:
+            break
+    return out
 
 
 def _iso_owner_env(parts):
@@ -7321,7 +7816,7 @@ class H(BaseHTTPRequestHandler):
         return self._dispatch(ep)
 
     def _log_admin(self, ep):
-        if self.command in ("POST", "PUT") and ep not in ("upload/chunk", "zip/cancel", "zip/dismiss", "image/dismiss", "net/job", "versions/job"):
+        if self.command in ("POST", "PUT") and ep not in ("upload/chunk", "zip/cancel", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick"):
             log("admin:", ep, "from", self._ip())
 
     def _dispatch(self, ep):
@@ -7350,6 +7845,7 @@ class H(BaseHTTPRequestHandler):
                   "disk/format": self.api_disk_format, "disk/flag": self.api_disk_flag, "disk/resize": self.api_disk_resize, "disk/apply": self.api_disk_apply,
                   "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
                   "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start, "isoimager/start": self.api_isoimg_start,
+                  "isoimager/pick": self.api_isoimg_pick,
                   "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/sdimager": self.api_versions_sdimager, "versions/isoimager": self.api_versions_isoimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
                   "net/job": lambda d: self._json(200, self._job_dismiss(net_job, d)),
@@ -7728,7 +8224,17 @@ class H(BaseHTTPRequestHandler):
 
     # -- ISOImager
     def api_isoimg_info(self):
-        return self._json(200, dict(isoimg_info(True, self._q("fresh") == "1"), drives=optical_drives()))
+        return self._json(200, dict(isoimg_info(True, self._q("fresh") == "1"), drives=optical_drives(), multi=isoimg_multi()))
+
+    def api_isoimg_pick(self, d):
+        """The Create tab's picker: what the ticked items come to (checked here, never taken from the page)."""
+        out_parts = None
+        if str(d.get("p") or "").strip() or str(d.get("name") or "").strip():
+            out_parts = clean_rel(d.get("p")) + [str(d.get("name") or "").strip()]
+        r = iso_pick(d.get("items"), out_parts)
+        return self._json(200, {"items": [rel_str(x) for x in r["items"]], "base": rel_str(r["base"]), "folder": r["folder"],
+                                "files": r["files"], "dirs": r["dirs"], "bytes": r["bytes"], "capped": r["capped"],
+                                "unreadable": r["unreadable"], "clash": r["clash"], "multi": isoimg_multi()})
 
     def api_isoimg_start(self, d):
         if not ADMIN:
@@ -7778,13 +8284,9 @@ class H(BaseHTTPRequestHandler):
             src = "/" + "/".join(parts)
             extra["isoSize"] = os.path.getsize(iso)
         elif op == "create":
-            folder = clean_rel(d.get("src"))
-            if not folder:
-                raise Fail(400, "Choose the folder to make the ISO from (not the top folder).")
-            os.close(open_dir(folder))
             out, oparts = _iso_out(d)
-            if oparts[:len(folder)] == folder:
-                raise Fail(400, "The ISO can't be saved inside the folder it is made from.")
+            items = d.get("items") if d.get("items") is not None else [d.get("src")]   # (a page from before 2.27.0: one folder)
+            pk = iso_pick(items, oparts, count=False)
             label = str(d.get("label") or "").strip()
             if label:
                 if len(label) > 32 or re.search(r"[\x00-\x1f\x7f]", label):
@@ -7794,8 +8296,11 @@ class H(BaseHTTPRequestHandler):
                 opts.append("--no-boot")
             if d.get("overwrite"):
                 opts.append("--overwrite")
-            pos = [os.path.join(ROOT, *folder), out]
-            src, dest = "/" + "/".join(folder), "/" + "/".join(oparts)
+            mo, ins = iso_create_inputs(pk, bool(d.get("whole")))
+            opts += mo
+            pos = ins + [out]
+            src = "/" + rel_str(pk["items"][0]) if len(pk["items"]) == 1 else "%d items in /%s" % (len(pk["items"]), rel_str(pk["base"]))
+            dest = "/" + "/".join(oparts)
             extra["env"] = _iso_owner_env(oparts)
         else:
             drv = _iso_rom(d)
@@ -7951,6 +8456,7 @@ class H(BaseHTTPRequestHandler):
                                                                  "last": su and {k: su.get(k) for k in ("version", "state", "rc", "started", "ended", "log")}},
                                 "packages": pk, "listsTime": apt_lists_time(), "sdimager": sdimg_info(True, fresh),
                                 "isoimager": isoimg_info(True, fresh),
+                                "sizes": install_sizes(pk, bool(sup and not vt)),
                                 "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "supported": sup,
                                            "newer": bool(vt and latest and _vtuple(latest) > _vtuple(vt["version"]))}})
 
@@ -7964,23 +8470,25 @@ class H(BaseHTTPRequestHandler):
             if ventoy_dl.get("job", {}).get("state") == "running":
                 raise Fail(409, "Ventoy is being downloaded. Wait for it to finish.")
             j = upd_job["job"] = dict({"id": secrets.token_hex(8), "kind": kind, "state": "running", "phase": "Starting…", "error": None,
-                                       "log": "", "started": time.time(), "ended": None}, **extra)
+                                       "log": "", "started": time.time(), "ended": None, "step": "check", "item": None, "pct": None,
+                                       "done": None, "total": None, "itemsDone": []}, **extra)
         log("admin: update", kind, extra.get("pkgs") or extra.get("version") or "", "from", self._ip())
         threading.Thread(target=_upd_run, args=(j, fn), daemon=True).start()
         return self._json(200, self._upd_public(j))
 
     def _upd_public(self, j):
-        return {k: j.get(k) for k in ("id", "kind", "state", "phase", "error", "log", "pkgs", "version", "started", "ended", "dismissed")}
+        return {k: j.get(k) for k in ("id", "kind", "state", "phase", "error", "log", "pkgs", "version", "started", "ended", "dismissed",
+                                      "step", "item", "pct", "done", "total", "items", "itemsDone")}
 
     def api_versions_refresh(self, d):
-        return self._upd_start("refresh", apt_refresh_run)
+        return self._upd_start("refresh", apt_refresh_run, items=[])
 
     def api_versions_update(self, d):
         pk = d.get("pkgs")
         names = set(_pkg_names())
         if not isinstance(pk, list) or not pk or any(not isinstance(x, str) or x not in names for x in pk):
             raise Fail(400, "Choose packages from the list.")
-        return self._upd_start("upgrade", apt_upgrade_run, pkgs=sorted(set(pk)))
+        return self._upd_start("upgrade", apt_upgrade_run, pkgs=sorted(set(pk)), items=["apt"])
 
     def api_versions_install(self, d):
         pk = d.get("pkgs") or []
@@ -8007,12 +8515,13 @@ class H(BaseHTTPRequestHandler):
 
         def run(j):
             if pk:
-                apt_install_run(j)
+                apt_install_run(j, pk)
             if sd:
                 sdimg_github_run(j)
             if iso:
                 isoimg_github_run(j)
-        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []) + (["isoimager"] if iso else []), sdVersion=sv, isoVersion=iv)
+        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []) + (["isoimager"] if iso else []), sdVersion=sv, isoVersion=iv,
+                               items=(["apt"] if pk else []) + (["sdimager"] if sd else []) + (["isoimager"] if iso else []))
 
     def api_versions_sdimager(self, d):
         """Install or update SD Imager from its own GitHub repo: the version the page showed, or the newest."""
@@ -8027,7 +8536,7 @@ class H(BaseHTTPRequestHandler):
         inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
         if inst and _vtuple(v) <= _vtuple(inst):
             raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
-        return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v)
+        return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v, items=["sdimager"])
 
     def api_versions_isoimager(self, d):
         """Install or update ISOImager from its own GitHub repo: the version the page showed, or the newest."""
@@ -8042,7 +8551,7 @@ class H(BaseHTTPRequestHandler):
         inst = tool_installed("isoimager")
         if inst and _vtuple(v) <= _vtuple(inst):
             raise Fail(400, "ISOImager %s is already installed." % inst, noAdmin=True)
-        return self._upd_start("isoimager", isoimg_github_run, pkgs=["isoimager"], version=v)
+        return self._upd_start("isoimager", isoimg_github_run, pkgs=["isoimager"], version=v, items=["isoimager"])
 
     def api_versions_self(self, d):
         v = str(d.get("version") or "")
@@ -8050,7 +8559,7 @@ class H(BaseHTTPRequestHandler):
             raise Fail(400, "Bad version.")
         if _vtuple(v) <= _vtuple(VERSION):
             raise Fail(400, "Pi-Manager %s is already the one in use." % VERSION, noAdmin=True)
-        return self._upd_start("self", self_update_run, version=v)
+        return self._upd_start("self", self_update_run, version=v, items=["self"])
 
     def api_versions_ventoy(self, d):
         v = str(d.get("version") or "")
@@ -8062,7 +8571,7 @@ class H(BaseHTTPRequestHandler):
         cur = ventoy_installed()
         if cur and _vtuple(v) <= _vtuple(cur["version"]):
             raise Fail(400, "Ventoy %s is already the one in use." % cur["version"])
-        return self._upd_start("ventoy", ventoy_update_run, version=v)
+        return self._upd_start("ventoy", ventoy_update_run, version=v, items=["ventoy"])
 
     def api_versions_job(self):
         j = upd_job.get("job")

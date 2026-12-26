@@ -1,4 +1,4 @@
-# Pi-Manager v2.25.0
+# Pi-Manager v2.27.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -9,7 +9,8 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 ## Features
 
 * **Dashboard**: CPU (per core, with a live graph), temperature, voltage and throttling warnings, memory, disks,
-  network, uptime, OS and failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates.
+  network, uptime, OS and failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates,
+  shows each update's steps as they happen, and how much space the add-ons that aren't installed would take.
 * **Files**: browse the whole filesystem (or one folder). Upload (resumable, drag and drop), download, edit,
   create, rename, move, copy, delete, and change permissions and owner in plain words. Replacing a file keeps its
   owner and permissions.
@@ -27,9 +28,9 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 * **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images. Uses
   [SD Imager](https://github.com/amec0e/SDImager), which Pi-Manager offers to download, check and install for you.
 * **ISOImager**: write Linux and Windows installer ISOs to USB sticks, check ISOs against checksums and signatures,
-  make ISOs from folders and back up CDs and DVDs. Uses [ISOImager](https://github.com/amec0e/isoimager), installed
-  the same way as SD Imager. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from one hasn't
-  been tested yet.
+  make ISOs from files and folders and back up CDs and DVDs. Uses [ISOImager](https://github.com/amec0e/ISOImager),
+  installed the same way as SD Imager. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from
+  one hasn't been tested yet.
 * **Ventoy**: make a USB stick that boots many ISO files.
 * **Activity log**: every change, sign-in and wrong password, with which device and when. Anything from outside
   your local network is flagged in red.
@@ -227,6 +228,6 @@ Pi-Manager is released under the [MIT License](LICENSE).
   for the terminal, so nothing loads from the internet. Its licence is in `static/vendor/LICENSE-xterm.txt`.
 * [Ventoy](https://www.ventoy.net) (GPLv3) isn't included. It's downloaded from its official releases only if you
   ask for it, and checked against its published SHA-256.
-* [SD Imager](https://github.com/amec0e/SDImager) and [ISOImager](https://github.com/amec0e/isoimager) aren't
+* [SD Imager](https://github.com/amec0e/SDImager) and [ISOImager](https://github.com/amec0e/ISOImager) aren't
   included. Each is downloaded from its own repository when you install it.
 * 7-Zip, ufw, miniupnpc and the disk tools come from your OS's own apt packages.

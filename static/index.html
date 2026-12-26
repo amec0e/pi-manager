@@ -535,7 +535,7 @@
     <!-- ISOImager: isoimager (write / verify / create / back up ISO files), since 2.26.0 -->
     <section id="isoimager" hidden>
       <div class="sec-head">
-        <div><h2 id="isoH2">ISOImager</h2><span class="tip" id="isoLead" data-at="isoH2" data-title="ISOImager"></span><p class="muted" id="isoSum">ISO files: Linux and Windows installers on USB sticks, checksums and signatures, ISOs made from folders, and copies of CDs and DVDs.</p></div>
+        <div><h2 id="isoH2">ISOImager</h2><span class="tip" id="isoLead" data-at="isoH2" data-title="ISOImager"></span><p class="muted" id="isoSum">ISO files: Linux and Windows installers on USB sticks, checksums and signatures, ISOs made from files and folders, and copies of CDs and DVDs.</p></div>
       </div>
       <nav class="net-tabs" id="isoTabs" aria-label="ISOImager"><a href="#isoimager/write" id="isoTabWrite">Write</a><a href="#isoimager/verify" id="isoTabVerify">Verify</a><a href="#isoimager/create" id="isoTabCreate">Create</a><a href="#isoimager/backup" id="isoTabBackup">Back up</a></nav>
       <div class="card sd-inst" id="isoInst" hidden>
@@ -590,18 +590,23 @@
         </div>
       </div>
       <div class="iw-grid" id="isoCreate" hidden>
-        <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the folder<span class="tip">Everything in it goes in the ISO. If it’s an unpacked installer (with isolinux, GRUB, EFI or Windows boot files), the ISO can start a PC.</span></h3>
-          <div class="iw-file"><input id="isoCrSrc" placeholder="/home/pi/my-files" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="isoCrBrowse">Browse…</button></div>
+        <div class="card iw-step iw-wide">
+          <h3><span class="stepn">1</span>Choose what goes in it<span class="tip">Tick files and folders. A ticked folder takes everything in it; open it to untick some of what’s inside. One folder on its own: what’s inside it goes at the top of the ISO, so an unpacked installer (with isolinux, GRUB, EFI or Windows boot files) can start a PC. Several items: each goes at the top under its own name.</span></h3>
+          <div class="ipick" id="isoPick">
+            <div class="ipick-head"><button type="button" class="btn small ghost" id="isoPickUp" aria-label="Up one folder">↑ Up</button><div class="ipick-path" id="isoPickPath"></div></div>
+            <div class="ipick-list" id="isoPickList" role="list"></div>
+            <div class="ipick-foot"><span id="isoPickSum" aria-live="polite">Nothing ticked yet.</span><span class="ipick-key"><i class="ipick-box on"></i>whole folder <i class="ipick-box part"></i>some of it</span><button type="button" class="linkbtn" id="isoPickClear">Clear</button></div>
+          </div>
+          <label class="check" id="isoCrWholeL" hidden><input type="checkbox" id="isoCrWhole"> <span>Put the folder itself in the ISO, not just what’s inside it<span class="tip">Off: what’s inside the folder goes at the top of the ISO, which an unpacked installer needs to boot.</span></span></label>
         </div>
         <div class="card iw-step">
-          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need about the folder’s size free. FAT drives can’t hold an ISO over 4 GB. A .sha256 file is saved next to the ISO.</span></h3>
+          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need about the size of what you ticked free. FAT drives can’t hold an ISO over 4 GB. A .sha256 file is saved next to the ISO.</span></h3>
           <div class="iw-file"><input id="isoCrDir" placeholder="/home/pi" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="isoCrDirBrowse">Browse…</button></div>
           <label class="field"><span>File name</span><input id="isoCrName" autocomplete="off" spellcheck="false" placeholder="my-files.iso"></label>
         </div>
         <div class="card iw-step iw-go">
           <h3><span class="stepn">3</span>Create</h3>
-          <label class="field"><span id="isoCrLabelL">Disc label (optional)</span><span class="tip" data-at="isoCrLabelL">Up to 32 characters. Empty: the label an unpacked installer’s boot menu asks for, or else the folder’s name.</span><input id="isoCrLabel" autocomplete="off" spellcheck="false" maxlength="32"></label>
+          <label class="field"><span id="isoCrLabelL">Disc label (optional)</span><span class="tip" data-at="isoCrLabelL">Up to 32 characters. Empty: the label an unpacked installer’s boot menu asks for, or else the folder’s name (for several items, the ISO’s name).</span><input id="isoCrLabel" autocomplete="off" spellcheck="false" maxlength="32"></label>
           <label class="check"><input type="checkbox" id="isoCrBoot" checked> <span>Bootable, if the folder has boot files<span class="tip">Off: a plain data disc.</span></span></label>
           <label class="check"><input type="checkbox" id="isoCrOver"> <span>Replace an ISO with the same name<span class="tip">If this is off and the file is already there, nothing is made.</span></span></label>
           <p class="muted small-note">On a Raspberry Pi, a GRUB-based ISO made here starts from a DVD or on UEFI, but gets no BIOS boot code for USB sticks.</p>
