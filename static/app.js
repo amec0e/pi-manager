@@ -224,7 +224,10 @@
       if (o.preLog && o.pre) logPaint($('modalPre'), o.pre);
       $('modalForm').classList.toggle('wide', !!o.wide); $('modalCancel').hidden = !!o.info;
       $('modalField2').hidden = !o.label2; $('modalLabel2').textContent = o.label2 || ''; $('modalInput2').value = o.value2 || '';
-      inp.type = o.type || 'text'; inp.value = o.value || ''; inp.autocomplete = o.type === 'password' ? 'off' : 'off';
+      inp.type = o.type || 'text'; inp.value = o.value || '';
+      // The admin password goes with its own name ("pi-manager admin"), so a browser that offers to save it keeps it apart
+      // from the sign-in password instead of replacing that one. Other passwords (an archive's) aren't offered for saving.
+      inp.autocomplete = o.admin ? 'current-password' : 'off'; $('modalUser').disabled = !o.admin;
       $('modalOk').textContent = o.ok || 'OK';
       $('modalAlt').hidden = !o.alt; $('modalAlt').textContent = o.alt || ''; $('modalCancel').textContent = o.cancel || 'Cancel';
       $('modalOk').className = 'btn ' + (o.danger ? 'danger' : 'primary');
@@ -277,7 +280,11 @@
     $('loginBtn').disabled = true;
     api('login', { password: $('pw').value, remember: $('remember').checked }, { quiet: true }).then(function (d) {
       $('loginBtn').disabled = false;
-      if (d.status === 200) { $('pw').value = ''; refreshState().then(function (s) { if (s && s.auth) enter(s); }); }
+      if (d.status === 200) {
+        // The box keeps the password until the sign-in page has gone, so a browser can tell the sign-in worked and offer to
+        // save it right away (Safari otherwise waits for the next page you open); it's emptied a moment later.
+        refreshState().then(function (s) { if (s && s.auth) enter(s); setTimeout(function () { if ($('login').hidden) $('pw').value = ''; }, 1500); });
+      }
       else showLogin(d.error || 'Sign-in failed.');
     }, function () { $('loginBtn').disabled = false; showLogin('The Pi did not answer.'); });
   });
@@ -347,9 +354,9 @@
     var err = '';
     for (;;) {
       var pw = await ask(once
-        ? { title: 'Admin password needed', type: 'password', label: 'Admin password', ok: 'Continue', err: err,
+        ? { title: 'Admin password needed', type: 'password', admin: true, label: 'Admin password', ok: 'Continue', err: err,
             text: (what || 'This') + ' needs the admin password. It\u2019s used for this one change only: admin mode locks again as soon as it\u2019s done.' }
-        : { title: 'Unlock admin mode', type: 'password', label: 'Admin password', ok: 'Unlock for 10 minutes', err: err,
+        : { title: 'Unlock admin mode', type: 'password', admin: true, label: 'Admin password', ok: 'Unlock for 10 minutes', err: err,
             text: 'For 10 minutes, everything you do here runs as root: you can change any file (including system files), end any process and restart services. Lock it again as soon as you are done.' });
       if (pw === null) return;
       if (!pw) { err = 'Type the admin password.'; continue; }
@@ -1781,26 +1788,6 @@
     if (DV.qs[k.name]) DV.qs[k.name].fp = k.fp;
     ptRender();
   }
-  // The extra unlock for the drive the Pi runs from: for one live backup only (SD Imager; nothing on it is ever changed).
-  // The Pi ends it as the backup starts; the backup carries on to the end. what: 'backup'
-  async function unlockSys(what) {
-    if (!S.adminAvailable) { flash('error', 'This needs admin unlock, which is turned off. Re-run setup to turn it on.'); return false; }
-    var err = '';
-    for (;;) {
-      var pw = await ask({ title: 'Unlock the system drive', type: 'password', label: 'Admin password', ok: what === 'backup' ? 'Unlock and back up' : 'Unlock and apply', danger: true, err: err,
-        text: 'The Pi is running from this drive. The admin password unlocks it for ' + (what === 'backup' ? 'this one backup (a live copy)' : 'these changes only') +
-          ', and it locks again as soon as ' + (what === 'backup' ? 'the backup starts' : 'they start') + '. The partitions the running system uses, like / and /boot/firmware, always stay locked. ' +
-          (what === 'backup' ? '' : W('A mistake here can stop the Pi from starting, so check each change before you apply it.')) });
-      if (pw === null) return false;
-      if (!pw) { err = 'Type the admin password.'; continue; }
-      var d = await api('admin/unlock', { password: pw, system: true });
-      if (d.status === 200) { S.admin = d.admin; S.adminAt = Date.now(); S.adminSys = true; ONCE.on = true; ONCE.last = Date.now(); paintAdmin(); return true; }
-      if (d.status === 401) return false;
-      if (d.status === 429 || d.status === 503) { flash('error', d.error || 'Unlock failed.'); return false; }
-      err = d.status === 403 ? (d.error || 'Wrong admin password.') + ' Try again.' : (d.error || 'Unlock failed.');
-    }
-  }
-
   // the file picker (SD Imager sets PICK for its own files and folders)
   var PICK = null;
   async function pickOpen(path) {
@@ -1891,8 +1878,8 @@
   }
   function sdInstPaint() { if (SD.info) { toolCard('sd', 'SD Imager', SD.info); sdCheck(); } }
   $('sdInstBtn').addEventListener('click', function () { toolInstall('sd', 'SD Imager', 'versions/sdimager', SD.info, sdLoad); });
-  function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased, sys: system drives can be picked (live backup)}
-    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysBackup); }) : [];
+  function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased}. Protected drives are never offered.
+    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect; }) : [];
     var cur = (box.querySelector('input:checked') || {}).value;
     box.textContent = '';
     if (opt.none) {
@@ -1908,16 +1895,16 @@
       l.appendChild(r); l.appendChild(diskIcon(k.kind));
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
       t.appendChild(diskLines(k, [ro ? 'Read-only (is the card\u2019s lock switch on?)' : '',
-        k.protect ? (k.bootMount ? 'The Pi\u2019s boot files are mounted from it' : 'System drive') + ': copied live, asks for the admin password' : '',
         k.copyOf ? '\u26a0\ufe0e A copy of the drive the Pi runs from (the same partition IDs)' : '']));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No card found. Put the card in a USB reader and plug it in (the card the Pi starts from is never offered).' }));
     var hid = DV.data ? DV.data.disks.filter(function (k) { return k.protect && disks.indexOf(k) < 0; }) : [], prot = hid.length;
-    if (prot) box.appendChild(el('div', { cls: 'muted small-note', text: prot + ' protected drive' + (prot > 1 ? 's are' : ' is') + ' not offered (the drive the Pi starts from and drives the system uses).' }));
+    if (prot) box.appendChild(el('div', { cls: 'muted small-note', text: prot + ' protected drive' + (prot > 1 ? 's are' : ' is') + ' not offered (the drive the Pi starts from and drives the system uses).' +
+      (opt.backup ? ' To back up the Pi\u2019s own card, shut the Pi down and put the card in a USB reader on another Pi or computer.' : '') }));
   }
   function sdRender() {
-    sdDiskList($('sdBkDisks'), 'sdbkdisk', { sys: true });
+    sdDiskList($('sdBkDisks'), 'sdbkdisk', { backup: true });
     sdDiskList($('sdRsDisks'), 'sdrsdisk', { write: true });
     sdDiskList($('sdVfDisks'), 'sdvfdisk', { none: 'Don\u2019t compare with a card' });
     if (!$('sdBkDir').value) $('sdBkDir').value = show(S.home || '');
@@ -1953,14 +1940,11 @@
   }
   $('sdBkGo').addEventListener('click', async function () {
     var k = sdDisk('sdbkdisk'); if (!k) return;
-    if (!k.protect && !(await needAdmin('SD Imager'))) return;
-    k = diskByName(k.name); if (!k || (k.protect && !k.sysBackup)) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
+    if (!(await needAdmin('SD Imager'))) return;
+    k = diskByName(k.name); if (!k || k.protect) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
-      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + '. ' + (k.protect
-        ? 'The Pi is running from this drive, so it\u2019s copied live: nothing is unmounted, and ' + W('files that change during the copy (logs, databases) may not match in the image. Stop busy programs first if you can.') + ' The drive itself is only read.'
-        : 'The card is set read-only while it\u2019s read, and its partitions are unmounted first.') + ' This can take a while on a slow card reader.' }))) return;
-    if (k.protect && !(await unlockSys('backup'))) return;          // the password covers just this backup
+      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + '. The card is set read-only while it\u2019s read, and its partitions are unmounted first. This can take a while on a slow card reader.' }))) return;
     sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: +sdVal('sdbkextra'), compress: sdVal('sdbkcomp') || '',
       compare: $('sdBkCompare').checked, autoexpand: $('sdBkAuto').checked, overwrite: $('sdBkOver').checked });
   });

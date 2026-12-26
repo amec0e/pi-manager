@@ -20,7 +20,7 @@
     <p class="muted" id="loginHost">Sign in to manage this Pi</p>
     <div id="loginMsg"></div>
     <form id="loginForm" autocomplete="on">
-      <input type="text" name="username" autocomplete="username" value="pi-manager" hidden>
+      <input type="text" name="username" autocomplete="username" value="pi-manager" class="sr" tabindex="-1" aria-hidden="true">
       <label class="field"><span>Password</span><input type="password" id="pw" autocomplete="current-password" required maxlength="4096"></label>
       <label class="check"><input type="checkbox" id="remember"> Keep me signed in on this device for 30 days</label>
       <button type="submit" class="btn primary wide" id="loginBtn">Sign in</button>
@@ -444,7 +444,7 @@
       </div>
       <div class="iw-grid" id="sdBackup" hidden>
         <div class="card iw-step">
-          <div class="iw-head"><h3><span class="stepn">1</span>Choose the card<span class="tip">Put the card in a USB reader. The backup only reads the card and never changes it. Plugged-in drives are listed; the drive the Pi runs from is offered after Unlock system drives, and is then copied live.</span></h3><button type="button" class="btn small ghost" id="sdBkRefresh">Refresh</button></div>
+          <div class="iw-head"><h3><span class="stepn">1</span>Choose the card<span class="tip">Put the card in a USB reader. The backup only reads the card and never changes it. Plugged-in drives are listed. The drive the Pi runs from isn't: to back it up, shut the Pi down and put its card in a USB reader.</span></h3><button type="button" class="btn small ghost" id="sdBkRefresh">Refresh</button></div>
           <div id="sdBkDisks" class="iw-disks"></div>
         </div>
         <div class="card iw-step">
@@ -802,6 +802,7 @@
   <form id="modalForm" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <h3 id="modalTitle"></h3>
     <p id="modalText" class="muted"></p>
+    <input type="text" id="modalUser" name="username" autocomplete="username" value="pi-manager admin" class="sr" tabindex="-1" aria-hidden="true" disabled>
     <label class="field" id="modalField"><span id="modalLabel"></span><input id="modalInput" autocomplete="off" maxlength="4096"></label>
     <pre id="modalPre" class="modal-pre" hidden></pre>
     <label class="field" id="modalField2" hidden><span id="modalLabel2"></span><input id="modalInput2" autocomplete="off" maxlength="4096"></label>

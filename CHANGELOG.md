@@ -4,6 +4,19 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.6 (saving the password in the browser; SD Imager locks the system drive)
+
+- Signing in lets the browser see straight away that it worked, so Safari offers to save the password right after
+  you sign in, not when you open the next page. The sign-in page names its account more reliably for password
+  managers.
+- The admin password is offered for saving under its own name ("pi-manager admin"), so a saved admin password no
+  longer replaces the saved sign-in password (which made the browser ask again). Archive passwords aren't offered for
+  saving.
+- SD Imager no longer backs up the drive the Pi is running from (or any drive the system uses), the same lock as
+  Partition Manager. A copy of a running system can come out inconsistent, because files such as logs and databases
+  change while it's being read, and the image may then not start cleanly. To back up the Pi's own card, shut the Pi
+  down and put the card in a USB reader on another Pi or computer.
+
 ## 2.27.5 (the drive the Pi runs from is locked; the copy warning in gold)
 
 - The drive the Pi runs from, and drives the system uses, can no longer be changed at all: the extra unlock for

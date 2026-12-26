@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.5"
+VERSION = "2.27.6"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -660,10 +660,6 @@ def elev_ok(t):
 def sys_ok(t):
     """The admin unlock behind this token was the extra one for the system drives."""
     return elev_ok(t) and _th(t) in sys_tokens
-
-
-def req_sys():
-    return bool(getattr(REQ, "sys", False))
 
 
 # ----------------------------------------------------------------------------- safe paths
@@ -4832,10 +4828,9 @@ def disks():
         disk["bootMount"] = m.group(1) if m else None
         # The drive the Pi runs from and drives the system uses are never changed here (changing the partitions of a
         # running system can stop it from starting, and the kernel can't take a new layout while they're in use):
-        # they're shown read-only. A live backup with SD Imager only reads it (with the extra unlock); a copy that
-        # holds the Pi's boot files right now isn't backed up either, until they're mounted from the right drive.
+        # they're shown read-only. SD Imager doesn't back them up either: a copy of a system that's running can come
+        # out inconsistent (files change while it's read), so a card is backed up from a USB reader instead.
         disk["sysEdit"] = False
-        disk["sysBackup"] = bool(disk["protect"]) and disk["protect"] != PROT_CFG and not disk["bootMount"]
         disk["fp"] = fingerprint(disk)
         disk["mounts"] = mnt.get(n, [])
         parts = []
@@ -5408,8 +5403,8 @@ def ventoy_run(j):
 #  Versions card or the SD Imager page to /usr/local/sbin (since 2.23.0 it no longer comes in Pi-Manager's zip). It backs up a Pi card from a USB reader to a small image of just the used space, writes an
 #  image back (optionally growing it to fill the card), shrinks a full-size .img and verifies images. Here it
 #  always runs with --yes (the page asks first: typing the drive name for a restore). The drive the Pi starts from,
-#  and every protected drive, is refused before it starts, except a backup of a system drive with its one-change
-#  unlock: that one runs with --allow-mounted (a live copy of the running system).
+#  and every protected drive, is refused before it starts, for a backup too (never --allow-mounted: a live copy of a
+#  running system can be inconsistent).
 SDIMG_BIN = CFG.get("sdimager_bin") or "/usr/local/sbin/sdimager"
 SDIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "sdimager.sha256")   # SHA-256 of the copy Pi-Manager installed (root-only; the uninstaller checks it)
 SDIMG_OPS = ("backup", "restore", "shrink", "verify")
@@ -5655,12 +5650,8 @@ def _sdimg_file(rel, exts, what):
     return os.path.join(ROOT, *parts), parts
 
 
-SDIMG_SYS_MOUNTS = ("/", "/boot", "/boot/firmware", "/boot/efi", "/usr", "/var", "/home")   # what sdimager itself treats as the system
-
-
 def _sdimg_disk(d, write):
-    """The drive for a job: never protected (the boot drive and drives the system uses), except a backup of a system
-    drive with the extra unlock: sdimager then copies the running system live (--allow-mounted)."""
+    """The drive for a job: never protected (the boot drive and drives the system uses), to read or to write."""
     name = str(d.get("dev") or "")
     if not DISK_RE.match(name):
         raise Fail(400, "Choose a drive.")
@@ -5668,13 +5659,7 @@ def _sdimg_disk(d, write):
     if not disk:
         raise Fail(404, "That drive isn't connected any more.", refresh=True)
     if disk["protect"]:
-        if write or not disk["sysBackup"]:
-            raise Fail(403, "%s can't be used here: %s." % (name, disk["protect"]), noAdmin=True)
-        if not req_sys():
-            raise Fail(403, "%s is a system drive (%s). It needs the admin password for this change: try again." % (name, disk["protect"]), sysLocked=True)
-        odd = [m for p in disk["parts"] for m in p["mounts"] if not m.startswith(USER_AREAS) and m not in SDIMG_SYS_MOUNTS]
-        if odd:
-            raise Fail(403, "%s has a partition mounted at %s. Unmount it first (only the system's own partitions can stay mounted)." % (name, odd[0]), noAdmin=True)
+        raise Fail(403, "%s can't be used here: %s." % (name, disk["protect"]), noAdmin=True)
     if not hmac.compare_digest(str(d.get("fp") or ""), disk["fp"]):
         raise Fail(409, "This drive changed since the page loaded (it may have been swapped). Check it and try again.", refresh=True)
     if write:
@@ -8876,7 +8861,7 @@ class H(BaseHTTPRequestHandler):
             comp = str(d.get("compress") or "")
             if comp not in ("", "gz", "xz", "zstd"):
                 raise Fail(400, "Compression should be none, gz, xz or zstd.")
-            argv += [disk["path"], out, "--extra", _sdimg_extra(d), "--yes"] + (["--allow-mounted"] if disk["protect"] else [])
+            argv += [disk["path"], out, "--extra", _sdimg_extra(d), "--yes"]
             if comp:
                 argv += ["--compress", comp]
             if not d.get("compare", True):

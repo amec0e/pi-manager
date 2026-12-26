@@ -32,6 +32,7 @@ h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em}
 .muted{color:var(--muted)}.hint{color:var(--muted);font-size:.85rem}
 .mono{font-family:var(--mono);font-size:.82rem}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+input.sr{position:absolute!important;width:1px!important;height:1px!important;min-height:0!important;padding:0!important;margin:0!important;border:0!important;opacity:0;pointer-events:none}
 .nojs{padding:2rem;text-align:center}
 
 /* buttons + fields */
