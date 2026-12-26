@@ -4,6 +4,27 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.4 (download several files as one zip; details on their own lines; a partition list in Partition Manager)
+
+- Files: select files and folders and press **Download as zip** (next to Move and Copy, and in the ⋯ menu of a
+  selected row) to get them in one .zip. A folder's ⋯ menu has **Download as a zip** too. The Pi makes the zip as it
+  sends it, so it starts at once and nothing is stored on the Pi (the browser shows no total size for that reason).
+  Folders go in with everything in them; files that are already compressed (photos, videos, archives) are stored as
+  they are, the rest is compressed quickly. The same checks apply as for a single download: links are never
+  followed, and in admin mode the root service reads the files. Links, special files and anything that can't be
+  read are left out and listed in "Not included.txt" inside the zip. Two zips can be made at a time.
+- A download stopped part-way in admin mode no longer leaves an error trace in Pi-Manager's log.
+- Partition Manager shows the drive's details as labelled lines (device, type, size, partition table, partitions,
+  drive ID) instead of one long dotted line, and lists the partitions and free space under the bar, the way the
+  Storage page does: name and device, file system and size, room used, where it's mounted. Picking a row picks it
+  like the bar does (also with the keyboard), and the selected partition's details are one per line, IDs included.
+- On a phone, bar pieces too narrow for their words show just their colour; the list under the bar has the words.
+- The same everywhere else details were crammed onto one dotted line: the drive pickers in SD Imager, ISOImager and
+  Ventoy (device, type, partitions, then any note on its own line), the Storage page's drive details and partition
+  rows, the Ventoy stick details, network interfaces and router forwards, the dashboard's network and disks, process
+  details, the Versions list, the progress lines of SD Imager, ISOImager and Ventoy, and notification subtitles.
+  A drive's or partition's IDs are one per line too.
+
 ## 2.27.3 (drive and partition IDs on the Storage page and in Partition Manager)
 
 - The Storage page and Partition Manager show each drive's ID (its partition table's disk identifier) and, for each

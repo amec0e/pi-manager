@@ -1020,7 +1020,8 @@
   });
   function netWho(o) {
     if (!o) return [el('span', { text: NT.data.full ? 'Unknown' : 'Hidden' }), el('span', { cls: 'nsub', text: NT.data.full ? 'not a program on the Pi' : 'another user\u2019s program (the admin helper can see it)' })];
-    return [el('span', { text: o.name }), el('span', { cls: 'nsub', text: (o.unit ? o.unit.replace(/\.service$/, '') + ' \u00b7 ' : '') + o.user + ' \u00b7 PID ' + o.pid })];
+    return [el('span', { text: o.name }), o.unit ? el('span', { cls: 'nsub', text: 'Service ' + o.unit.replace(/\.service$/, '') }) : null,
+      el('span', { cls: 'nsub', text: 'User ' + o.user + ', PID ' + o.pid })];
   }
   function netListenRender() {
     var d = NT.data, tb = $('netListen'); tb.textContent = '';
@@ -1096,15 +1097,13 @@
   function netIfRender() {
     var d = NT.data, box = $('netIf'); box.textContent = '';
     d.ifaces.filter(function (i) { return i.addrs.length || i.rx || i.tx; }).forEach(function (i) {
-      var meta = [NKIND[i.kind] || 'Network', i.up ? 'up' : 'down'];
-      if (i.ssid) meta.push('network \u201c' + i.ssid + '\u201d');
-      if (i.signal !== null && i.signal !== undefined) meta.push('signal ' + i.signal + ' dBm');
-      if (i.gw) meta.push('router ' + i.gw);
-      if (i.rx !== null && i.rx !== undefined) meta.push('received ' + fmt(i.rx) + ', sent ' + fmt(i.tx));
+      var meta = kvList([['Type', NKIND[i.kind] || 'Network'], ['State', i.up ? 'up' : 'down'], ['Wi-Fi network', i.ssid ? '\u201c' + i.ssid + '\u201d' : null],
+        ['Signal', i.signal !== null && i.signal !== undefined ? i.signal + ' dBm' : null], ['Router', i.gw || null, 'mono'],
+        ['Received', i.rx !== null && i.rx !== undefined ? fmt(i.rx) : null], ['Sent', i.rx !== null && i.rx !== undefined ? fmt(i.tx) : null]], 'tight meta');
       box.appendChild(el('div', { cls: 'netif' }, [
         el('div', { cls: 'top' }, [el('b', { text: i.name }), el('div', { cls: 'rates' }, [
           el('span', { text: '\u2193 ' + (i.rxRate !== undefined ? rate(i.rxRate) : '\u2026') }), el('span', { text: '\u2191 ' + (i.txRate !== undefined ? rate(i.txRate) : '\u2026') })])]),
-        el('div', { cls: 'meta', text: meta.join(' \u00b7 ') }),
+        meta,
         i.addrs.length ? el('div', { cls: 'ntags' }, i.addrs.filter(function (a) { return !a.temp; }).map(function (a) {
           return el('span', { cls: 'ntag' + (a.tag === 'public6' || a.tag === 'internet' ? ' warn' : '') }, [el('b', { text: NTAG[a.tag] || a.tag }), a.a + '/' + a.p]);
         })) : null]));
@@ -1142,13 +1141,12 @@
       row('Router IP:', u.external || 'not known');
       row('Router port:', m.ext + ' ' + m.proto.toUpperCase());
       row('Allowed from:', m.remote ? 'only ' + m.remote : 'anywhere on the internet');
-      var meta = [];
-      if (m.app) meta.push(m.app);
-      meta.push(m.lease ? 'closes in ' + (m.lease >= 3600 ? Math.round(m.lease / 3600) + ' h' : Math.max(1, Math.round(m.lease / 60)) + ' min') : 'stays open until removed');
+      if (m.app) row('Program:', m.app);
+      row('Closes:', m.lease ? 'in ' + (m.lease >= 3600 ? Math.round(m.lease / 3600) + ' h' : Math.max(1, Math.round(m.lease / 60)) + ' min') : 'not by itself (stays open until removed)');
       var li = el('li', { cls: me ? 'mine' : '' }, [
         el('div', { cls: 'nmap-head' }, [el('b', { cls: 'nmap-port', text: m.ext + '/' + m.proto.toLowerCase() }),
           el('span', { cls: 'chip ' + (me ? 'critical' : 'idle') }, [el('i'), me ? 'Open to the internet' : 'Another device'])]),
-        kv, el('div', { cls: 'nmap-meta muted', text: meta.join(' \u00b7 ') })]);
+        kv]);
       li.title = m.desc ? 'Router description: ' + m.desc : '';
       if (f) li.appendChild(netFixBox(f, true));
       ul.appendChild(li);
@@ -1217,6 +1215,40 @@
   function partName(p) { return p.label || p.partlabel || p.name; }
   function diskIcon(kind) { var x = document.createElement('span'); x.className = 'disk-icon'; x.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + (DICON[kind] || DICON.def) + '</svg>'; return x; }
   function seg(el2, color) { el2.style.setProperty('--seg', color); return el2; }
+  // Details as labelled lines ("Device /dev/sda", then "Type USB drive" under it), not one long dotted line.
+  // rows: [label, value (text, node or a list of them), value class]; rows with no value are left out.
+  function kvList(rows, cls) {
+    var dl = el('dl', { cls: 'kvl' + (cls ? ' ' + cls : '') });
+    rows.forEach(function (r) {
+      if (!r || r[1] === null || r[1] === undefined || r[1] === '' || r[1] === false) return;
+      dl.appendChild(el('dt', { text: r[0] }));
+      dl.appendChild(el('dd', { cls: r[2] || '' }, [].concat(r[1])));
+    });
+    return dl;
+  }
+  function ptName(t) { return t === 'gpt' ? 'GPT' : t ? 'MBR' : ''; }
+  // a drive's details, for the drive pickers (SD Imager, ISOImager, Ventoy): one line each; notes go under them
+  function diskLines(k, notes) {
+    var box = el('div', { cls: 'dlines' });
+    box.appendChild(kvList([['Device', k.path, 'mono'], ['Type', KIND[k.kind] || 'Drive'],
+      ['Partitions', k.parts && k.parts.length ? k.parts.map(partName).join(', ') : null]], 'tight'));
+    (notes || []).forEach(function (n) { if (n) box.appendChild(el('div', { cls: 'dnote', text: n })); });
+    return box;
+  }
+  // a partition's cells, as on the Storage page: name and device, file system and size, room used, where it's mounted
+  function partCells(p, disk) {
+    var n = el('td', { cls: 'pnm' }); n.appendChild(seg(el('span', { cls: 'swatch' }), FS_COLOR[p.fstype] || '#6b7385'));
+    n.appendChild(el('strong', { text: partName(p) })); n.appendChild(el('div', { cls: 'muted mono', text: p.path }));
+    var ids = !p.pend && idLine(p, disk); if (ids) n.appendChild(ids);
+    var fs = el('td', { cls: 'pfs' }, [el('div', { text: fsName(p) }), el('div', { cls: 'muted', text: fmt(p.size) })]);
+    var u = el('td', { cls: 'use' });
+    if (p.total) {
+      u.appendChild(el('div', {}, [el('b', { cls: 'pfree', text: fmt(p.avail || 0) + ' free' })]));
+      u.appendChild(el('div', { cls: 'muted', text: fmt(p.used) + ' used of ' + fmt(p.total) }));
+      var b = el('div', { cls: 'bar' }), bi = el('span'); bi.style.width = Math.round(100 * p.used / Math.max(1, p.total)) + '%'; b.appendChild(bi); u.appendChild(b);
+    } else u.appendChild(el('span', { cls: 'muted', text: p.pend ? '' : p.mounts.length ? '' : 'not mounted' }));
+    return [n, fs, u, el('td', { cls: 'mp', text: p.mounts.join(', ') })];
+  }
   async function driveLoad() {
     var d = await api('storage');
     if (d.status !== 200) { if (d.status !== 401) $('stSum').textContent = d.error || 'Couldn\u2019t list the drives.'; return null; }
@@ -1278,8 +1310,8 @@
       head.appendChild(diskIcon(k.kind));
       var t = el('div', { cls: 'disk-title' });
       t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.pttype ? ' \u00b7 ' + (k.pttype === 'gpt' ? 'GPT' : 'MBR') : ' \u00b7 no partition table') + (k.backing ? ' \u00b7 ' + k.backing : '') }));
-      if (k.ptuuid) t.appendChild(el('div', { cls: 'idline' }, [idChip('ID', k.ptuuid, k.name)]));
+      t.appendChild(kvList([['Device', k.path, 'mono'], ['Type', KIND[k.kind] || 'Drive'], ['Partition table', ptName(k.pttype) || 'none'],
+        ['Image file', k.backing || null, 'mono'], ['Drive ID', k.ptuuid ? idChip('ID', k.ptuuid, k.name, true) : null]], 'tight'));
       head.appendChild(t);
       if (k.protect) head.appendChild(el('span', { cls: 'badge ' + (/starts from/.test(k.protect) ? 'boot' : 'lock'), text: /starts from/.test(k.protect) ? '\ud83d\udd12 Boot drive' : '\ud83d\udd12 Protected' }));
       var acts = el('div', { cls: 'disk-actions' });
@@ -1310,19 +1342,7 @@
       var tb = el('table', { cls: 'ptable2' }), body = el('tbody');
       if (!k.parts.length) body.appendChild(el('tr', {}, [el('td', { cls: 'muted', text: k.pttype ? 'No partitions yet.' : 'Not partitioned. Use the Partition Manager to set it up.' })]));
       k.parts.forEach(function (p) {
-        var tr = el('tr');
-        var n = el('td'); n.appendChild(seg(el('span', { cls: 'swatch' }), FS_COLOR[p.fstype] || '#6b7385'));
-        n.appendChild(el('strong', { text: partName(p) })); n.appendChild(el('div', { cls: 'muted mono', text: p.path }));
-        var ids = idLine(p, k.name); if (ids) n.appendChild(ids);
-        tr.appendChild(n);
-        tr.appendChild(el('td', { text: fsName(p) + ' \u00b7 ' + fmt(p.size) }));
-        var u = el('td', { cls: 'use' });
-        if (p.total) {
-          u.appendChild(el('span', {}, [el('b', { cls: 'pfree', text: fmt(p.avail || 0) + ' free' }), ' \u00b7 ' + fmt(p.used) + ' used of ' + fmt(p.total)]));
-          var b = el('div', { cls: 'bar' }), bi = el('span'); bi.style.width = Math.round(100 * p.used / Math.max(1, p.total)) + '%'; b.appendChild(bi); u.appendChild(b);
-        } else u.appendChild(el('span', { cls: 'muted', text: p.mounts.length ? '' : 'not mounted' }));
-        tr.appendChild(u);
-        var mp = el('td', { cls: 'mp', text: p.mounts.join(', ') }); tr.appendChild(mp);
+        var tr = el('tr', {}, partCells(p, k.name));
         var a = el('td', { cls: 'acts' });
         if (p.mounts.length && S.whole) a.appendChild(el('button', { type: 'button', cls: 'btn small', text: 'Browse' })).addEventListener('click', function () { go(p.mounts[0].replace(/^\/+/, '')); });
         if (!k.protect && !p.systemMount) {
@@ -1351,8 +1371,9 @@
     m.forEach(function (p) { free += p.avail || 0; total += p.total; used += p.used; });
     var pct = Math.round(100 * used / Math.max(1, total));
     box.appendChild(el('div', { cls: 'df-n' }, [el('b', { text: fmt(free) }), ' free']));
-    box.appendChild(el('div', { cls: 'df-sub', text: fmt(used) + ' used of ' + fmt(total) + ' (' + pct + '%)' + (m.length > 1 ? ' across ' + m.length + ' mounted partitions' : '') +
-      (m.length < k.parts.length ? ' \u00b7 ' + (k.parts.length - m.length) + ' not mounted' : '') + (unpart ? ' \u00b7 ' + fmt(unpart) + ' not partitioned' : '') }));
+    box.appendChild(el('div', { cls: 'df-sub', text: fmt(used) + ' used of ' + fmt(total) + ' (' + pct + '%)' + (m.length > 1 ? ' across ' + m.length + ' mounted partitions' : '') }));
+    if (m.length < k.parts.length) box.appendChild(el('div', { cls: 'df-sub', text: (k.parts.length - m.length) + (k.parts.length - m.length === 1 ? ' partition isn\u2019t' : ' partitions aren\u2019t') + ' mounted' }));
+    if (unpart) box.appendChild(el('div', { cls: 'df-sub', text: fmt(unpart) + ' isn\u2019t partitioned' }));
     var b = el('div', { cls: 'bar df-bar' + (pct >= 90 ? ' hot' : '') }), bi = el('span'); bi.style.width = pct + '%'; b.appendChild(bi); box.appendChild(b);
     return box;
   }
@@ -1366,6 +1387,7 @@
       var b = el(big ? 'button' : 'div', { cls: 'pseg' + (it.free ? ' free' : '') });
       if (big) b.type = 'button';
       b.style.flex = String(Math.max(it.size / k.size, big ? 0.05 : 0.025));   // small pieces stay visible and clickable
+      if (it.size / k.size < 0.12) b.classList.add('tiny');                  // too narrow for its words on a phone (the list under it has them)
       if (it.p) {
         seg(b, FS_COLOR[it.p.fstype] || '#6b7385');
         b.appendChild(el('span', { text: partName(it.p) })); b.appendChild(el('small', { text: fsName(it.p) + ' \u00b7 ' + fmt(it.p.size) }));
@@ -1497,8 +1519,8 @@
   function idOthers(v, disk) {                      // the other drives with this ID
     return Object.keys(ID_OWN[String(v || '').toLowerCase()] || {}).filter(function (n) { return n !== disk; });
   }
-  function idChip(label, v, disk) {                 // "ID 1a2b3c4d", marked when another drive has it too
-    var o = idOthers(v, disk), c = el('span', { cls: 'idv' + (o.length ? ' shared' : ''), text: label + ' ' + v });
+  function idChip(label, v, disk, bare) {           // "ID 1a2b3c4d" (bare: the value alone), marked when another drive has it too
+    var o = idOthers(v, disk), c = el('span', { cls: 'idv' + (o.length ? ' shared' : ''), text: bare ? v : label + ' ' + v });
     c.title = o.length ? 'Another drive has the same ID: ' + o.map(function (n) { return '/dev/' + n; }).join(', ') + ' (one is a copy of the other)' : label === 'ID' ? 'The partition table\u2019s ID (disk identifier)' : label === 'PARTUUID' ? 'The partition\u2019s ID' : 'The file system\u2019s ID';
     return c;
   }
@@ -1560,7 +1582,7 @@
     });
     var k = diskByName(want);
     if (!k || (k.protect && !k.sysEdit)) k = diskByName(first);
-    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptLegend').textContent = ''; $('ptQueue').hidden = true; $('ptSys').hidden = true; return; }
+    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptQueue').hidden = true; $('ptSys').hidden = true; return; }
     sel.value = k.name;
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
     var v = pmSim(k), locked = pmLocked(k);
@@ -1572,15 +1594,43 @@
         'Apply asks for the admin password, for those changes only. Partitions it uses (marked In use) always stay locked.';
     }
     $('ptTable').hidden = locked || k.parts.some(function (p) { return p.inUse; });
-    $('ptInfo').textContent = k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + ' \u00b7 ' + fmt(k.size) + ' \u00b7 ' + (v.pttype ? (v.pttype === 'gpt' ? 'GPT' : 'MBR') + ' partition table' : 'no partition table yet') +
-      (v.parts.length ? ' \u00b7 ' + v.parts.length + (v.parts.length === 1 ? ' partition' : ' partitions') : '') + (pmOps(k).length ? ' (after the pending changes)' : '');
-    if (k.ptuuid && !pmOps(k).length) { $('ptInfo').appendChild(document.createTextNode(' \u00b7 ')); $('ptInfo').appendChild(idChip('ID', k.ptuuid, k.name)); }
+    var pend = pmOps(k).length > 0;
+    $('ptInfo').textContent = '';
+    $('ptInfo').appendChild(kvList([['Device', k.path, 'mono'], ['Type', KIND[k.kind] || 'Drive'], ['Size', fmt(k.size)],
+      ['Partition table', (ptName(v.pttype) || 'none yet') + (pend && v.pttype !== k.pttype ? ' (after the pending changes)' : '')],
+      ['Partitions', (v.parts.length ? String(v.parts.length) : 'none') + (pend ? ' (after the pending changes)' : '')],
+      ['Drive ID', k.ptuuid && !pend ? idChip('ID', k.ptuuid, k.name, true) : null]]));
     var bar = diskBar(v, true); $('ptBar').replaceWith(bar); bar.id = 'ptBar';
-    var lg = $('ptLegend'); lg.textContent = '';
-    var seen = {};
-    v.parts.forEach(function (p) { var n = fsName(p); if (!seen[n]) { seen[n] = 1; lg.appendChild(seg(el('span', { text: n }), FS_COLOR[p.fstype] || '#6b7385')); } });
+    ptListPaint(k, v);
     if (!quiet || !DV.sel.key) ptSelPaint(k, v);
     ptQueuePaint(k);
+  }
+  // the partitions and free space under the bar, one row each and readable on a phone; a row picks it like the bar does
+  function ptListPaint(k, v) {
+    var tb = $('ptList'); tb.textContent = '';
+    var items = v.parts.map(function (p) { return { start: p.start, p: p }; });
+    v.free.forEach(function (f) { if (f.size >= 16 * 1048576) items.push({ start: f.start, f: f }); });   // (the small gaps that keep partitions aligned are only in the bar)
+    items.sort(function (a, b) { return a.start - b.start; });
+    var body = el('tbody');
+    items.forEach(function (it) {
+      var key = it.p ? 'p' + it.p.partn : 'f' + it.start, tr;
+      if (it.p) {
+        tr = el('tr', {}, partCells(it.p, k.name));
+        var tag = it.p.pend === 'new' ? 'New' : it.p.pend ? 'Changed' : it.p.inUse ? 'In use' : '';
+        if (tag) tr.firstChild.querySelector('strong').after(el('span', { cls: 'pm-tag' + (it.p.pend ? ' pend' : ''), text: tag }));
+      } else {
+        var n = el('td', { cls: 'pnm' }, [el('span', { cls: 'swatch free' }), el('strong', { text: 'Free space' })]);
+        tr = el('tr', { cls: 'free' }, [n, el('td', { cls: 'pfs' }, [el('div', { text: fmt(it.f.size) }), el('div', { cls: 'muted', text: 'not partitioned' })]), el('td'), el('td')]);
+      }
+      tr.tabIndex = 0; tr.setAttribute('role', 'button');
+      tr.setAttribute('aria-label', (it.p ? partName(it.p) + ' (' + it.p.path + ')' : 'Free space, ' + fmt(it.f.size)) + ': show what can be done with it');
+      if (DV.sel && DV.sel.key === key) { tr.classList.add('sel'); tr.setAttribute('aria-current', 'true'); }
+      var pick = function () { DV.sel = { disk: k.name, key: key }; ptRender(); };
+      tr.addEventListener('click', function (ev) { if (!ev.target.closest('button,a')) pick(); });
+      tr.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } });
+      body.appendChild(tr);
+    });
+    tb.appendChild(body);
   }
   pickSelect($('ptDisk'), { cls: 'pick field-pick' });
   $('ptDisk').addEventListener('change', function () { DV.sel = { disk: $('ptDisk').value }; ptRender(); });
@@ -1593,12 +1643,12 @@
     var btns = el('div', { cls: 'pm-btns' });
     var b = function (label, fn, cls) { btns.appendChild(el('button', { type: 'button', cls: 'btn small ' + (cls || ''), text: label })).addEventListener('click', fn); };
     if (p) {
-      box.appendChild(el('h4', { text: partName(p) + ' (' + p.path + ')' + (p.pend === 'new' ? ' \u00b7 new' : p.pend ? ' \u00b7 changed' : '') }));
-      var kv = el('div', { cls: 'kvs' });
-      [['File system', fsName(p)], ['Size', fmt(p.size)], ['Starts at', fmt(p.start)], ['Used', p.total ? fmt(p.used) + ' of ' + fmt(p.total) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
-       ['Mounted at', p.mounts.join(', ') || 'not mounted'], ['Label', p.label || '\u2013']].forEach(function (r) { var s2 = el('span'); s2.appendChild(document.createTextNode(r[0] + ': ')); s2.appendChild(el('b', { text: r[1] })); kv.appendChild(s2); });
-      box.appendChild(kv);
-      var pids = !p.pend && idLine(p, k.name); if (pids) box.appendChild(pids);
+      box.appendChild(el('h4', { text: partName(p) + (p.pend === 'new' ? ' (new)' : p.pend ? ' (changed)' : '') }));
+      box.appendChild(kvList([['Device', p.path, 'mono'], ['File system', fsName(p)], ['Size', fmt(p.size)], ['Starts at', fmt(p.start)],
+        ['Used', p.total ? fmt(p.used) + ' of ' + fmt(p.total) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
+        ['Mounted at', p.mounts.join(', ') || 'not mounted', p.mounts.length ? 'mono' : ''], ['Label', p.label || '\u2013'],
+        ['PARTUUID', !p.pend && p.partuuid ? idChip('PARTUUID', p.partuuid, k.name, true) : null],
+        ['UUID', !p.pend && p.uuid ? idChip('UUID', p.uuid, k.name, true) : null]], 'pm-kv'));
       if (p.inUse) box.appendChild(el('p', { cls: 'pm-inuse', text: 'In use: the running system needs this partition (' + (p.mounts.join(', ') || 'swap') + '), so it can\u2019t be changed while the Pi runs from it.' }));
       else if (!locked) {
         if (!p.pend && !q) { if (p.mounts.length) b('Unmount', function () { stMount(k, p, false); }, 'ghost'); else if (p.fstype) b('Mount', function () { stMount(k, p, true); }, 'ghost'); }
@@ -1608,11 +1658,11 @@
         b('Delete\u2026', function () { ptDelete(k, v, p); }, 'ghost danger-text');
       }
     } else if (f) {
-      box.appendChild(el('h4', { text: 'Free space \u00b7 ' + fmt(f.size) }));
-      box.appendChild(el('div', { cls: 'kvs', text: 'From ' + fmt(f.start) + ' to ' + fmt(f.end + 1) + ' on ' + k.name + '.' }));
+      box.appendChild(el('h4', { text: 'Free space' }));
+      box.appendChild(kvList([['Size', fmt(f.size)], ['From', fmt(f.start)], ['To', fmt(f.end + 1)], ['Drive', k.path, 'mono']], 'pm-kv'));
       if (!locked) b('New partition\u2026', function () { ptCreate(k, v, f); }, 'primary');
     } else {
-      box.appendChild(el('div', { cls: 'muted', text: v.pttype ? 'Click a partition or free space in the bar above.' : 'This drive has no partition table. Create one to start: GPT for most uses, MBR for older devices and some bootable sticks.' }));
+      box.appendChild(el('div', { cls: 'muted', text: v.pttype ? 'Pick a partition or free space, in the bar or the list above.' : 'This drive has no partition table. Create one to start: GPT for most uses, MBR for older devices and some bootable sticks.' }));
       if (!v.pttype && !locked) b('New partition table\u2026', function () { ptTable(k, v); }, 'primary');
     }
     box.appendChild(btns);
@@ -1855,7 +1905,9 @@
       r.addEventListener('change', sdCheck);
       l.appendChild(r); l.appendChild(diskIcon(k.kind));
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') + (k.protect ? ' \u00b7 ' + (k.bootMount ? 'the Pi\u2019s boot files are mounted from it' : 'system drive') + ': copied live, asks for the admin password' : '') + (k.copyOf ? ' \u00b7 a copy of the drive the Pi runs from' : '') }));
+      t.appendChild(diskLines(k, [ro ? 'Read-only (is the card\u2019s lock switch on?)' : '',
+        k.protect ? (k.bootMount ? 'The Pi\u2019s boot files are mounted from it' : 'System drive') + ': copied live, asks for the admin password' : '',
+        k.copyOf ? 'A copy of the drive the Pi runs from' : '']));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No card found. Put the card in a USB reader and plug it in (the card the Pi starts from is never offered).' }));
@@ -1942,7 +1994,7 @@
     var st = [];
     if (j.error) st.push(j.error.replace(/\s*\(see above\)/, ' (see SD Imager\u2019s output below)'));
     (j.warnings || []).forEach(function (w) { st.push('Warning: ' + w); });
-    $('sdStats').textContent = st.join(' \u00b7 ');
+    $('sdStats').textContent = st.join('\n');
     $('sdLog').textContent = j.log || '';
     $('sdCancel').hidden = !run;
     sdCheck();
@@ -2024,10 +2076,10 @@
     $('isoTime').textContent = ' ' + isoTime(j);
     $('isoBar').hidden = !run || pct === null; if (pct !== null) $('isoBar').value = pct;
     var st = [];
-    if (run && j.written) st.push(fmt(j.written) + (j.speedText ? ' \u00b7 ' + j.speedText : ''));
+    if (run && j.written) st.push(fmt(j.written) + ' done' + (j.speedText ? ', at ' + j.speedText : ''));
     if (j.error) st.push(j.error.replace(/\s*\(see above\)/, ' (see ISOImager\u2019s output below)'));
     (j.warnings || []).forEach(function (w) { st.push('Warning: ' + w); });
-    $('isoStats').textContent = st.join(' \u00b7 ');
+    $('isoStats').textContent = st.join('\n');
     $('isoLog').textContent = j.log || '';
     $('isoCancel').hidden = !run;
     isoCheck();
@@ -2072,7 +2124,7 @@
       r.addEventListener('change', isoCheck);
       l.appendChild(r); l.appendChild(diskIcon(k.kind));
       var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') }));
+      t.appendChild(diskLines(k, [ro ? 'Read-only (is the card\u2019s lock switch on?)' : '']));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No USB stick found. Plug one in, then press Refresh.' }));
@@ -2088,7 +2140,8 @@
       r.addEventListener('change', isoCheck);
       l.appendChild(r); l.appendChild(diskIcon('disk'));
       var t = el('span'); t.appendChild(el('strong', { text: x.model + (x.size ? ' \u00b7 ' + fmt(x.size) : '') }));
-      t.appendChild(el('small', { text: x.path + ' \u00b7 ' + (x.size ? (x.label ? 'disc \u201c' + x.label + '\u201d' : 'disc in the drive') + (x.fstype ? ' (' + x.fstype + ')' : '') : 'no disc in it') }));
+      t.appendChild(kvList([['Device', x.path, 'mono'], ['Disc', x.size ? (x.label ? '\u201c' + x.label + '\u201d' : 'in the drive') : 'none in it'],
+        ['File system', x.size && x.fstype ? x.fstype : null]], 'tight'));
       l.appendChild(t); box.appendChild(l);
     });
     if (!ds.length) box.appendChild(el('div', { cls: 'muted', text: 'No CD/DVD drive found. Plug a USB disc drive into the Pi, then press Refresh.' }));
@@ -2343,7 +2396,7 @@
       var t = el('span'), s = el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) });
       if (k.ventoy) s.appendChild(el('span', { cls: 'vt-badge', text: 'Ventoy' }));
       t.appendChild(s);
-      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (small ? ' \u00b7 too small (Ventoy needs 256 MB)' : '') }));
+      t.appendChild(diskLines(k, [small ? 'Too small (Ventoy needs 256 MB)' : '']));
       l.appendChild(t); box.appendChild(l);
     });
     if (!disks.length) box.appendChild(el('div', { cls: 'muted', text: 'No drive can be used. Plug in a USB stick (the drive the Pi starts from is never offered).' }));
@@ -2368,8 +2421,9 @@
     if (k.ventoy) {
       var v = c && c.v;
       info.textContent = c && c.loading ? 'Reading the Ventoy version on ' + k.name + '\u2026'
-        : v ? 'Has Ventoy ' + v.version + ' \u00b7 ' + (v.gpt ? 'GPT' : 'MBR') + ' \u00b7 Secure Boot ' + (v.secure ? 'on' : 'off') + '.' + (VT.info && VT.info.installed && v.version !== VT.info.installed ? ' Update brings it to ' + VT.info.installed + '.' : ' It\u2019s up to date.')
-        : c && c.err ? c.err : 'This looks like a Ventoy stick. ' + (adminLeft() ? '' : 'Unlock admin to see its version.');
+        : v ? '' : c && c.err ? c.err : 'This looks like a Ventoy stick. ' + (adminLeft() ? '' : 'Unlock admin to see its version.');
+      if (v && !(c && c.loading)) info.appendChild(kvList([['Ventoy on it', v.version], ['Partition table', v.gpt ? 'GPT' : 'MBR'], ['Secure Boot', v.secure ? 'on' : 'off'],
+        ['Update', VT.info && VT.info.installed ? (v.version !== VT.info.installed ? 'brings it to ' + VT.info.installed : 'not needed, it\u2019s up to date') : null]]));
     }
     vtCheck();
   }
@@ -2430,9 +2484,9 @@
     $('vtPct').textContent = j.state === 'running' ? pct + '%' : '';
     $('vtBar').style.width = (j.state === 'error' ? 0 : pct) + '%';
     var st = [];
-    if (j.state === 'done') st.push((j.gpt ? 'GPT' : 'MBR') + ' \u00b7 Secure Boot ' + (j.secure ? 'on' : 'off') + (j.before && j.mode === 'update' ? ' \u00b7 was ' + j.before : ''));
+    if (j.state === 'done') { st.push('Partition table: ' + (j.gpt ? 'GPT' : 'MBR')); st.push('Secure Boot: ' + (j.secure ? 'on' : 'off')); if (j.before && j.mode === 'update') st.push('Was: Ventoy ' + j.before); }
     if (j.error) st.push(j.error);
-    $('vtStats').textContent = st.join(' \u00b7 ');
+    $('vtStats').textContent = st.join('\n');
     var nx = $('vtNext'); nx.hidden = j.state !== 'done'; nx.textContent = '';
     if (j.state === 'done') {
       nx.appendChild(document.createTextNode('Next: copy .iso files onto the stick\u2019s big exFAT partition. Mount it in Storage, then open it in Files and upload or move the ISOs there. Start a PC from the stick and Ventoy shows a menu of them.'));
@@ -3011,7 +3065,7 @@
       mb.addEventListener('click', function (ev) { ev.stopPropagation(); openMenu(mb, plabel(p) + ' · PID ' + p.pid, procMenu(p)); });
       tb.appendChild(el('tr', {}, [
         el('td', { cls: 'pn' }, [el('div', { cls: 'pname', text: plabel(p), title: p.cmd || p.name }), p.cmd ? el('div', { cls: 'pcmd', text: p.cmd }) : null,
-          el('div', { cls: 'puser2', text: p.user + ' · PID ' + p.pid })]),
+          el('div', { cls: 'puser2', text: 'User ' + p.user + ', PID ' + p.pid })]),
         el('td', { cls: 'num ppid', text: String(p.pid) }),
         el('td', { cls: 'puser', text: p.user }),
         el('td', { cls: 'num pcpu' + (p.cpu >= 50 ? ' hot' : ''), text: p.cpu === null ? '…' : p.cpu.toFixed(1) + '%' }),
@@ -3026,8 +3080,8 @@
   function procMenu(p) {
     var items = [{ label: 'Show details', fn: function () {
       ask({ title: plabel(p) + ' (PID ' + p.pid + ')', input: false, ok: 'Close', info: true,
-        text: 'User: ' + p.user + ' · Parent PID: ' + p.ppid + ' · Threads: ' + p.threads + ' · Nice: ' + p.nice +
-          '\nMemory: ' + fmt(p.rss) + ' · State: ' + (S.pr.data.states[p.state] || p.state) + (p.started ? '\nStarted: ' + when(p.started) : '') + '\nCommand line:',
+        text: 'User: ' + p.user + '\nParent PID: ' + p.ppid + '\nThreads: ' + p.threads + '\nNice: ' + p.nice +
+          '\nMemory: ' + fmt(p.rss) + '\nState: ' + (S.pr.data.states[p.state] || p.state) + (p.started ? '\nStarted: ' + when(p.started) : '') + '\nCommand line:',
         pre: p.cmd || '(kernel thread)' });
     } }];
     if (!p.kernel) {
@@ -3040,7 +3094,7 @@
   async function endProc(p, sig) {
     var ok = await ask({ title: sig === 'kill' ? 'Force kill ' + plabel(p) + '?' : 'End ' + plabel(p) + '?', input: false, danger: true,
       ok: sig === 'kill' ? 'Force kill' : 'End process',
-      text: 'PID ' + p.pid + ' · ' + p.user + (p.cmd ? '\n' + p.cmd.slice(0, 200) : '') + '\n' +
+      text: 'PID ' + p.pid + ', user ' + p.user + (p.cmd ? '\n' + p.cmd.slice(0, 200) : '') + '\n' +
         (sig === 'kill' ? W('Stops it immediately, without letting it save anything.') : 'Asks it to close normally.') +
         (p.uid !== S.pr.data.me ? ' It belongs to ' + p.user + ', so this needs admin mode.' : '') });
     if (!ok) return;
@@ -3165,7 +3219,8 @@
       nl.appendChild(el('div', { cls: 'netif' }, [
         el('div', { cls: 'top' }, [el('b', { text: n.name }), el('div', { cls: 'rates' }, [
           el('span', { text: '↓ ' + (n.rxRate !== undefined ? rate(n.rxRate) : '…') }), el('span', { text: '↑ ' + (n.txRate !== undefined ? rate(n.txRate) : '…') })])]),
-        el('div', { cls: 'meta', text: (n.ips.join(', ') || 'no IPv4 address') + ' · received ' + fmt(n.rx) + ' · sent ' + fmt(n.tx) })]));
+        el('div', {}, (n.ips.length ? n.ips : ['no IPv4 address']).map(function (ip) { return el('div', { cls: 'meta mono-ip', text: ip }); })),
+        el('div', { cls: 'meta', text: 'Received ' + fmt(n.rx) + ', sent ' + fmt(n.tx) })]));
     });
     if (!nl.firstChild) nl.appendChild(el('span', { cls: 'empty-note', text: 'No active network interfaces.' }));
 
@@ -3173,7 +3228,7 @@
     d.disks.forEach(function (x) {
       var pct = x.used / (x.used + x.free) * 100, mm = el('div', { cls: 'meter thin' }, [el('i')]);
       dl2.appendChild(el('div', { cls: 'disk' }, [el('div', { cls: 'top' }, [el('b', { text: x.mount }), el('span', { text: pct.toFixed(0) + '% used' })]), mm,
-        el('div', { cls: 'meta', text: fmt(x.free) + ' free of ' + fmt(x.total) + ' · ' + x.device + ' · ' + x.fs })]));
+        el('div', { cls: 'meta', text: fmt(x.free) + ' free of ' + fmt(x.total) }), el('div', { cls: 'meta', text: x.device + ' (' + x.fs + ')' })]));
       meter(mm, pct);
     });
 
@@ -3280,6 +3335,7 @@
     var t = s.tools && s.tools[key];
     return t ? (t.size ? { size: t.size } : { err: t.err }) : s.pending ? { pending: true } : null;
   }
+  function dotLines(t) { return String(t).replace(/ \u00b7 (\S)/g, function (m, c) { return '\n' + c.toUpperCase(); }); }   // "a · b" as two lines
   function verSizeTxt(key, long) {
     var z = verSize(key); if (!z) return '';
     if (z.pending) return ' \u00b7 working out its size\u2026';
@@ -3310,7 +3366,7 @@
       var jb = key && verJobFor(key);
       if (jb) st = verJobEl(jb, 'ver-tag');
       dl.appendChild(el('dt', { text: name }));
-      dl.appendChild(el('dd', {}, [el('span', { text: String(text) }), st || null]));
+      dl.appendChild(el('dd', {}, [el('span', { cls: 'pl', text: dotLines(String(text)) }), st || null]));
     }
     function stOf(p, upd) {            // p: {installed, candidate, short}
       if (p.candidate && p.candidate !== p.installed)
@@ -3500,7 +3556,7 @@
       list.appendChild(el('div', { cls: 'vi mono', text: inst || '\u2014' }));
       list.appendChild(st);
     }
-    function status(cls, text, btn) { return el('div', { cls: 'ver-st ' + cls }, [el('span', { text: text }), btn || null]); }
+    function status(cls, text, btn) { return el('div', { cls: 'ver-st ' + cls }, [el('span', { cls: 'pl', text: dotLines(text) }), btn || null]); }
     var upBtn = verUpBtn;
     var busy = verBusy();
     if (d.sizes && d.sizes.pending) verSizesLater();
@@ -3536,7 +3592,7 @@
       if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' + verSizeTxt('apt:' + p.pkg, true) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
       else if (p.candidate && p.candidate !== p.installed) { ups.push(p.pkg); st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
       else st = status('ok', '\u2713 Up to date');
-      row(p.label, p.role + (p.label !== p.pkg ? ' \u00b7 ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
+      row(p.label, p.role + (p.label !== p.pkg ? '\npackage ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
     });
     foot.appendChild(el('span', { text: 'Packages come from apt (signed, made for this OS). ' + (d.listsTime ? 'Package lists last refreshed ' + ago(d.listsTime) + '.' : 'The package lists haven\u2019t been refreshed yet.') +
       ' Zip and tar need no package: Pi-Manager does those itself.' }));
@@ -3751,6 +3807,7 @@
         }
         // grouped: open / archive / manage / delete
         if (e.type === 'dir') mi.push({ label: 'Open', icon: 'open', href: hashOf(p) });
+        if (e.type === 'dir') mi.push({ label: 'Download as a zip', icon: 'download', hint: 'the folder in one file', fn: function () { zipDownload(d.path, [e.name]); } });
         mi.push({ label: 'Info', icon: 'info', hint: e.type === 'file' ? 'dates, downloads' : e.type === 'dir' ? 'dates, items' : '', fn: function () { openInfo(p); } });
         if (e.type === 'dir' || e.type === 'file') {
           mi.push('-');
@@ -4287,6 +4344,7 @@
     $('selCount').textContent = n ? n + ' selected' : 'Select all';
     $('selAll').checked = n > 0 && n === all; $('selAll').indeterminate = n > 0 && n < all;
     $('selZip').disabled = $('selDel').disabled = $('selMove').disabled = $('selCopy').disabled = !n;
+    $('selDl').disabled = !picked().some(function (e) { return e.type === 'file' || e.type === 'dir'; });
   }
   function setSelecting(on) { S.selecting = on; S.sel.clear(); list(S.path); }
   $('selBtn').addEventListener('click', function () { setSelecting(!S.selecting); });
@@ -4300,8 +4358,9 @@
   function selMenu(e, mi) {
     var n = S.sel.size;
     if (!S.selecting || n < 2 || !S.sel.has(e.name)) return { title: e.name, items: mi };
-    var own = mi.filter(function (it) { return it === '-' || !/^(Compress|Delete|Move|Copy)/.test(it.label); });
+    var own = mi.filter(function (it) { return it === '-' || !/^(Compress|Delete|Move|Copy|Download)/.test(it.label); });
     return { title: n + ' selected', items: [
+      { label: 'Download ' + n + ' selected as a zip', icon: 'download', hint: 'one file', fn: function () { $('selDl').click(); } },
       { label: 'Move ' + n + ' selected\u2026', icon: 'move', hint: 'to another folder or drive', fn: function () { $('selMove').click(); } },
       { label: 'Copy ' + n + ' selected\u2026', icon: 'copy', fn: function () { $('selCopy').click(); } },
       { label: 'Compress ' + n + ' selected\u2026', icon: 'compress', hint: '.zip, .tar.gz or .7z', fn: function () { $('selZip').click(); } },
@@ -4317,6 +4376,22 @@
     var items = picked().map(function (e) { return e.name; });
     if (items.length) moveItems(S.path, items);
   });
+  $('selDl').addEventListener('click', function () {
+    var p = picked(), ok = p.filter(function (e) { return e.type === 'file' || e.type === 'dir'; });
+    if (!ok.length) return;
+    zipDownload(S.path, ok.map(function (e) { return e.name; }), p.length - ok.length);
+  });
+  // Download as zip: the Pi makes the zip as it sends it (nothing is saved on the Pi), so it starts at once and the
+  // browser shows it growing (with no total, which isn't known until the end).
+  async function zipDownload(dir, names, left) {
+    var d = await api('zipdl/prepare', { p: dir, items: names });
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    var a = el('a', { href: 'api/zipdl?t=' + encodeURIComponent(d.t) });
+    a.download = d.name; a.hidden = true;
+    document.body.appendChild(a); a.click(); a.remove();
+    flash('ok', 'Downloading ' + d.name + '. The Pi zips it as it sends it, so your browser shows no total size.' +
+      (left ? ' ' + left + (left === 1 ? ' link or special file was' : ' links or special files were') + ' left out.' : ''));
+  }
   $('selZip').addEventListener('click', function () {
     var items = picked().map(function (e) { return e.name; });
     if (!items.length) return;
@@ -4519,7 +4594,7 @@
     o.stat = el('span', { cls: 'upstat', text: '' });
     o.btn = el('button', { type: 'button', cls: 'linkbtn danger', text: 'Cancel' });
     o.name = el('span', { cls: 'upname', text: name, title: name });
-    o.sub = el('small', { cls: 'act-sub', text: label + ' \u00b7 ' + hm(started) + (sub ? ' \u00b7 ' + sub : '') });
+    o.sub = el('small', { cls: 'act-sub', text: label + ', started ' + hm(started) + (sub ? '\n' + sub.charAt(0).toUpperCase() + sub.slice(1) : '') });
     o.el = el('div', { cls: 'uprow act-item' }, [actIcon(kind), el('div', { cls: 'act-names' }, [o.name, o.sub]), o.btn, o.bar, o.stat]);
     return o;
   }
@@ -4565,7 +4640,7 @@
     s.appendChild(svg('path', { d: err ? 'M12 7.5v5.5M12 16.5v.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' : 'M7.5 12.5l3 3 6-6.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' }));
     ic.appendChild(s);
     o.el = el('div', { cls: 'uprow act-item act-note ' + (err ? 'err' : 'done') }, [ic,
-      el('div', { cls: 'act-names' }, [el('span', { cls: 'act-msg', text: msg }), el('small', { cls: 'act-sub', text: (err ? 'Problem' : 'Done') + ' \u00b7 ' + hm() + (o.times > 1 ? ' \u00b7 ' + o.times + ' times' : '') })]),
+      el('div', { cls: 'act-names' }, [el('span', { cls: 'act-msg', text: msg }), el('small', { cls: 'act-sub', text: (err ? 'Problem' : 'Done') + ', ' + hm() + (o.times > 1 ? '\nSeen ' + o.times + ' times' : '') })]),
       o.btn, btn ? el('div', { cls: 'act-extra' }, [btn]) : null]);
     if (btn) btn.addEventListener('click', function () { actRemove(o); });
     actAdd(o);
@@ -4651,7 +4726,7 @@
       if (j.state === 'done') st.push('Done' + (j.verify ? ', checked: the drive matches the image' : ', not checked'));
       if (j.state === 'cancelled') st.push('Cancelled. The drive is half-written; write it again or format it.');
       else if (j.error) st.push((j.state === 'running' ? '' : 'Failed: ') + j.error);
-      o.stat.textContent = st.join(' \u00b7 ');
+      o.stat.textContent = st.join('\n');
     }
     o.bar.value = pct;
     if (!run) actEnd(o, j.state === 'done' ? 'done' : 'err', o.quiet);

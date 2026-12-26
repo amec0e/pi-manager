@@ -257,6 +257,7 @@
           <div class="sel-actions">
             <button type="button" class="btn small" id="selMove" disabled>Move</button>
             <button type="button" class="btn small" id="selCopy" disabled>Copy</button>
+            <button type="button" class="btn small" id="selDl" disabled title="Download the selected files and folders in one .zip">Download as zip</button>
             <button type="button" class="btn small" id="selZip" disabled>Compress</button>
             <button type="button" class="btn small danger" id="selDel" disabled>Delete</button>
             <button type="button" class="btn small ghost" id="selDone">Done</button>
@@ -417,9 +418,9 @@
         <label class="field pm-pick"><span>Drive</span><select id="ptDisk"></select></label>
         <div class="pm-sys" id="ptSys" hidden><span id="ptSysTxt"></span></div>
         <p class="disk-why" id="ptCopy" hidden></p>
-        <div id="ptInfo" class="pm-info muted"></div>
+        <div id="ptInfo" class="pm-info"></div>
         <div id="ptBar" class="pbar big" role="listbox" aria-label="Partitions"></div>
-        <div id="ptLegend" class="pm-legend"></div>
+        <table id="ptList" class="ptable2 pm-list" aria-label="Partitions and free space"></table>
         <div id="ptSel" class="pm-sel"></div>
         <div class="pm-disk-actions"><button type="button" class="btn small ghost danger-text" id="ptTable">New partition table…</button></div>
         <div class="pm-queue" id="ptQueue" hidden>

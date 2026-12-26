@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.3"
+VERSION = "2.27.4"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -336,7 +336,7 @@ ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net
 ACT_VERB = {
     "save": "Saved", "mkdir": "Made the folder", "mkfile": "Made the file", "delete": "Deleted", "rename": "Renamed",
     "chmod": "Changed the permissions of", "chown": "Changed the owner of", "upload/finish": "Uploaded",
-    "upload/cancel": "Cancelled an upload", "zip/start": "Compressed", "zip/cancel": "Cancelled a compress or extract",
+    "upload/cancel": "Cancelled an upload", "zip/start": "Compressed", "zipdl/prepare": "Downloaded as a zip:", "zip/cancel": "Cancelled a compress or extract",
     "unzip/start": "Extracted", "procs/signal": "Sent a signal to a process", "services/action": "Service",
     "storage/mount": "Mounted", "storage/unmount": "Unmounted", "storage/eject": "Ejected",
     "storage/bootfix": "Mounted the boot files from the drive the Pi runs from",
@@ -1117,6 +1117,95 @@ def _make_zip(j, src, dst, fo):
         for n in j["items"]:
             _zip_walk(src, n, n, j, add)
         _zip_space_ok(dst)
+
+
+# Download as zip: several files and folders in one .zip, made on the fly and sent as it's made (nothing is
+# written to the Pi's disk and only a little is held in memory). The page asks for a ticket first (a POST, so
+# the usual checks apply and the activity log has it), then the browser fetches the zip with it, once.
+ZIPDL_MAX = 2                 # zips being sent at the same time, per service (each keeps a CPU core busy)
+ZIPDL_KEEP = 120              # seconds a ticket can wait for the browser
+ZIPDL_NOTE = "Not included.txt"
+zipdl_tickets = {}            # ticket -> {"parts", "items", "name", "until"}
+zipdl_running = [0]
+
+
+class _ZipOut:
+    """The answer's body for zipfile: buffered writes, no seeking (zipfile then writes data descriptors)."""
+
+    def __init__(self, w):
+        self.w, self.buf, self.n = w, bytearray(), 0
+
+    def write(self, b):
+        self.buf += b
+        self.n += len(b)
+        if len(self.buf) >= (256 << 10):
+            self.flush()
+        return len(b)
+
+    def flush(self):
+        if self.buf:
+            self.w.write(bytes(self.buf))
+            self.buf = bytearray()
+
+
+def zipdl_name(parts, items):
+    if len(items) == 1:
+        base = items[0]
+    else:
+        base = parts[-1] if parts else ("files" if not WHOLE else "pi-files")
+    return clean_name((base[:240] if len(base) > 240 else base) + ".zip")
+
+
+def zipdl_write(zf, src, items, skipped):
+    """Add items (names in the folder src) to zf: files (deflated unless they're already compressed), folders and
+    what's in them. Links, special files and what can't be read are left out and listed in skipped."""
+    j = {"cancel": False, "phase": "scan", "skipped": [], "skippedN": 0, "skippedSome": False}
+
+    def add(kind, dfd, name, arc, st):
+        if kind == "link":
+            skipped.append("%s (a symbolic link, which isn't followed)" % arc)
+            return
+        zi = zipfile.ZipInfo(arc + ("/" if kind == "dir" else ""), _zip_time(st.st_mtime))
+        zi.external_attr = (st.st_mode & 0xFFFF) << 16
+        zi.create_system = 3
+        if kind == "dir":
+            zi.external_attr |= 0x10
+            zf.writestr(zi, b"")
+            return
+        try:
+            f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
+        except OSError as e:
+            skipped.append("%s (%s)" % (arc, os_msg(e)))
+            return
+        try:
+            fst = os.fstat(f)
+            if not stat.S_ISREG(fst.st_mode):
+                skipped.append("%s (changed while it was being zipped)" % arc)
+                return
+            if os.path.splitext(name)[1].lower() in STORE_EXT:
+                zi.compress_type = zipfile.ZIP_STORED
+            else:
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi._compresslevel = 1                  # fast: the Pi's CPU, not the network, is what's slow here
+            left = fst.st_size                         # what it had when it was opened (a file still growing is cut there)
+            with zf.open(zi, "w", force_zip64=left > (1 << 31)) as w:
+                while left > 0:
+                    try:
+                        b = os.read(f, min(1 << 20, left))
+                    except OSError as e:
+                        skipped.append("%s (only the first %s could be read: %s)" % (arc, _hsize(fst.st_size - left), os_msg(e)))
+                        break
+                    if not b:
+                        break
+                    w.write(b)
+                    left -= len(b)
+        finally:
+            os.close(f)
+    for n in items:
+        _zip_walk(src, n, n, j, add)
+    skipped.extend(j["skipped"])                       # what the walk itself couldn't open
+    if j["skippedSome"]:
+        skipped.append("and %d more" % (j["skippedN"] - len(j["skipped"])))
 
 
 _names = {}
@@ -7584,7 +7673,11 @@ class H(BaseHTTPRequestHandler):
         self._code = code
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(length))
+        if length is None:                             # sent as it's made (download as zip): it ends when the connection does
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        else:
+            self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -7750,10 +7843,10 @@ class H(BaseHTTPRequestHandler):
             d = {"error": f.msg}
             d.update(f.extra)
             self._json(f.code, d)
+        except (BrokenPipeError, ConnectionResetError):  # the browser went away (a download stopped part-way): nothing to answer
+            self.close_connection = True
         except OSError as e:
             self._json(500 if e.errno not in (errno.EACCES, errno.EPERM) else 403, {"error": "Failed: " + os_msg(e) + "."})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
         if not ADMIN:
             try:
                 self._activity(sub)
@@ -8114,7 +8207,8 @@ class H(BaseHTTPRequestHandler):
                 r = c.getresponse()
             except (OSError, http.client.HTTPException):
                 raise Fail(503, "Admin mode isn't available right now.")
-            length = int(r.getheader("Content-Length") or 0)
+            stream = r.status == 200 and r.getheader("X-PFM-Stream") == "1" and r.getheader("Content-Length") is None
+            length = None if stream else int(r.getheader("Content-Length") or 0)
             extra = {k: r.getheader(k) for k in FWD_RESP if r.getheader(k)}
             if r.status < 300 and r.getheader("X-PFM-Track"):
                 try:
@@ -8128,6 +8222,13 @@ class H(BaseHTTPRequestHandler):
                     pass
             self._headers(r.status, r.getheader("Content-Type") or "application/octet-stream", length, extra)
             if self.command == "HEAD":
+                return
+            if stream:                                   # made as it's sent: pass it on until the root service ends it
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    self.wfile.write(b)
                 return
             if self.command in ("POST", "PUT") and length <= 256 << 10 and "json" in (r.getheader("Content-Type") or ""):
                 b = r.read(length)                       # small answers: keep a copy for the activity log
@@ -8226,7 +8327,7 @@ class H(BaseHTTPRequestHandler):
     def _dispatch(self, ep):
         m = self.command
         if m in ("GET", "HEAD"):
-            fn = {"list": self.api_list, "download": self.api_download, "info": self.api_info, "read": self.api_read,
+            fn = {"list": self.api_list, "download": self.api_download, "zipdl": self.api_zipdl, "info": self.api_info, "read": self.api_read,
                   "sysinfo": self.api_sysinfo, "zip/status": self.api_zip_status, "zip/jobs": self.api_zip_jobs, "unzip/info": self.api_unzip_info, "zip/formats": self.api_zip_formats, "procs": self.api_procs,
                   "services": self.api_services, "services/status": self.api_service_status,
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
@@ -8242,7 +8343,7 @@ class H(BaseHTTPRequestHandler):
             fn = {"save": self.api_save, "mkdir": self.api_mkdir, "mkfile": self.api_mkfile, "delete": self.api_delete,
                   "rename": self.api_rename, "chmod": self.api_chmod, "chown": self.api_chown, "upload/start": self.api_up_start,
                   "upload/finish": self.api_up_finish, "upload/cancel": self.api_up_cancel,
-                  "zip/start": self.api_zip_start, "move": self.api_move, "unzip/start": self.api_unzip_start, "unzip/info": self.api_unzip_info, "zip/cancel": self.api_zip_cancel, "zip/dismiss": self.api_zip_dismiss, "procs/signal": self.api_signal,
+                  "zip/start": self.api_zip_start, "zipdl/prepare": self.api_zipdl_prepare, "move": self.api_move, "unzip/start": self.api_unzip_start, "unzip/info": self.api_unzip_info, "zip/cancel": self.api_zip_cancel, "zip/dismiss": self.api_zip_dismiss, "procs/signal": self.api_signal,
                   "services/action": self.api_service_action, "storage/mount": self.api_storage_mount,
                   "storage/unmount": self.api_storage_unmount, "storage/eject": self.api_storage_eject,
                   "storage/bootfix": self.api_storage_bootfix,
@@ -9734,6 +9835,81 @@ class H(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(b)
                 left -= len(b)
+
+    def api_zipdl_prepare(self, d):
+        parts = clean_rel(d.get("p"))
+        items = d.get("items")
+        if not isinstance(items, list) or not items or len(items) > 10000:
+            raise Fail(400, "Choose at least one file or folder to download.")
+        items = sorted(set(clean_name(n) for n in items))
+        if WHOLE and not parts and any(n in NO_GO for n in items):
+            raise Fail(403, "/proc, /sys and /dev hold kernel files and can't be downloaded.")
+        fd = open_dir(parts)
+        try:
+            for n in items:
+                try:
+                    st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise Fail(404, '"%s" does not exist any more.' % n)
+                if stat.S_ISLNK(st.st_mode):
+                    raise Fail(400, '"%s" is a symbolic link, which this file manager will not follow. Leave it out of the selection.' % n)
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    raise Fail(400, '"%s" is a special file (a device, pipe or socket), which can\u2019t be downloaded. Leave it out of the selection.' % n)
+                if not os.access(n, os.R_OK | (os.X_OK if stat.S_ISDIR(st.st_mode) else 0), dir_fd=fd):
+                    raise Fail(403, 'No permission to read "%s".%s' % (n, "" if ADMIN else " Unlock admin mode to download it."))
+        finally:
+            os.close(fd)
+        now = time.time()
+        with lock:
+            for k in [k for k, v in zipdl_tickets.items() if v["until"] < now]:
+                zipdl_tickets.pop(k, None)
+            if zipdl_running[0] >= ZIPDL_MAX:
+                raise Fail(429, "%d downloads as zip are already being made. Wait for one to finish, then try again." % ZIPDL_MAX)
+            t = secrets.token_urlsafe(24)
+            zipdl_tickets[t] = {"parts": parts, "items": items, "name": zipdl_name(parts, items), "until": now + ZIPDL_KEEP}
+        return self._json(200, {"t": t, "name": zipdl_tickets[t]["name"], "n": len(items)})
+
+    def api_zipdl(self):
+        t = str(self._q("t") or "")
+        with lock:
+            tk = zipdl_tickets.pop(t, None)
+            if tk and tk["until"] < time.time():
+                tk = None
+            if tk and zipdl_running[0] >= ZIPDL_MAX:
+                raise Fail(429, "%d downloads as zip are already being made. Wait for one to finish, then try again." % ZIPDL_MAX)
+            if tk:
+                zipdl_running[0] += 1
+        if not tk:
+            raise Fail(410, "This download has expired or was already used. Go back to Pi-Manager and press Download as zip again.")
+        try:
+            src = open_dir(tk["parts"])
+            try:
+                name = tk["name"]
+                ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+                self._headers(200, "application/zip", None, {"Content-Disposition": "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, urllib.parse.quote(name, safe="")),
+                                                             "X-PFM-Stream": "1"})
+                if self.command == "HEAD":
+                    return
+                out, skipped = _ZipOut(self.wfile), []
+                try:
+                    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                        zipdl_write(zf, src, tk["items"], skipped)
+                        if skipped:
+                            note = ZIPDL_NOTE if ZIPDL_NOTE not in tk["items"] else "_" + ZIPDL_NOTE
+                            zf.writestr(zipfile.ZipInfo(note, _zip_time(time.time())),
+                                        ("These weren't included in %s:\n\n" % name + "\n".join(skipped) + "\n").encode("utf-8", "surrogateescape"))
+                    out.flush()
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                    log("download as zip: stopped by the browser after", _hsize(out.n))
+                except Exception as e:  # noqa  (the answer has started: it can only be cut short, never replaced)
+                    log("download as zip failed after", _hsize(out.n), repr(e))
+                self.close_connection = True
+            finally:
+                os.close(src)
+        finally:
+            with lock:
+                zipdl_running[0] -= 1
 
     def _text_of(self, parts):
         fd = self._open_file(parts, os.O_RDONLY)
