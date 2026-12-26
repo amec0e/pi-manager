@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.24.1"
+VERSION = "2.25.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -491,12 +491,34 @@ def act_host(ip):
     return name
 
 
+# Where an address is from, for the activity log: only from the address the connection came from. Nothing is ever
+# sent to, or asked of, that address or any outside service.
+def ip_scope(ip):
+    """"local" for this Pi and private networks (the ones the firewall calls private: LAN, VPN ranges, link-local),
+    "outside" for anything else, an address that can't be read included. Checked again for each entry, on its own,
+    so an outside address stands out even if the LAN-only rule in lighttpd let it through."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(str(ip or "").split("%")[0].strip("[]"))
+    except ValueError:
+        return "outside"
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    for n in NET_PRIV + ["127.0.0.0/8", "169.254.0.0/16", "::1/128"]:
+        net = ipaddress.ip_network(n)
+        if net.version == a.version and a in net:
+            return "local"
+    return "outside"
+
+
 def act_add(what, ip="", ua="", who="", ok=True, admin=False, unlock=None, upd=None, kind=""):
     """unlock: how admin mode was on ("once" or "system": the admin password was accepted for this one change;
     "timed": unlocked for 10 minutes). Only that the password was accepted, never the password. upd: an update
     whose changelog the page can open ({"what": "self" or "sdimager", "version"})."""
-    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip), "dev": _act_device(ua), "who": who,
-         "ok": bool(ok), "admin": bool(admin), "kind": kind or _act_kind(ua)}
+    scope = ip_scope(ip)
+    # an outside address gets no host name: a reverse lookup would ask a name server its owner may run
+    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip) if scope == "local" else "",
+         "dev": _act_device(ua), "who": who, "ok": bool(ok), "admin": bool(admin), "kind": kind or _act_kind(ua), "net": scope}
     if admin and unlock in ("once", "system", "timed"):
         e["unlock"] = unlock
     if isinstance(upd, dict):
@@ -532,9 +554,14 @@ def act_read(offset=0, limit=25):
     out = []
     for l in lines[offset:offset + limit]:
         try:
-            out.append(json.loads(l))
+            e = json.loads(l)
         except ValueError:
             continue
+        if not isinstance(e, dict):
+            continue
+        if e.get("net") not in ("local", "outside"):     # logged before 2.25.0: worked out from its address now
+            e["net"] = ip_scope(e.get("ip"))
+        out.append(e)
     return out, len(lines), size
 
 

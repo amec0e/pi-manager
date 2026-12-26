@@ -4,6 +4,16 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.25.0 (Activity flags anything from outside your local network)
+
+- Activity: every entry says where it came from: **Local network**, or **Outside your local network**. Pi-Manager
+  only lets local networks in, so an outside address shouldn't appear; if one does, its row gets a red **from
+  outside** tag, and if it worked (a sign-in, say) the whole entry turns red with a warning saying what to check.
+  This is checked for each entry on its own, so it still works if the LAN-only rule were ever got round. Older
+  entries are checked from their address too.
+- Outside addresses no longer get a reverse DNS lookup for their host name, since that would ask a name server
+  their owner may run.
+
 ## 2.24.1 (the activity log shows when the admin password was accepted)
 
 - Activity: a change made with a one-change admin unlock (the password pop-up, used for updates, partition changes,

@@ -461,12 +461,14 @@
       // a short row (when, what, where from); tap it for the details, each on its own line
       var me = e.who && e.who === d.me, what = ACT_NAMES[e.what] || e.what, key = e.t + '|' + e.what;
       var t = el('time', { cls: 'alog-t', text: fullTime(e.t) }); t.setAttribute('datetime', new Date(e.t * 1000).toISOString());
+      var out = e.net === 'outside', breach = out && e.ok;   // from outside, and it worked: the LAN-only rule was got round
       var sum = el('summary', {}, [t,
         el('span', { cls: 'alog-what' }, [el('span', { cls: 'alog-txt', text: what }), e.admin ? el('span', { cls: 'chip', text: 'admin' }) : null,
-          e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' })]),
+          e.ok ? null : el('span', { cls: 'chip bad', text: 'failed' }), out ? el('span', { cls: 'chip bad', text: 'from outside' }) : null]),
         el('small', { cls: 'alog-who', text: [me ? 'This device' : '', e.host || e.ip].filter(Boolean).join(' \u00b7 ') })]);
       var kv = el('dl', { cls: 'alog-kv' });
-      [['Host name', e.host || 'Not known on your network'], ['IP address', e.ip || '\u2014'], ['Device type', alogKind(e)],
+      [['Host name', e.host || (out ? 'Not looked up (an outside address)' : 'Not known on your network')], ['IP address', e.ip || '\u2014'],
+        ['Where from', out ? 'Outside your local network' : 'Local network'], ['Device type', alogKind(e)],
         ['Browser', alogBrowser(e.dev)],
         ['Admin mode', alogAdmin(e)], ['Result', e.ok ? 'Done' : 'Failed']].forEach(function (r) {
         kv.appendChild(el('dt', { text: r[0] })); kv.appendChild(el('dd', { text: r[1] }));
@@ -478,7 +480,8 @@
         notes.addEventListener('click', function () { verChanges(u.what, u.name, notes, u.version); });
         kv.appendChild(el('dt', { text: 'Changes' })); kv.appendChild(el('dd', {}, [notes]));
       }
-      var row = el('details', { cls: 'alog-row' + (e.ok ? '' : ' bad') }, [sum, kv]);
+      if (breach) kv.insertBefore(el('div', { cls: 'alog-warn', text: 'This came from outside your local network, and it worked. Pi-Manager only lets your local networks in, so something let it through: check your router\u2019s port forwarding and UPnP, the firewall and lighttpd\u2019s settings, and change both passwords.' }), kv.firstChild);
+      var row = el('details', { cls: 'alog-row' + (e.ok ? '' : ' bad') + (breach ? ' breach' : '') }, [sum, kv]);
       if (AL.open[key]) row.open = true;
       row.addEventListener('toggle', function () { if (row.open) AL.open[key] = 1; else delete AL.open[key]; });
       list.appendChild(row);

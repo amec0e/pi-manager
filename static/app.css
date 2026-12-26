@@ -980,6 +980,8 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .alog-txt{overflow-wrap:anywhere;min-width:0}
 .alog-who{color:var(--faint);font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:16rem;text-align:right}
 .alog-row.bad .alog-txt{color:var(--danger)}
+.alog-row.breach{background:color-mix(in srgb,var(--danger) 9%,transparent);box-shadow:inset 3px 0 0 var(--danger)}
+.alog-warn{grid-column:1/-1;margin:.3rem 0 0;color:var(--danger);font-weight:600}
 .alog-kv{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.35rem 1rem;margin:0 1.1rem .8rem calc(11.5rem + 2.1rem);padding:.7rem .9rem;
   background:var(--surface2);border:1px solid var(--line);border-radius:var(--r-sm);font-size:.84rem}
 .alog-kv dt{color:var(--muted)}
