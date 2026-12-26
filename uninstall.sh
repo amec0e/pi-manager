@@ -64,6 +64,7 @@ echo "  - sessions and log   $STATE_DIR"
 echo "  - setup backups      /var/backups/pi-manager"
 echo "  - Ventoy (if added)  /usr/local/lib/pi-manager"
 echo "  - SD Imager          /usr/local/sbin/sdimager (only if it is the unchanged copy Pi-Manager installed)"
+echo "  - ISOImager         /usr/local/sbin/isoimager (only if it is the unchanged copy Pi-Manager installed)"
 echo "  - update downloads   /var/cache/pi-manager-update"
 echo "  - helper commands    $BIN_DIR/pi-manager-{uninstall,passwd}"
 echo "  - network tweak      /etc/sysctl.d/60-pi-manager-net.conf (if present)"
@@ -139,6 +140,11 @@ if [ -f /usr/local/sbin/sdimager ]; then
        { [ -f "$APP_DIR/tools/sdimager" ] && cmp -s "$APP_DIR/tools/sdimager" /usr/local/sbin/sdimager; }; then
         rm -f /usr/local/sbin/sdimager
     fi
+fi
+# ISOImager (since 2.26.0): the same, from conf/isoimager.sha256
+if [ -f /usr/local/sbin/isoimager ] && [ -f "$APP_DIR/conf/isoimager.sha256" ] &&
+   [ "$(sha256sum /usr/local/sbin/isoimager | cut -d' ' -f1)" = "$(head -c 64 "$APP_DIR/conf/isoimager.sha256")" ]; then
+    rm -f /usr/local/sbin/isoimager
 fi
 for d in /var/www/html/pi-manager "$PREV_APP_DIR"; do
     if [ -f "$d/filemanager-server.py" ]; then rm -rf -- "$d"; fi

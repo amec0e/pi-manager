@@ -26,6 +26,10 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
   format, resize and delete partitions. Changes wait in a list until you press **Apply**, like GParted.
 * **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images. Uses
   [SD Imager](https://github.com/amec0e/SDImager), which Pi-Manager offers to download, check and install for you.
+* **ISOImager**: write Linux and Windows installer ISOs to USB sticks, check ISOs against checksums and signatures,
+  make ISOs from folders and back up CDs and DVDs. Uses [ISOImager](https://github.com/amec0e/isoimager), installed
+  the same way as SD Imager. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from one hasn't
+  been tested yet.
 * **Ventoy**: make a USB stick that boots many ISO files.
 * **Activity log**: every change, sign-in and wrong password, with which device and when. Anything from outside
   your local network is flagged in red.
@@ -57,7 +61,8 @@ On a phone the menu becomes a drawer behind the ☰ button:
 
 * Raspberry Pi OS (or Debian) with systemd and lighttpd from apt.
 * Python 3.7 or newer (it comes with Raspberry Pi OS). Tested with Python 3.13 and lighttpd 1.4.74.
-* Ventoy needs the 64-bit Raspberry Pi OS. Installing SD Imager, Ventoy and updates needs the Pi to be online.
+* Ventoy needs the 64-bit Raspberry Pi OS. Installing SD Imager, ISOImager, Ventoy and updates needs the Pi to
+  be online.
 * A few parts (the terminals' use of `systemd-run`, mounting FAT and exFAT, and Ventoy's ARM tools) were tested
   off the Pi, in a stand-in setup, rather than on a real Pi.
 
@@ -126,8 +131,8 @@ sudo pi-manager-uninstall
 ```
 
 It removes the services, the lighttpd confs, `/var/www/html/pi-manager/` (code, settings and password hashes),
-the sessions and activity log, Ventoy, and SD Imager if it's the unchanged copy Pi-Manager installed. **Your files are
-not touched.** It lists any packages setup installed so you can remove them yourself.
+the sessions and activity log, Ventoy, and SD Imager and ISOImager if they're the unchanged copies Pi-Manager
+installed. **Your files are not touched.** It lists any packages setup installed so you can remove them yourself.
 
 ## Everyday commands
 
@@ -173,8 +178,8 @@ These can erase data for good. Back up first.
   (then `sudo systemctl restart pi-manager-admin`).
 * **Partition Manager**: a new partition table, delete and format erase data. Nothing happens until **Apply**, and
   you type the drive's name to confirm. Don't unplug the drive while it runs.
-* **SD Imager → Restore** and **Ventoy → Install** erase the whole card or stick. Stopping a restore leaves the
-  card half-written.
+* **SD Imager → Restore**, **ISOImager → Write** and **Ventoy → Install** erase the whole card or stick. Stopping
+  a restore leaves the card half-written, and stopping a write leaves the stick half-written.
 * **SD Imager backups** must be saved on an ext4 or NTFS drive; FAT and exFAT can't hold them.
 * **Archive passwords** are never stored. If you forget one, the files can't be recovered.
 * If you unplug one drive and plug in another that gets the same name, the change is refused.
@@ -193,6 +198,7 @@ Outside it:
 | `/usr/local/sbin/pi-manager-passwd`, `pi-manager-uninstall` | the helper commands |
 | `/usr/local/lib/pi-manager/ventoy/` | Ventoy, if you added it |
 | `/usr/local/sbin/sdimager` | SD Imager, if you installed it |
+| `/usr/local/sbin/isoimager` | ISOImager, if you installed it |
 | `/var/backups/pi-manager/` | setup's backups (the 5 newest) |
 
 Setup checks lighttpd's config before restarting it, and puts the old config back if anything fails. Your other
@@ -221,6 +227,6 @@ Pi-Manager is released under the [MIT License](LICENSE).
   for the terminal, so nothing loads from the internet. Its licence is in `static/vendor/LICENSE-xterm.txt`.
 * [Ventoy](https://www.ventoy.net) (GPLv3) isn't included. It's downloaded from its official releases only if you
   ask for it, and checked against its published SHA-256.
-* [SD Imager](https://github.com/amec0e/SDImager) isn't included. It's downloaded from its own repository when you
-  install it.
+* [SD Imager](https://github.com/amec0e/SDImager) and [ISOImager](https://github.com/amec0e/isoimager) aren't
+  included. Each is downloaded from its own repository when you install it.
 * 7-Zip, ufw, miniupnpc and the disk tools come from your OS's own apt packages.

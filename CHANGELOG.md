@@ -4,6 +4,33 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.26.0 (ISOImager: write, check, make and back up ISO files)
+
+- New **ISOImager** page in the menu, with four tabs. It runs ISOImager (`isoimager`), installed from
+  amec0e/isoimager the same way as SD Imager: from the page, the Versions card or **Install all**, checking
+  `linux/isoimager` and `VERSION` against GitHub's checksums before it goes in `/usr/local/sbin/isoimager`.
+  - **Write**: puts a Linux or Windows installer ISO on a USB stick, optionally checked against a published SHA-256
+    or checksum file first, and read back and compared afterwards. A Windows stick starts on UEFI PCs only (all
+    Windows 11 PCs and nearly all Windows 10 ones), not on old BIOS PCs, and starting real Windows Setup from one
+    hasn't been tested yet.
+  - **Verify**: checks an ISO against a checksum, a checksum file, or a signed checksum file with the publisher's
+    key and fingerprint, can check the files inside it, and can compare it with a stick written earlier.
+  - **Create**: makes an ISO from a folder, bootable when the folder has boot files. On a Raspberry Pi a GRUB-based
+    ISO made here starts from a DVD or on UEFI, but gets no BIOS boot code for USB sticks.
+  - **Back up**: copies a CD or DVD to an ISO, read twice and compared, with a rescue mode for scratched discs.
+- Drives get the same protection as SD Imager: the drive the Pi starts from and drives the system uses are never
+  offered, erasing a stick asks you to type its name, and each job asks for the admin password once. Jobs show their
+  steps and progress, can be stopped, and appear under Notifications. New ISOs and their `.sha256` files belong to
+  the owner of the folder they're saved in.
+- The Versions card has an **ISOImager** row with its version and a **Changes** button, and lists the packages
+  ISOImager can use (wimtools, xorriso, mtools, isolinux, genisoimage, GnuPG, GNU ddrescue) as optional add-ons.
+  Activity logs ISOImager jobs and installs, with a **Changelog for x.y.z** button for updates.
+- Notifications and Activity call SD Imager and ISOImager by their names (an **Install all** that included SD Imager
+  didn't name it in Activity), and their installs, Ventoy's and Pi-Manager's own updates say **Show the output**
+  rather than "Show apt's output", since that output isn't apt's.
+- The uninstaller removes ISOImager only when it's the unchanged copy Pi-Manager installed (its checksum is kept in
+  `conf/isoimager.sha256`).
+
 ## 2.25.0 (Activity flags anything from outside your local network)
 
 - Activity: every entry says where it came from: **Local network**, or **Outside your local network**. Pi-Manager

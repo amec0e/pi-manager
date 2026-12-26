@@ -392,11 +392,11 @@
     $('term').hidden = v !== 'term'; $('tabTerm').classList.toggle('active', v === 'term');
     $('net').hidden = v !== 'net';
     $('tabNet').classList.toggle('active', v === 'net');
-    ['storage', 'parts', 'ventoy', 'sdimg'].forEach(function (x) { $(x).hidden = v !== x; });
+    ['storage', 'parts', 'ventoy', 'sdimg', 'isoimager'].forEach(function (x) { $(x).hidden = v !== x; });
     $('tabStorage').classList.toggle('active', v === 'storage'); $('tabParts').classList.toggle('active', v === 'parts'); $('tabVentoy').classList.toggle('active', v === 'ventoy');
-    $('tabSd').classList.toggle('active', v === 'sdimg');
+    $('tabSd').classList.toggle('active', v === 'sdimg'); $('tabIso').classList.toggle('active', v === 'isoimager');
     navOpen(false);
-    if (v === 'storage' || v === 'parts' || v === 'ventoy' || v === 'sdimg') driveShow(v); else driveHide();
+    if (v === 'storage' || v === 'parts' || v === 'ventoy' || v === 'sdimg' || v === 'isoimager') driveShow(v); else driveHide();
     $('tabDash').classList.toggle('active', v === 'dash');
     $('tabProcs').classList.toggle('active', v === 'procs' && S.pr.view === 'procs');
     $('tabSvcs').classList.toggle('active', v === 'procs' && S.pr.view === 'svcs');
@@ -429,11 +429,12 @@
   // An update whose changelog the page can open (Pi-Manager, SD Imager): which one, and the version it went to.
   // Older entries don't say, so their line is read ("Updated Pi-Manager to 2.24.0").
   function alogUpd(e) {
-    var NAMES = { self: 'Pi-Manager', sdimager: 'SD Imager' }, u = e.upd, m;
+    var NAMES = { self: 'Pi-Manager', sdimager: 'SD Imager', isoimager: 'ISOImager' }, u = e.upd, m;
     if (!e.ok) return null;
     if (u && NAMES[u.what] && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(u.version || '')) return { what: u.what, name: NAMES[u.what], version: u.version };
     if ((m = /^Updated Pi-Manager to (\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(e.what || ''))) return { what: 'self', name: 'Pi-Manager', version: m[1] };
     if ((m = /^Installed SD Imager (\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(e.what || ''))) return { what: 'sdimager', name: 'SD Imager', version: m[1] };
+    if ((m = /^Installed ISOImager (\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(e.what || ''))) return { what: 'isoimager', name: 'ISOImager', version: m[1] };
     return null;
   }
   // The device type (since 2.24.1). Older entries only have "Safari on iPhone": what that text shows, and an iPad's
@@ -529,6 +530,7 @@
     if (h === 'imgw') { location.replace('#ventoy'); return; }        // Image Writer's old address (before 2.22.9)
     if (h === 'storage' || h === 'parts' || h === 'ventoy') { setView(h); return; }
     if (/^sdimg(\/(backup|restore|shrink|verify))?$/.test(h)) { sdSub(h.split('/')[1] || 'backup'); setView('sdimg'); return; }
+    if (/^isoimager(\/(write|verify|create|backup))?$/.test(h)) { isoSub(h.split('/')[1] || 'write'); setView('isoimager'); return; }
     if (h.indexOf('edit/') === 0) openEditor(h.slice(5));
     else list(h.replace(/^\/+/, '').replace(/\/+$/, ''));
   }
@@ -1226,6 +1228,7 @@
     driveRender();
     if (v === 'ventoy') { vtPollJobs(); vtLoad(); }
     if (v === 'sdimg') { sdLoad(); sdPollJobs(); }
+    if (v === 'isoimager') { isoLoad(); isoPollJobs(); }
     if (!DV.timer) DV.timer = setInterval(function () {               // notice drives being plugged in or removed
       if (document.hidden || !S.csrf || !DV.view || menuFrom || tipOpen || !$('dop').hidden) return;
       driveLoad().then(function (d) { if (d) driveRender(true); });
@@ -1238,6 +1241,7 @@
     else if (DV.view === 'parts') ptRender(quiet);
     else if (DV.view === 'ventoy') vtRender();
     else if (DV.view === 'sdimg') sdRender();
+    else if (DV.view === 'isoimager') isoRender();
   }
   function diskByName(n) { return DV.data && DV.data.disks.filter(function (x) { return x.name === n; })[0]; }
   async function needAdmin(what) {
@@ -1887,6 +1891,225 @@
     await api('image/cancel', { id: id });
   }
 
+
+  // ---------------------------------------------------------------- ISOImager (isoimager, since 2.26.0): its four tabs under Drives
+  // The same recipe as SD Imager: ISOImager comes from its own GitHub repo, every job runs in the root service and needs
+  // admin unlock (the password once per job), the drive the Pi runs from is never offered, and writing a drive asks you
+  // to type its name.
+  var ISO = { op: 'write', info: null, job: null, timer: null };
+  var ISO_OPS = ['write', 'verify', 'create', 'backup'];
+  var ISO_PAGES = {
+    write: 'Writes an ISO to a USB stick or drive and reads it back to check it. Linux ISOs are copied as they are; Windows ISOs get a stick of their own (the big install file is split to fit FAT32) so they start on UEFI PCs.',
+    verify: 'Checks an ISO against the SHA-256 its makers publish, or against their signature. Nothing is written.',
+    create: 'Makes an ISO from a folder. It can start a PC if the folder has the files to boot from (an unpacked installer, say).',
+    backup: 'Copies a CD or DVD to an ISO file, with a USB disc drive plugged into the Pi. Scratched discs can be read in rescue mode.' };
+  var ISO_OP = { write: 'Write', verify: 'Verify', create: 'Create', backup: 'Back up' };
+  function cap(x) { return x[0].toUpperCase() + x.slice(1); }
+  function isoSub(op) {
+    ISO.op = op;
+    ISO_OPS.forEach(function (x) { $('iso' + cap(x)).hidden = x !== op; $('isoTab' + cap(x)).classList.toggle('active', x === op); });
+    $('isoLead').textContent = ISO_PAGES[op];
+    isoCheck();
+  }
+  async function isoLoad() {
+    var d = await api('isoimager/info');
+    if (d.status !== 200) return;
+    ISO.info = d; isoInstPaint();
+  }
+  function isoInstPaint() {
+    var i = ISO.info; if (!i) return;
+    $('isoInst').hidden = !(!i.installed || i.remote);
+    $('isoInstTitle').textContent = i.installed ? 'ISOImager ' + i.latest + ' is available (you have ' + i.installed + ').' : 'ISOImager isn\u2019t installed yet.';
+    $('isoInstTxt').textContent = i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
+      : (i.latestErr || 'Couldn\u2019t reach GitHub to get ISOImager.') + ' Installing needs the Pi to be online.';
+    $('isoInstBtn').textContent = i.installed ? 'Update ISOImager' : 'Install ISOImager';
+    $('isoInstBtn').disabled = !i.latest;
+    isoCheck();
+  }
+  $('isoInstBtn').addEventListener('click', async function () {
+    if (!(await needAdmin('Installing ISOImager'))) return;
+    var d = await api('versions/isoimager', { source: 'github', version: ISO.info && ISO.info.latest });
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    $('isoInstBtn').disabled = true; $('isoInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
+    for (var i = 0; i < 40; i++) {
+      await sleep(1000);
+      var j = await api('versions/job').catch(function () { return null; });
+      if (j && j.status === 200 && j.job) actOne('ver', j.job);
+      if (j && j.status === 200 && j.job && j.job.state !== 'running') {
+        if (j.job.state === 'done') flash('ok', 'ISOImager is installed.'); else flash('error', j.job.error || 'Installing ISOImager failed.');
+        break;
+      }
+    }
+    await isoLoad(); VER.sig = ''; verQuiet();
+  });
+  function isoPick(input, title, re, folder) {
+    PICK = { title: title, re: re, folder: folder, cb: function (rel) { $(input).value = show(rel); isoCheck(); } };
+    var v = sdRel($(input).value);
+    pickOpen(folder ? v : parent(v) || (S.home || ''));
+  }
+  async function isoStart(body) {
+    var d = await api('isoimager/start', body);
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return; }
+    ISO.job = d; isoJobPaint(); isoPoll();
+  }
+  function isoName(j) { return (j.op === 'backup' ? j.dev : (j.src || '').split('/').pop()) || ''; }
+  function isoTime(j) { var secs = Math.round(((j.ended || Date.now() / 1000) - j.started)); return (secs >= 60 ? Math.floor(secs / 60) + ' min ' : '') + (secs % 60) + ' s'; }
+  function isoPct(j) { return j.state === 'done' ? 100 : typeof j.pct === 'number' ? j.pct : null; }
+  function isoJobPaint() {
+    var j = ISO.job; $('isoJob').hidden = !j; if (!j) return;
+    var run = j.state === 'running', pct = isoPct(j);
+    $('isoPhase').textContent = run ? ISO_OP[j.op] + ' ' + isoName(j) + ': ' + (j.phase || 'Working\u2026') + (pct !== null ? ' ' + pct + '%' : '')
+      : j.state === 'done' ? 'Done: ' + isoDoneText(j) : j.state === 'cancelled' ? 'Stopped' : 'Failed';
+    $('isoTime').textContent = ' ' + isoTime(j);
+    $('isoBar').hidden = !run || pct === null; if (pct !== null) $('isoBar').value = pct;
+    var st = [];
+    if (run && j.written) st.push(fmt(j.written) + (j.speedText ? ' \u00b7 ' + j.speedText : ''));
+    if (j.error) st.push(j.error.replace(/\s*\(see above\)/, ' (see ISOImager\u2019s output below)'));
+    (j.warnings || []).forEach(function (w) { st.push('Warning: ' + w); });
+    $('isoStats').textContent = st.join(' \u00b7 ');
+    $('isoLog').textContent = j.log || '';
+    $('isoCancel').hidden = !run;
+    isoCheck();
+    actImage(j);
+  }
+  function isoPoll() {
+    clearTimeout(ISO.timer);
+    if (!ISO.job || ISO.job.state !== 'running') return;
+    ISO.timer = setTimeout(async function () {
+      var d = await api('image/status?id=' + ISO.job.id);
+      if (d.status === 200) { ISO.job = d; isoJobPaint(); if (d.state !== 'running') { await driveLoad(); driveRender(); } }
+      isoPoll();
+    }, document.hidden || DV.view !== 'isoimager' ? 4000 : 1000);
+  }
+  async function isoPollJobs() {
+    var d = await api('image/status');
+    if (d.status !== 200 || !d.jobs) return;
+    var js = d.jobs.filter(function (j) { return j.kind === 'isoimager'; });
+    var j = js.filter(function (x) { return x.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0];
+    if (j && !j.dismissed && (!ISO.job || ISO.job.id === j.id || j.state === 'running')) { ISO.job = j; isoJobPaint(); isoPoll(); }
+  }
+  $('isoCancel').addEventListener('click', function () { if (ISO.job) isoCancelJob(ISO.job.id); });
+  async function isoCancelJob(id) {
+    var j = ISO.job && ISO.job.id === id ? ISO.job : null;
+    if (!(await ask({ title: 'Stop ISOImager?', input: false, danger: true, ok: 'Stop',
+      text: j && j.op === 'write' ? W('The drive will be left half-written and won\u2019t start until you write it again or format it.') : 'ISOImager cleans up after itself: an unfinished ISO is deleted.' }))) return;
+    await api('image/cancel', { id: id });
+  }
+  function isoDiskList(box, name, opt) {     // opt: {none, write: it will be erased}
+    var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect; }) : [];
+    var cur = (box.querySelector('input:checked') || {}).value;
+    box.textContent = '';
+    if (opt.none) {
+      var l0 = el('label', { cls: 'iw-disk' }), r0 = el('input', { type: 'radio', name: name, value: '' });
+      if (!cur) r0.checked = true; r0.addEventListener('change', isoCheck);
+      l0.appendChild(r0); l0.appendChild(el('span', {}, [el('strong', { text: opt.none })])); box.appendChild(l0);
+    }
+    disks.forEach(function (k) {
+      var ro = opt.write && k.ro;
+      var l = el('label', { cls: 'iw-disk' + (ro ? ' dis' : '') }), r = el('input', { type: 'radio', name: name, value: k.name });
+      r.disabled = ro; if (k.name === cur && !ro) r.checked = true;
+      r.addEventListener('change', isoCheck);
+      l.appendChild(r); l.appendChild(diskIcon(k.kind));
+      var t = el('span'); t.appendChild(el('strong', { text: k.model + ' \u00b7 ' + fmt(k.size) }));
+      t.appendChild(el('small', { text: k.path + ' \u00b7 ' + (KIND[k.kind] || 'Drive') + (k.parts.length ? ' \u00b7 ' + k.parts.map(partName).join(', ') : '') + (ro ? ' \u00b7 read-only (lock switch?)' : '') }));
+      l.appendChild(t); box.appendChild(l);
+    });
+    if (!disks.length && !opt.none) box.appendChild(el('div', { cls: 'muted', text: 'No USB stick found. Plug one in, then press Refresh.' }));
+    var prot = DV.data ? DV.data.disks.filter(function (k) { return k.protect; }).length : 0;
+    if (prot) box.appendChild(el('div', { cls: 'muted small-note', text: prot + ' protected drive' + (prot > 1 ? 's are' : ' is') + ' not offered (the drive the Pi starts from and drives the system uses).' }));
+  }
+  function isoDriveList() {
+    var box = $('isoBkDrives'), ds = (ISO.info && ISO.info.drives) || [], cur = (box.querySelector('input:checked') || {}).value;
+    box.textContent = '';
+    ds.forEach(function (x) {
+      var l = el('label', { cls: 'iw-disk' + (x.size ? '' : ' dis') }), r = el('input', { type: 'radio', name: 'isobkdrive', value: x.name });
+      r.disabled = !x.size; if ((x.name === cur || ds.length === 1) && x.size) r.checked = true;
+      r.addEventListener('change', isoCheck);
+      l.appendChild(r); l.appendChild(diskIcon('disk'));
+      var t = el('span'); t.appendChild(el('strong', { text: x.model + (x.size ? ' \u00b7 ' + fmt(x.size) : '') }));
+      t.appendChild(el('small', { text: x.path + ' \u00b7 ' + (x.size ? (x.label ? 'disc \u201c' + x.label + '\u201d' : 'disc in the drive') + (x.fstype ? ' (' + x.fstype + ')' : '') : 'no disc in it') }));
+      l.appendChild(t); box.appendChild(l);
+    });
+    if (!ds.length) box.appendChild(el('div', { cls: 'muted', text: 'No CD/DVD drive found. Plug a USB disc drive into the Pi, then press Refresh.' }));
+  }
+  function isoRender() {
+    isoDiskList($('isoWrDisks'), 'isowrdisk', { write: true });
+    isoDiskList($('isoVfDisks'), 'isovfdisk', { none: 'Don\u2019t compare with a stick' });
+    isoDriveList();
+    ['isoCrDir', 'isoBkDir'].forEach(function (id) { if (!$(id).value) $(id).value = show(S.home || ''); });
+    if (!$('isoBkName').value) $('isoBkName').value = 'disc-' + new Date().toISOString().slice(0, 10) + '.iso';
+    isoCheck();
+  }
+  function isoDisk(name) { return diskByName((document.querySelector('input[name="' + name + '"]:checked') || {}).value); }
+  function isoDrive() {
+    var n = (document.querySelector('input[name="isobkdrive"]:checked') || {}).value;
+    return ((ISO.info && ISO.info.drives) || []).filter(function (x) { return x.name === n; })[0];
+  }
+  var ISO_RE = /\.iso$/i;
+  function isoCheck() {
+    if (!$('isoWrGo')) return;
+    var inst = !!(ISO.info && ISO.info.installed), run = !!(ISO.job && ISO.job.state === 'running');
+    var off = !inst || run;
+    $('isoWrGo').disabled = off || !isoDisk('isowrdisk') || !ISO_RE.test($('isoWrIso').value.trim());
+    $('isoVfGo').disabled = off || !ISO_RE.test($('isoVfIso').value.trim());
+    $('isoCrGo').disabled = off || !sdRel($('isoCrSrc').value) || !ISO_RE.test($('isoCrName').value.trim());
+    $('isoBkGo').disabled = off || !isoDrive() || !ISO_RE.test($('isoBkName').value.trim());
+  }
+  ['isoWrIso', 'isoVfIso', 'isoCrSrc', 'isoCrName', 'isoBkName', 'isoCrDir', 'isoBkDir'].forEach(function (id) { $(id).addEventListener('input', isoCheck); });
+  var ISO_FILE_RE = /\.iso$/i, ANY_RE = /./;
+  $('isoWrBrowse').addEventListener('click', function () { isoPick('isoWrIso', 'Choose the ISO to write', ISO_FILE_RE); });
+  $('isoWrChkBrowse').addEventListener('click', function () { isoPick('isoWrChk', 'Choose the checksum file', ANY_RE); });
+  $('isoWrTmpBrowse').addEventListener('click', function () { isoPick('isoWrTmp', 'Choose a folder for temporary files', null, true); });
+  $('isoVfBrowse').addEventListener('click', function () { isoPick('isoVfIso', 'Choose the ISO to check', ISO_FILE_RE); });
+  $('isoVfChkBrowse').addEventListener('click', function () { isoPick('isoVfChk', 'Choose the checksum file', ANY_RE); });
+  $('isoVfSigBrowse').addEventListener('click', function () { isoPick('isoVfSig', 'Choose the signature', ANY_RE); });
+  $('isoVfKeyBrowse').addEventListener('click', function () { isoPick('isoVfKey', 'Choose the public key', ANY_RE); });
+  $('isoCrBrowse').addEventListener('click', function () { isoPick('isoCrSrc', 'Choose the folder to make an ISO from', null, true); });
+  $('isoCrDirBrowse').addEventListener('click', function () { isoPick('isoCrDir', 'Choose where to save the ISO', null, true); });
+  $('isoBkBrowse').addEventListener('click', function () { isoPick('isoBkDir', 'Choose where to save the ISO', null, true); });
+  $('isoWrRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
+  $('isoBkRefresh').addEventListener('click', function () { isoLoad().then(isoRender); });
+  // a folder picked for Create suggests the ISO's name
+  $('isoCrSrc').addEventListener('change', function () { var b = base(sdRel($('isoCrSrc').value)); if (b && !$('isoCrName').value.trim()) { $('isoCrName').value = b + '.iso'; isoCheck(); } });
+  // a checksum is hex; anything else is a file on the Pi
+  function isoChk(id) { var v = $(id).value.trim(); return /^[0-9a-fA-F]{32,128}$/.test(v) ? v : v ? sdRel(v) : ''; }
+  $('isoWrGo').addEventListener('click', async function () {
+    var k = isoDisk('isowrdisk'); if (!k) return;
+    if (!(await needAdmin('ISOImager'))) return;
+    k = diskByName(k.name); if (!k || k.protect) { flash('error', 'That drive can\u2019t be written.'); isoRender(); return; }
+    var iso = sdRel($('isoWrIso').value);
+    if (!(await dop({ title: 'Write ' + base(iso) + ' to ' + k.model + '?', confirm: k.name, danger: true, ok: 'Erase and write',
+      warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is erased and replaced by the ISO.')) }))) return;
+    isoStart({ op: 'write', iso: iso, dev: k.name, fp: k.fp, confirm: k.name, check: isoChk('isoWrChk'), verify: $('isoWrVerify').checked,
+      tempdir: $('isoWrTmp').value.trim() ? sdRel($('isoWrTmp').value) : '' });
+  });
+  $('isoVfGo').addEventListener('click', async function () {
+    if (!(await needAdmin('ISOImager'))) return;
+    var k = isoDisk('isovfdisk'), b = { op: 'verify', iso: sdRel($('isoVfIso').value), check: isoChk('isoVfChk'), fpr: $('isoVfFpr').value.trim(), files: $('isoVfFiles').checked };
+    if ($('isoVfSig').value.trim()) b.sig = sdRel($('isoVfSig').value);
+    if ($('isoVfKey').value.trim()) b.key = sdRel($('isoVfKey').value);
+    if (k) { b.dev = k.name; b.fp = k.fp; }
+    isoStart(b);
+  });
+  $('isoCrGo').addEventListener('click', async function () {
+    if (!(await needAdmin('ISOImager'))) return;
+    isoStart({ op: 'create', src: sdRel($('isoCrSrc').value), p: sdRel($('isoCrDir').value), name: $('isoCrName').value.trim(), label: $('isoCrLabel').value.trim(),
+      boot: $('isoCrBoot').checked, overwrite: $('isoCrOver').checked });
+  });
+  $('isoBkGo').addEventListener('click', async function () {
+    var x = isoDrive(); if (!x) return;
+    if (!(await needAdmin('ISOImager'))) return;
+    isoStart({ op: 'backup', dev: x.name, p: sdRel($('isoBkDir').value), name: $('isoBkName').value.trim(), rescue: $('isoBkRescue').checked,
+      verify: $('isoBkVerify').checked, overwrite: $('isoBkOver').checked });
+  });
+  function isoDoneText(j) {
+    var n = (j.src || '').split('/').pop(), out = show((j.dest || '').replace(/^\//, ''));
+    if (j.op === 'write') return n + ' is on ' + j.dest + '. You can unplug it.';
+    if (j.op === 'verify') return j.sha256 && !j.dev2 && j.steps <= 2 ? 'Nothing to compare ' + n + ' with. Its SHA-256 is ' + j.sha256 + ': compare it with the one on the download page.'
+      : n + ' passed every check' + (j.dev2 ? ', and ' + j.dev2 + ' holds it' : '') + '.';
+    if (j.op === 'create') return out + ' is made.' + (!j.boots ? '' : /^no\b/i.test(j.boots) ? ' It doesn\u2019t boot: the folder has no boot files.' : ' It boots: ' + j.boots + '.');
+    return j.dev + ' is saved as ' + out + '.';
+  }
 
   // ---------------------------------------------------------------- Ventoy: set up a USB stick that starts many ISO files (its own page since 2.22.9)
   var VT = { info: null, dlTimer: null, disk: null, check: {}, was: {}, job: null, timer: null };
@@ -2799,7 +3022,7 @@
   function verUpBtn(label, fn) { var x = el('button', { type: 'button', cls: 'btn small primary', text: label }); x.addEventListener('click', fn); return x; }
   function verKvPaint() {
     var v = VER.v; if (!v) return;
-    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.sdimager, d && d.self, VER.polling, VER.view]);
+    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.sdimager, d && d.isoimager, d && d.self, VER.polling, VER.view]);
     if (sig === VER.sig) return;      // the dashboard repaints every 2 s: rebuild only when something changed
     VER.sig = sig;
     var dl = $('verKv');
@@ -2831,6 +3054,11 @@
     var sdt = sdTarget(sdi);
     row('SD Imager', sdv || 'Not installed', !sdi ? null : !sdv ? (sdt && !VER.polling ? verSdBtn('Install') : null)
       : sdt ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + sdt.ver + ' available)' }), VER.polling ? null : verUpBtn('Update', verSdInstall)])
+      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
+    var isi = d && d.isoimager, isv = (isi && isi.installed) || v.isoimager;
+    var ist = sdTarget(isi);
+    row('ISOImager', isv || 'Not installed', !isi ? null : !isv ? (ist && !VER.polling ? verIsoBtn('Install') : null)
+      : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), VER.polling ? null : verUpBtn('Update', verIsoInstall)])
       : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
     verMissPaint();
     if (!(d && d.packages)) {          // not checked yet, or no apt: what the file manager can see by itself
@@ -2881,7 +3109,7 @@
       return;
     }
     var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + verUnwrap(x.text); }).join('\n\n');
-    var vd = VER.data || {}, upd = what === 'self' ? !!(vd.self && vd.self.newer) : !!(vd.sdimager && vd.sdimager.remote);   // a newer one is out
+    var vd = VER.data || {}, upd = what === 'self' ? !!(vd.self && vd.self.newer) : !!(vd[what] && vd[what].remote);   // a newer one is out
     ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, pre: txt,
       text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
         : d.newer ? (d.newer === 1 ? 'One version is' : d.newer + ' versions are') + ' newer than yours' + (d.installed ? ' (' + d.installed + ')' : '') + ':'
@@ -2889,6 +3117,7 @@
         : 'You have the newest. The latest changes:' });
   }
   function verSdMissing() { var i = VER.data && VER.data.sdimager; return !!(i && !i.installed && i.latest); }
+  function verIsoMissing() { var i = VER.data && VER.data.isoimager; return !!(i && !i.installed && i.latest); }
   // Which SD Imager Install / Update brings: the newest on its own GitHub repo, when it isn't installed or that's
   // newer (since 2.23.0 it doesn't come with Pi-Manager). null: nothing to do.
   function sdTarget(i) {
@@ -2905,19 +3134,30 @@
       if (ok) verStart('versions/sdimager', { source: 'github', version: t.ver }, (i.installed ? 'Updating' : 'Installing') + ' SD Imager');
     });
   }
-  function verMissPaint() {
-    var m = verMissing(), sd = verSdMissing(), n = m.length + (sd ? 1 : 0), on = n > 1 && !VER.polling;
-    $('verMissing').hidden = !on;
-    if (on) $('verMissTxt').textContent = n + ' add-ons aren\u2019t installed: ' + (sd ? ['SD Imager'] : []).concat(m).join(', ') + '.';
+  // ISOImager (since 2.26.0): installed and updated the same way, from its own GitHub repo
+  function verIsoBtn(label) { var x = el('button', { type: 'button', cls: 'btn small', text: label }); x.addEventListener('click', verIsoInstall); return x; }
+  function verIsoInstall() {
+    var i = VER.data && VER.data.isoimager || {}, t = sdTarget(i); if (!t) return;
+    var where = i.path || '/usr/local/sbin/isoimager';
+    ask({ title: (i.installed ? 'Update ISOImager to ' : 'Install ISOImager ') + t.ver + '?', input: false, ok: i.installed ? 'Update' : 'Install',
+      text: 'Downloads isoimager ' + t.ver + ' from GitHub (' + (i.repoPath || 'linux/isoimager') + ' on the main branch of ' + i.repo + ') and only installs it if the script and its VERSION file match the checksums GitHub lists for them, and both say ' + t.ver + '. It goes in ' + where + '. Drives \u2192 ISOImager uses it to write, verify, create and back up ISO files.' }).then(function (ok) {
+      if (ok) verStart('versions/isoimager', { source: 'github', version: t.ver }, (i.installed ? 'Updating' : 'Installing') + ' ISOImager');
+    });
   }
-  $('verInstAll').addEventListener('click', function () { var m = verMissing(), sd = verSdMissing(); if (m.length || sd) verInstall(m, sd); });
-  function verInstall(pkgs, sd) {
-    var names = (sd ? ['SD Imager'] : []).concat(pkgs);
+  function verMissPaint() {
+    var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(), n = m.length + (sd ? 1 : 0) + (iso ? 1 : 0), on = n > 1 && !VER.polling;
+    $('verMissing').hidden = !on;
+    if (on) $('verMissTxt').textContent = n + ' add-ons aren\u2019t installed: ' + (sd ? ['SD Imager'] : []).concat(iso ? ['ISOImager'] : [], m).join(', ') + '.';
+  }
+  $('verInstAll').addEventListener('click', function () { var m = verMissing(), sd = verSdMissing(), iso = verIsoMissing(); if (m.length || sd || iso) verInstall(m, sd, iso); });
+  function verInstall(pkgs, sd, iso) {
+    var names = (sd ? ['SD Imager'] : []).concat(iso ? ['ISOImager'] : [], pkgs);
     ask({ title: 'Install ' + (names.length === 1 ? names[0] : names.length + ' add-ons') + '?', input: false, ok: 'Install',
       text: (pkgs.length ? 'Runs apt to install ' + pkgs.join(', ') + ' from your OS\u2019s package servers (signed, made for this OS).' : '') +
-        (sd ? (pkgs.length ? ' ' : '') + 'Downloads SD Imager (sdimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') + ' Nothing else is changed.' +
+        (sd ? (pkgs.length ? ' ' : '') + 'Downloads SD Imager (sdimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') +
+        (iso ? (pkgs.length || sd ? ' ' : '') + 'Downloads ISOImager (isoimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') + ' Nothing else is changed.' +
         (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that on the Firewall page.' : '') }).then(function (ok) {
-      if (ok) verStart('versions/install', { pkgs: pkgs, sdimager: !!sd }, 'Installing add-ons');
+      if (ok) verStart('versions/install', { pkgs: pkgs, sdimager: !!sd, isoimager: !!iso }, 'Installing add-ons');
     });
   }
   function verShortVer(x) {   // 1:2022.10.3-1.2ubuntu3.2 -> 2022.10.3 (epoch and Debian revision dropped)
@@ -2955,6 +3195,12 @@
     else sdSt = status('ok', '\u2713 Up to date');
     if (sdi.latestErr) sdSt.appendChild(el('small', { cls: 'ver-note muted', text: sdi.latestErr }));   // its repo has no VERSION yet, or GitHub didn't answer
     row('SD Imager', sdRole, sdi.installed, sdSt);
+    var isi = d.isoimager || {}, ist = sdTarget(isi), isNotes = isi.latest ? verChangesBtn('isoimager', 'ISOImager') : null, isSt;
+    if (!isi.installed) isSt = status('', ist ? 'Not installed (' + ist.ver + ' is on GitHub).' : 'Not installed.', ist && !busy ? verIsoBtn('Install') : null);
+    else if (ist) isSt = status('up', ist.ver + ' is out', busy ? isNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verIsoInstall), isNotes]));
+    else isSt = status('ok', '\u2713 Up to date');
+    if (isi.latestErr) isSt.appendChild(el('small', { cls: 'ver-note muted', text: isi.latestErr }));   // its repo isn't public yet, or GitHub didn't answer
+    row('ISOImager', 'write, verify, create and back up ISO files (isoimager)', isi.installed, isSt);
     if (!d.packages) row('Packages', '', null, status('', 'apt isn\u2019t available here, so packages can\u2019t be checked.'));
     (d.packages || []).forEach(function (p) {
       var st;
@@ -3052,8 +3298,9 @@
       if (j.state === 'running') continue;
       if (j.state === 'done' && j.kind === 'self') { VER.polling = false; actOne('ver', Object.assign({}, j, { state: 'running', phase: 'Installing. Pi-Manager is restarting\u2026' })); verSelfWait(j); return; }
       if (j.state === 'done') {
-        flash('ok', j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'install' || j.kind === 'sdimager' ? 'Installed.' : 'Updated.');
+        flash('ok', j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Installed.' : 'Updated.');
         if (j.kind === 'install' || j.kind === 'sdimager') sdLoad();
+        if (j.kind === 'install' || j.kind === 'isoimager') isoLoad();
       } else flash('error', j.error || 'The update failed.');
       break;
     }
@@ -3912,6 +4159,7 @@
   var ACT = { rows: [], open: false, unseen: '' }, ACT_KEEP = 86400;
   var ACT_ICONS = { upload: 'M12 15.5V4M7.5 8.5 12 4l4.5 4.5M5 19.5h14', image: 'M12 3v10M8 9.5l4 4 4-4M4 16h16v5H4z',
     ventoy: 'M7 3.5h10v5H7zM5 8.5h14v12H5zM9 13h6M9 16.5h4', sdimg: 'M7 3.5h7.5L18 7v13.5H7zM10 3.5v3M12.5 3.5v3M10 13h5M10 16.5h5',
+    isoimager: 'M12 3.5a8.5 8.5 0 1 0 0 17a8.5 8.5 0 1 0 0-17zM12 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5zM12 6.5a5.5 5.5 0 0 1 5.5 5.5',
     net: 'M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6z', ver: 'M12 3l8 4.2v9.6L12 21l-8-4.2V7.2zM4 7.2l8 4.3 8-4.3M12 11.5V21' };
   function actIcon(kind) {
     var d = ACT_ICONS[kind] || MENU_ICONS[kind] || MENU_ICONS.compress, s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
@@ -4018,20 +4266,26 @@
   var ACT_IMG = {}, actImgTimer = null;
   function actImage(j) {
     if (!j || !j.id) return;
-    var o = ACT_IMG[j.id], vt = j.kind === 'ventoy', sd = j.kind === 'sdimg', run = j.state === 'running';
-    if (o === null || !(vt || sd)) return;           // dismissed on this page (or not a Ventoy or SD Imager job)
+    var o = ACT_IMG[j.id], vt = j.kind === 'ventoy', sd = j.kind === 'sdimg', iso = j.kind === 'isoimager', run = j.state === 'running';
+    if (o === null || !(vt || sd || iso)) return;    // dismissed on this page (or not a Ventoy, SD Imager or ISOImager job)
     if (!o) {
       if (j.dismissed || (!run && j.ended && Date.now() / 1000 - j.ended > ACT_KEEP)) return;
-      o = sd ? actRow('sdimg', 'SD Imager', SD_OP[j.op] + ' ' + (j.op === 'backup' ? j.dev : (j.src || '').split('/').pop()), j.op === 'backup' ? 'to ' + (j.dest || '').split('/').pop() : j.op === 'restore' ? 'to ' + j.dest : j.dev2 ? 'with ' + j.dev2 : '', j.started)
+      o = iso ? actRow('isoimager', 'ISOImager', ISO_OP[j.op] + ' ' + isoName(j), j.dest ? 'to ' + String(j.dest).split('/').pop() : j.dev2 ? 'with ' + j.dev2 : '', j.started)
+        : sd ? actRow('sdimg', 'SD Imager', SD_OP[j.op] + ' ' + (j.op === 'backup' ? j.dev : (j.src || '').split('/').pop()), j.op === 'backup' ? 'to ' + (j.dest || '').split('/').pop() : j.op === 'restore' ? 'to ' + j.dest : j.dev2 ? 'with ' + j.dev2 : '', j.started)
         : actRow('ventoy', 'Ventoy', (j.mode === 'update' ? 'Update Ventoy on ' : 'Ventoy on ') + j.dev, j.version ? 'version ' + j.version : '', j.started);
       o.bar.max = 100;
       o.dismiss = function () { api('image/dismiss', { id: j.id }).catch(function () {}); ACT_IMG[j.id] = null; actRemove(o); };
-      o.btn.addEventListener('click', function () { if (o.finished) o.dismiss(); else if (sd) sdCancelJob(j.id); else vtCancelJob(j.id); });
+      o.btn.addEventListener('click', function () { if (o.finished) o.dismiss(); else if (iso) isoCancelJob(j.id); else if (sd) sdCancelJob(j.id); else vtCancelJob(j.id); });
       ACT_IMG[j.id] = o; actAdd(o);
       if (!run) o.quiet = true;                      // finished while the page was away: no dot
     }
     var pct;
-    if (sd) {                                        // no percentage from sdimager: its steps, the time, and a moving bar
+    if (iso) {                                       // ISOImager's percentage when it gives one, else a moving bar
+      pct = isoPct(j);
+      if (pct === null) pct = run ? Math.min(95, 8 + (j.steps || 0) * 9) : 0;
+      rich(o.stat, run ? (j.phase || 'Working\u2026') + (typeof j.pct === 'number' ? ' ' + j.pct + '%' : '') + ' \u00b7 ' + isoTime(j) : j.state === 'done' ? 'Done in ' + isoTime(j) + ': ' + isoDoneText(j)
+        : j.state === 'cancelled' ? 'Stopped.' + (j.op === 'write' ? ' ' + W('The drive is half-written; write it again or format it.') : '') : 'Failed' + (j.error ? ': ' + j.error : '.'));
+    } else if (sd) {                                        // no percentage from sdimager: its steps, the time, and a moving bar
       pct = j.state === 'done' ? 100 : run ? Math.min(95, 8 + (j.steps || 0) * 9) : 0;
       var secs = Math.round(((j.ended || Date.now() / 1000) - j.started)), tm = (secs >= 60 ? Math.floor(secs / 60) + ' min ' : '') + (secs % 60) + ' s';
       rich(o.stat, run ? (j.phase || 'Working\u2026') + ' \u00b7 ' + tm : j.state === 'done' ? 'Done in ' + tm + ': ' + sdDoneText(j)
@@ -4065,7 +4319,7 @@
       actImgTimer = null;
       var d = await api('image/status').catch(function () { return null; });
       if (!d || d.status !== 200 || !d.jobs) {         // try again only while a write we know of is still running
-        if ((!d || d.status !== 401) && ACT.rows.some(function (o) { return (o.kind === 'image' || o.kind === 'ventoy' || o.kind === 'sdimg') && !o.finished; })) actImgPoll();
+        if ((!d || d.status !== 401) && ACT.rows.some(function (o) { return (o.kind === 'image' || o.kind === 'ventoy' || o.kind === 'sdimg' || o.kind === 'isoimager') && !o.finished; })) actImgPoll();
         return;
       }
       d.jobs.forEach(actImage);                      // keeps polling while one is running
@@ -4078,12 +4332,14 @@
   function verDone(j) {
     return j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'ventoy' ? 'Ventoy ' + j.version + ' is installed and checked.'
       : j.kind === 'self' ? 'Pi-Manager ' + j.version + ' is installed. Close this page and open it again.'
-      : (j.kind === 'install' || j.kind === 'sdimager' ? 'Installed ' : 'Updated ') + (j.pkgs || []).join(', ') + '.';
+      : (j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Installed ' : 'Updated ') + verPkgs(j) + '.';
   }
   function verName(j) {
     return j.kind === 'refresh' ? 'Refresh the package lists' : j.kind === 'ventoy' ? 'Update Ventoy to ' + j.version : j.kind === 'self' ? 'Update Pi-Manager to ' + j.version
-      : (j.kind === 'install' || j.kind === 'sdimager' ? 'Install ' : 'Update ') + (j.pkgs || []).join(', ');
+      : (j.kind === 'install' || j.kind === 'sdimager' || j.kind === 'isoimager' ? 'Install ' : 'Update ') + verPkgs(j);
   }
+  // The GitHub tools go by their own names here; apt packages keep their package names.
+  function verPkgs(j) { return (j.pkgs || []).map(function (p) { return p === 'isoimager' ? 'ISOImager' : p === 'sdimager' ? 'SD Imager' : p; }).join(', '); }
   function actOne(src, j) {
     if (!j || !j.id) return null;
     var m = ACT_ONE[src], o = m[j.id], run = j.state === 'running';
@@ -4097,7 +4353,7 @@
       o.dismiss = function () { api(src === 'net' ? 'net/job' : 'versions/job', { dismiss: j.id }).catch(function () {}); m[j.id] = null; actRemove(o); };
       o.btn.addEventListener('click', function () { if (o.finished) o.dismiss(); });
       o.bar.removeAttribute('value');                // no percentage: a moving bar while it runs
-      o.out = src === 'net' ? el('pre', { cls: 'act-out' }) : el('details', { cls: 'act-out' }, [el('summary', { text: 'Show apt\u2019s output' }), el('pre')]);
+      o.out = src === 'net' ? el('pre', { cls: 'act-out' }) : el('details', { cls: 'act-out' }, [el('summary', { text: /^(sdimager|isoimager|ventoy|self)$/.test(j.kind) ? 'Show the output' : 'Show apt\u2019s output' }), el('pre')]);
       o.el.appendChild(o.out);
       m[j.id] = o; actAdd(o);
       if (!run) o.quiet = true;                      // finished while the page was away: no dot
@@ -4106,9 +4362,9 @@
       : ['critical', j.error || (src === 'net' ? 'Failed' : 'The update failed.')];
     o.stat.textContent = '';
     o.stat.appendChild(el('span', { cls: 'chip ' + c[0] }, [el('i'), c[1]]));
-    var cl = src === 'ver' && (j.kind === 'self' || j.kind === 'sdimager') && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(j.version || '');
-    if (cl) {                                        // Pi-Manager or SD Imager: what that version changes
-      var nm = j.kind === 'self' ? 'Pi-Manager' : 'SD Imager', clb = el('button', { type: 'button', cls: 'linkbtn act-notes', text: 'Changelog' });
+    var cl = src === 'ver' && (j.kind === 'self' || j.kind === 'sdimager' || j.kind === 'isoimager') && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(j.version || '');
+    if (cl) {                                        // Pi-Manager, SD Imager or ISOImager: what that version changes
+      var nm = { self: 'Pi-Manager', sdimager: 'SD Imager', isoimager: 'ISOImager' }[j.kind], clb = el('button', { type: 'button', cls: 'linkbtn act-notes', text: 'Changelog' });
       clb.title = 'What changed in ' + nm + ' ' + j.version;
       clb.addEventListener('click', function () { actOpen(false); verChanges(j.kind, nm, clb, j.version); });   // the panel sits above pop-ups
       o.stat.appendChild(clb);

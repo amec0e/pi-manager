@@ -55,12 +55,12 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.25.0"
+VERSION = "2.26.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
 # a one-change unlock ends as soon as one of these has started its job (the job carries on to the end)
-ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "disk/apply", "versions/sdimager",
+ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "isoimager/start", "disk/apply", "versions/sdimager", "versions/isoimager",
              "versions/install", "versions/update", "versions/ventoy", "versions/self", "versions/refresh")
 ONCE_SECONDS = 300      # a pop-up's one-change unlock: the page locks it as soon as the change is done; this is the backstop
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -343,8 +343,9 @@ ACT_VERB = {
     "disk/format": "Formatted a partition on", "disk/flag": "Changed a partition flag on", "disk/resize": "Resized a partition on",
     "disk/apply": "Applied partition changes to", "image/cancel": "Stopped writing an image",
     "ventoy/download": "Downloaded Ventoy", "ventoy/start": "Set up a Ventoy USB on", "sdimg/start": "SD Imager",
+    "isoimager/start": "ISOImager",
     "versions/refresh": "Refreshed the package lists", "versions/update": "Updated", "versions/install": "Installed",
-    "versions/sdimager": "Installed SD Imager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
+    "versions/sdimager": "Installed SD Imager", "versions/isoimager": "Installed ISOImager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
     "net/fix": "Network change", "net/rule": "Firewall change", "login": "Successful sign-in", "logout": "Signed out",
     "admin/unlock": "Unlocked admin mode", "term/spawn": "Opened a terminal",
 }
@@ -391,11 +392,14 @@ def act_describe(ep, d, resp):
         bits.append("(%s to %s)" % (d.get("sig") or "term", resp.get("name") or ("PID %s" % d.get("pid"))))
     if ep == "services/action":
         bits.append("%s %s" % (d.get("action") or "", d.get("unit") or d.get("name") or ""))
-    if ep == "sdimg/start":
+    if ep in ("sdimg/start", "isoimager/start"):
         bits.append(str(d.get("op") or ""))
     if ep in ("versions/update", "versions/install") and isinstance(d.get("pkgs"), list):
-        bits.append(", ".join(str(x) for x in d["pkgs"][:8]))
-    if ep in ("versions/ventoy", "versions/self", "versions/sdimager") and d.get("version"):
+        names = [str(x) for x in d["pkgs"][:8]]
+        if ep == "versions/install":                    # the GitHub tools come as flags, not package names
+            names += (["SD Imager"] if d.get("sdimager") is True else []) + (["ISOImager"] if d.get("isoimager") is True else [])
+        bits.append(", ".join(names))
+    if ep in ("versions/ventoy", "versions/self", "versions/sdimager", "versions/isoimager") and d.get("version"):
         bits.append(str(d["version"]))
     if ep in ("net/fix", "net/rule"):
         job = resp.get("job") if isinstance(resp.get("job"), dict) else {}
@@ -514,7 +518,7 @@ def ip_scope(ip):
 def act_add(what, ip="", ua="", who="", ok=True, admin=False, unlock=None, upd=None, kind=""):
     """unlock: how admin mode was on ("once" or "system": the admin password was accepted for this one change;
     "timed": unlocked for 10 minutes). Only that the password was accepted, never the password. upd: an update
-    whose changelog the page can open ({"what": "self" or "sdimager", "version"})."""
+    whose changelog the page can open ({"what": "self", "sdimager" or "isoimager", "version"})."""
     scope = ip_scope(ip)
     # an outside address gets no host name: a reverse lookup would ask a name server its owner may run
     e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip) if scope == "local" else "",
@@ -2875,7 +2879,7 @@ _ver_cache = {"t": 0, "v": None, "key": None}
 def _ver_key():
     """Changes when a package is installed or upgraded, or a Ventoy version is added or removed."""
     k = []
-    for f in ("/var/lib/dpkg/status", VENTOY_HOME, SDIMG_BIN):
+    for f in ("/var/lib/dpkg/status", VENTOY_HOME, SDIMG_BIN, ISOIMG_BIN):
         try:
             k.append(os.stat(f).st_mtime_ns)
         except OSError:
@@ -2903,7 +2907,7 @@ def versions():
     v = {"fileManager": VERSION, "lighttpd": m.group(1) if m else None, "ventoy": vt["version"] if vt else None,
          "python": platform.python_version(), "sevenZip": (_7z.get("ver") or "installed") if z else None,
          "sevenZipKind": ("p7zip" if _7z.get("p7zip") else "7-Zip") if z else None,
-         "sdimager": sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None}
+         "sdimager": tool_installed("sdimager"), "isoimager": tool_installed("isoimager")}
     _ver_cache.update(t=now, v=v, key=key)
     return dict(v)
 
@@ -2931,8 +2935,16 @@ COMPONENTS = [  # (package, label, what it's for)
     ("miniupnpc", "miniupnpc (upnpc)", "the router check (Network \u2192 Firewall \u2192 Router (UPnP))"),
     ("gdisk", "gdisk", "GPT cards in SD Imager"),
     ("zstd", "zstd", "zstd-compressed backups in SD Imager"),
+    ("wimtools", "wimtools", "Windows ISOs on USB sticks in ISOImager"),
+    ("xorriso", "xorriso", "making ISOs in ISOImager"),
+    ("mtools", "mtools", "UEFI-bootable ISOs in ISOImager"),
+    ("isolinux", "isolinux", "USB-bootable Linux ISOs in ISOImager"),
+    ("genisoimage", "genisoimage", "Windows ISOs with files over 4 GB in ISOImager"),
+    ("gnupg", "GnuPG", "checking signatures in ISOImager"),
+    ("gddrescue", "GNU ddrescue", "scratched discs in ISOImager (rescue mode)"),
 ]
-OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "gdisk", "zstd"}
+OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "gdisk", "zstd",
+            "wimtools", "xorriso", "mtools", "isolinux", "genisoimage", "gnupg", "gddrescue"}
 VENTOY_SRC = {"latest_api": "https://api.github.com/repos/ventoy/Ventoy/releases/latest",
               "latest_page": "https://github.com/ventoy/Ventoy/releases/latest",
               "tgz": ["https://github.com/ventoy/Ventoy/releases/download/v{v}/ventoy-{v}-linux.tar.gz",
@@ -4276,7 +4288,7 @@ def mount_point_for(p):
 def image_job_public(j):
     return {k: j.get(k) for k in ("id", "kind", "dev", "src", "state", "phase", "done", "total", "written", "speed", "error",
                                   "verify", "sha256", "started", "ended", "mode", "version", "before", "gpt", "secure", "log", "dismissed",
-                                  "op", "dev2", "steps", "warnings", "dest")}
+                                  "op", "dev2", "steps", "warnings", "dest", "pct", "speedText", "boots", "rescue")}
 
 
 # ----------------------------------------------------------------------------- Ventoy (multi-ISO boot USB sticks)
@@ -4594,8 +4606,8 @@ SDIMG_OPS = ("backup", "restore", "shrink", "verify")
 SDIMG_IMG_EXT = (".img", ".img.gz", ".img.xz", ".img.zst")
 
 
-def sdimg_version(path):
-    """The VERSION="x.y.z" line of a copy of sdimager (read, never run)."""
+def tool_version(path):
+    """The VERSION="x.y.z" line of a copy of sdimager or isoimager (read, never run)."""
     try:
         with open(path, "rb") as fh:
             head = fh.read(8192).decode("utf-8", "replace")
@@ -4605,51 +4617,81 @@ def sdimg_version(path):
     return m.group(1) if m else None
 
 
+sdimg_version = tool_version
 SDIMG_REPO = str(CFG.get("sdimager_repo") or "amec0e/SDImager")    # new versions of SD Imager: the main branch of this repo
 SDIMG_REPO_PATH = "linux/sdimager"      # where the script is in that repo (since 2.22.6); its VERSION file stays at the top
 _sd_latest = {"t": 0, "v": None, "url": None, "err": None}
 
+# ISOImager (isoimager, since 2.26.0): the same kind of tool for ISO files, from its own repo, installed the same way.
+ISOIMG_BIN = CFG.get("isoimager_bin") or "/usr/local/sbin/isoimager"
+ISOIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "isoimager.sha256")  # SHA-256 of the copy Pi-Manager installed (root-only)
+ISOIMG_REPO = str(CFG.get("isoimager_repo") or "amec0e/isoimager")  # new versions of ISOImager: the main branch of this repo
+ISOIMG_REPO_PATH = "linux/isoimager"
+_iso_latest = {"t": 0, "v": None, "url": None, "err": None}
 
-def sdimg_info(remote=False, fresh=False):
-    """What's installed and (remote) the newest on SDIMG_REPO's main branch.
+# The tools Pi-Manager installs from their own GitHub repos: what the page calls them, where they go and come from.
+GH_TOOLS = {
+    "sdimager": {"name": "SD Imager", "cmd": "sdimager", "bin": SDIMG_BIN, "mark": SDIMG_MARK, "repo": SDIMG_REPO,
+                 "path": SDIMG_REPO_PATH, "cache": _sd_latest, "tmp": "x-sd-"},
+    "isoimager": {"name": "ISOImager", "cmd": "isoimager", "bin": ISOIMG_BIN, "mark": ISOIMG_MARK, "repo": ISOIMG_REPO,
+                  "path": ISOIMG_REPO_PATH, "cache": _iso_latest, "tmp": "x-iso-"},
+}
+
+
+def tool_installed(key):
+    t = GH_TOOLS[key]
+    return tool_version(t["bin"]) if os.access(t["bin"], os.X_OK) else None
+
+
+def tool_info(key, remote=False, fresh=False):
+    """What's installed and (remote) the newest on the tool's repo's main branch.
     remote: there is one on GitHub to install, or newer than the installed one, so Install / Update takes it."""
-    inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-    out = {"installed": inst, "path": SDIMG_BIN, "repo": SDIMG_REPO, "repoPath": SDIMG_REPO_PATH}
+    t = GH_TOOLS[key]
+    inst = tool_installed(key)
+    out = {"installed": inst, "path": t["bin"], "repo": t["repo"], "repoPath": t["path"]}
     if remote:
-        lv, url, err = gh_version(SDIMG_REPO, _sd_latest, fresh, "a new SD Imager")
+        lv, url, err = gh_version(t["repo"], t["cache"], fresh, "a new " + t["name"])
         out.update(latest=lv, url=url, latestErr=err, remote=bool(lv and (not inst or _vtuple(lv) > _vtuple(inst))))
     return out
 
 
-def sdimg_github_run(j):
-    """Install SD Imager from the main branch of SDIMG_REPO: main's file list from GitHub (every folder, one API
-    question), and the SDIMG_REPO_PATH script and the top-level VERSION from main's zip, each checked against
-    GitHub's git checksum for it. The script's own VERSION line, the VERSION file and the version you chose must
-    all agree."""
-    v = j.get("sdVersion") or j["version"]
+def sdimg_info(remote=False, fresh=False):
+    return tool_info("sdimager", remote, fresh)
+
+
+def isoimg_info(remote=False, fresh=False):
+    return tool_info("isoimager", remote, fresh)
+
+
+def tool_github_run(j, key, v):
+    """Install a tool from the main branch of its repo: main's file list from GitHub (every folder, one API
+    question), and its script and the top-level VERSION from main's zip, each checked against GitHub's git checksum
+    for it. The script's own VERSION line, the VERSION file and the version you chose must all agree."""
+    T = GH_TOOLS[key]
+    N, repo = T["name"], T["repo"]
     curl = tool("curl")
     if not curl:
         raise Fail(501, "curl isn't installed on the Pi (sudo apt install curl).")
     os.makedirs(SELF_DIR, 0o755, exist_ok=True)
     os.chown(SELF_DIR, 0, 0)
-    work = tempfile.mkdtemp(prefix="x-sd-", dir=SELF_DIR)
+    work = tempfile.mkdtemp(prefix=T["tmp"], dir=SELF_DIR)
     try:
-        j["phase"] = "Asking GitHub for SD Imager %s…" % v
+        j["phase"] = "Asking GitHub for %s %s…" % (N, v)
         # one API question (main's list of files and their checksums); the files come in the zip of main from codeload
-        t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, SDIMG_REPO), os.path.join(work, "tree"), "SD Imager's list of files")
+        t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, repo), os.path.join(work, "tree"), N + "'s list of files")
         sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
         if not re.match(r"^[0-9a-f]{40}$", sha):
-            raise Fail(502, "GitHub didn't send SD Imager's list of files. Try again later.")
+            raise Fail(502, "GitHub didn't send %s's list of files. Try again later." % N)
         tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)}
-        name = SDIMG_REPO_PATH
+        name = T["path"]
         if tree.get(name, {}).get("type") != "blob" or tree.get("VERSION", {}).get("type") != "blob":
             raise Fail(502, "The main branch of %s doesn't have %s and a VERSION file at its top%s, so nothing was installed."
-                       % (SDIMG_REPO, name, " (GitHub's list of its files was cut short)" if t.get("truncated") else ""))
+                       % (repo, name, " (GitHub's list of its files was cut short)" if t.get("truncated") else ""))
         part = os.path.join(work, "main.zip")
-        j["phase"] = "Downloading SD Imager %s…" % v
-        ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, SDIMG_REPO), part, 64 << 20)
+        j["phase"] = "Downloading %s %s…" % (N, v)
+        ok, msg = _curl_small(curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, repo), part, 64 << 20)
         if not ok:
-            raise Fail(502, "Couldn't download SD Imager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
+            raise Fail(502, "Couldn't download %s %s%s. (Is the Pi online?)" % (N, v, (" (" + msg + ")") if msg else ""))
         if os.stat(part).st_uid != 0:
             raise Fail(502, "The download isn't owned by root, so it wasn't used.")
         top = _zip_extract_safe(part, os.path.join(work, "x"))
@@ -4657,32 +4699,42 @@ def sdimg_github_run(j):
         for n in (name, "VERSION"):
             want, dst = str(tree[n].get("sha") or ""), os.path.join(top, *n.split("/"))
             if not re.match(r"^[0-9a-f]{40}$", want):
-                raise Fail(502, "GitHub's list of SD Imager's files has no checksum for %s." % n)
+                raise Fail(502, "GitHub's list of %s's files has no checksum for %s." % (N, n))
             if not os.path.isfile(dst) or os.path.islink(dst) or not hmac.compare_digest(_git_blob_sha(dst), want):
-                raise Fail(502, "SD Imager's %s doesn't match GitHub's checksum for it, so nothing was installed. "
-                                "If a new version was published just now, check again in a minute." % n)
+                raise Fail(502, "%s's %s doesn't match GitHub's checksum for it, so nothing was installed. "
+                                "If a new version was published just now, check again in a minute." % (N, n))
             got[n] = dst
         fv = open(got["VERSION"], encoding="utf-8", errors="replace").read().strip().lstrip("v")
-        sv = sdimg_version(got[name])
+        sv = tool_version(got[name])
         if fv != v:
-            raise Fail(409, "SD Imager on GitHub is now %s, not %s. Check again, then update." % (fv or "?", v))
+            raise Fail(409, "%s on GitHub is now %s, not %s. Check again, then update." % (N, fv or "?", v))
         if sv != v:
-            raise Fail(502, "SD Imager's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (fv, sv or "nothing"))
-        j["phase"] = "Installing SD Imager %s to %s…" % (v, SDIMG_BIN)
-        code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], SDIMG_BIN], timeout=60, ok=None)
-        j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (SDIMG_REPO, sha[:12], name) + out[-2000:]
+            raise Fail(502, "%s's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (N, fv, sv or "nothing"))
+        j["phase"] = "Installing %s %s to %s…" % (N, v, T["bin"])
+        code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], T["bin"]], timeout=60, ok=None)
+        j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (repo, sha[:12], name) + out[-2000:]
         if code != 0:
-            raise Fail(500, "Couldn't install sdimager: %s" % (out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
+            raise Fail(500, "Couldn't install %s: %s" % (T["cmd"], out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
         try:                                             # so the uninstaller knows this copy is Pi-Manager's (and unchanged)
-            with open(SDIMG_MARK + ".tmp", "w") as fh:
+            with open(T["mark"] + ".tmp", "w") as fh:
                 fh.write(hashlib.sha256(open(got[name], "rb").read()).hexdigest() + "\n")
-            os.chmod(SDIMG_MARK + ".tmp", 0o600)
-            os.replace(SDIMG_MARK + ".tmp", SDIMG_MARK)
+            os.chmod(T["mark"] + ".tmp", 0o600)
+            os.replace(T["mark"] + ".tmp", T["mark"])
         except OSError:
             pass
         _ver_cache["t"] = 0
     finally:
         shutil_rmtree(work)
+
+
+def sdimg_github_run(j):
+    """Install SD Imager from the main branch of SDIMG_REPO (tool_github_run)."""
+    tool_github_run(j, "sdimager", j.get("sdVersion") or j["version"])
+
+
+def isoimg_github_run(j):
+    """Install ISOImager from the main branch of ISOIMG_REPO (tool_github_run)."""
+    tool_github_run(j, "isoimager", j.get("isoVersion") or j["version"])
 
 
 def sdimg_phase(line):
@@ -4808,6 +4860,290 @@ def _sdimg_extra(d):
     if not 64 <= mib <= 65536:
         raise Fail(400, "Free space to leave should be between 64 MiB and 64 GiB.")
     return "%dM" % mib
+
+# ----------------------------------------------------------------------------- ISOImager (isoimager, since 2.26.0)
+#  isoimager is the owner's own bash tool for ISO files, from its own repo (ISOIMG_REPO), installed like SD Imager.
+#  The page runs four of its commands: write (an ISO to a USB stick; always with --yes, since the page asks first and
+#  makes you type the drive name), verify (a checksum, a checksum file, a signature, a key, a stick), create (an ISO
+#  from a folder) and backup (a CD or DVD to an ISO). Its messages go to stderr ("== Step", "WARNING:", "ERROR:"), and
+#  it only shows progress when that is a terminal, so it runs on a pseudo-terminal here. Exit codes: 0 good, 3 error
+#  or failed check, 130 / 143 / 129 stopped. It is stopped like sdimager: SIGTERM to every process of its unit (or its
+#  process group), never SIGKILL, so it cleans up (mounts, loop devices, a half-made ISO).
+ISOIMG_OPS = ("write", "verify", "create", "backup")
+ISO_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{56}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})\Z")
+ISO_FPR_RE = re.compile(r"^[0-9A-Fa-f]{16,40}\Z")
+ISO_DD_RE = re.compile(r"^(\d+) bytes\b.*copied, ([0-9.,]+) s, ([0-9.,]+ ?[kKMGT]?i?B/s)")
+ISO_PCT_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?) ?%")
+ROM_RE = re.compile(r"^sr[0-9]{1,2}\Z")
+# progress that isn't a "\r" line: dd's closing totals, and ddrescue's status block (it moves the cursor up and
+# rewrites whole lines)
+ISO_NOISE_RE = re.compile(r"^\s*(?:\d+\+\d+ records (?:in|out)$|ipos:|opos:|non-tried:|non-trimmed:|non-scraped:|rescued:|"
+                          r"pct rescued:|time since last|bad-sector:|Press Ctrl-C|Copying non-tried|Trimming failed|Scraping failed|"
+                          r"Retrying bad|Current status|Initial status)")
+ISO_RESCUED_RE = re.compile(r"pct rescued:\s*([0-9.]+)%")
+
+
+def optical_drives():
+    """CD / DVD drives (type rom): ISOImager's Back up tab. size is 0 when there's no disc in it."""
+    out = []
+    try:
+        devs = _lsblk()
+    except Fail:
+        return out
+    for d in devs:
+        n = d.get("kname") or d.get("name") or ""
+        if d.get("type") != "rom" or not ROM_RE.match(n):
+            continue
+        model = " ".join(x for x in ((d.get("vendor") or "").strip(), (d.get("model") or "").strip()) if x) or "CD/DVD drive"
+        out.append({"name": n, "path": d.get("path") or "/dev/" + n, "model": model, "size": int(d.get("size") or 0),
+                    "label": d.get("label") or "", "fstype": d.get("fstype") or "", "tran": d.get("tran") or ""})
+    out.sort(key=lambda x: x["name"])
+    return out
+
+
+def popen_root_pty(argv, unit=None, extra_env=None):
+    """popen_root on a pseudo-terminal (stdout and stderr), so the tool shows its progress. -> (Popen, master fd).
+    Under systemd, systemd-run --pipe hands the terminal to the unit as its stdout and stderr."""
+    # HOME: isoimager reads it (set -u) to find a keyring for signature checks; a unit has none of its own
+    env = {"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C", "TERM": "dumb", "COLUMNS": "200", "LINES": "50", "HOME": "/root"}
+    env.update(extra_env or {})
+    cmd = list(argv)
+    if _systemd() and os.geteuid() == 0:
+        cmd = [tool("systemd-run"), "--quiet", "--wait", "--pipe", "--collect", "-p", "Description=Pi-Manager disk task",
+               "--working-directory=/"] + (["--unit=" + unit] if unit else []) + \
+            ["--setenv=%s=%s" % kv for kv in sorted(env.items())] + ["--"] + cmd
+    mfd, sfd = os.openpty()
+    try:
+        import termios
+        at = termios.tcgetattr(sfd)
+        at[1] &= ~termios.ONLCR                        # plain \n, as the tool writes it
+        at[3] &= ~termios.ECHO
+        termios.tcsetattr(sfd, termios.TCSANOW, at)
+    except Exception:  # noqa
+        pass
+    try:
+        p = subprocess.Popen(cmd, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=sfd, stderr=sfd,
+                             preexec_fn=_die_with_parent, start_new_session=True)
+    except BaseException:
+        os.close(mfd)
+        raise
+    finally:
+        os.close(sfd)
+    return p, mfd
+
+
+def _pty_chunks(mfd):
+    """Pieces of the tool's output from the pseudo-terminal, split at \\n and \\r: (text, ended_with_cr)."""
+    buf = b""
+    while True:
+        try:
+            data = os.read(mfd, 65536)
+        except OSError as e:
+            if e.errno == errno.EINTR:
+                continue
+            data = b""                                   # EIO: every writer has closed the terminal
+        if not data:
+            break
+        buf += data
+        while True:
+            m = re.search(rb"[\r\n]", buf)
+            if not m:
+                break
+            piece, sep, buf = buf[:m.start()], buf[m.start():m.end()], buf[m.end():]
+            yield piece.decode("utf-8", "replace"), sep == b"\r"
+        if len(buf) > 65536:
+            yield buf.decode("utf-8", "replace"), False
+            buf = b""
+    if buf:
+        yield buf.decode("utf-8", "replace"), False
+
+
+def isoimg_step_total(j, phase):
+    """How many bytes the step that just started reads, when Pi-Manager knows it, so dd's byte count becomes a
+    percentage: the ISO (writing it byte for byte, reading the stick back, hashing it) or the disc (backup)."""
+    p = phase.lower()
+    if j["op"] == "backup":
+        return j.get("discSize") if p.startswith("copying ") or p.startswith("reading the disc") else None
+    if (p.startswith("writing ") or p == "reading the stick back and comparing" or p.startswith("checking the iso against")
+            or p.startswith("sha-256 of the iso") or p.startswith("comparing the iso with")):
+        return j.get("isoSize")
+    return None
+
+
+def isoimg_run(j):
+    end = "error"
+    p = mfd = None
+    try:
+        p, mfd = popen_root_pty([ISOIMG_BIN] + j.pop("argv"), unit=j["unit"], extra_env=j.pop("env", None))
+        j["pid"] = p.pid
+        buf, warns, t0, total = [], [], time.time(), None
+        for raw, cr in _pty_chunks(mfd):
+            line = ANSI_RE.sub("", raw).rstrip()
+            if not line.strip():
+                continue
+            m = ISO_DD_RE.match(line.strip())
+            if m or cr or ISO_NOISE_RE.match(line):      # a progress line: kept as the job's progress, not in the log
+                rm = ISO_RESCUED_RE.search(line)
+                if rm:
+                    j["pct"] = min(99, int(float(rm.group(1))))
+                elif m:
+                    j["written"] = int(m.group(1))
+                    j["speedText"] = m.group(3).replace(" ", "")
+                    if total:
+                        j["pct"] = min(99, int(100 * j["written"] / total))
+                elif cr:
+                    pm = ISO_PCT_RE.search(line)
+                    if pm:
+                        j["pct"] = min(99, int(float(pm.group(1))))
+                if time.time() - t0 > 6 * 3600:
+                    sdimg_stop(j)
+                continue
+            buf.append(line)
+            j["log"] = "\n".join(buf[-120:])
+            s = line.strip()
+            if line.startswith("== "):
+                j["phase"] = sdimg_phase(line)
+                j["steps"] = j.get("steps", 0) + 1
+                j["pct"], j["written"], j["speedText"] = None, 0, None
+                total = isoimg_step_total(j, j["phase"])
+            elif line.startswith("WARNING:"):
+                warns.append(line[8:].strip())
+            elif line.startswith("ERROR:"):
+                j["error"] = line[6:].strip()[:400].replace(" If you are really sure, add --force.",
+                                                             " Pi-Manager only writes USB sticks and drives up to 2 TB.").replace(
+                    " (add --overwrite to replace it)", ". Tick Replace an ISO with the same name to replace it.")
+            elif re.match(r"^[0-9a-f]{64}  \S", s) and not j.get("sha256"):
+                j["sha256"] = s[:64]                       # verify with nothing to compare prints the ISO's SHA-256
+            elif re.match(r"^SHA-256 [0-9a-f]{64}\b", s):
+                j["sha256"] = s[8:72]                      # create and backup: the new ISO's SHA-256
+            elif "boots:" in s and j["op"] == "create":
+                j["boots"] = s.split("boots:", 1)[1].strip()[:200]
+            if time.time() - t0 > 6 * 3600:
+                sdimg_stop(j)
+                raise Fail(504, "ISOImager ran for more than 6 hours and was stopped.")
+        p.wait()
+        j["warnings"] = warns[-5:]
+        if p.returncode == 0:
+            end = "done"
+            j["error"] = None
+            log("admin: isoimager", j["op"], "finished:", j["src"])
+        elif j["cancel"] or p.returncode in (129, 130, 143):
+            end = "cancelled"
+            j["error"] = "Stopped. ISOImager cleaned up after itself."
+        else:
+            if not j.get("error"):
+                # its own closing lines say only that it failed: the line before them says why (a check that
+                # didn't pass, a bad signature, a key it doesn't have, a stick that doesn't hold the ISO)
+                skip = re.compile(r"(?i)failed \(exit code \d+\)|warning\(s\) during this run|did not pass the checks|"
+                                  r"unfinished image|^download the publisher|^(expected|iso):")
+                why = [re.sub(r"^(WARNING|ERROR):\s*", "", l.strip()) for l in buf if not skip.search(l.strip()) and re.search(
+                    r"(?i)\bnot\b|\bbad\b|error|fail|cannot|can't|could not|refus|revoked|differ|damaged", l)]
+                if j["op"] == "backup" and warns and not why:   # --rescue: parts of the disc stayed unreadable
+                    j["error"] = warns[-1][:400]
+                else:
+                    j["error"] = ((why[-1] if why else (buf[-1].strip() if buf else "exit code %d" % p.returncode))[:300]).rstrip(".") + "."
+                    j["error"] = j["error"][0].upper() + j["error"][1:]
+                    if "is not in the keys used" in j["error"]:
+                        j["error"] += " Add the publisher's public key (from their website) and verify again."
+    except Fail as e:
+        j["error"] = e.msg
+    except OSError as e:
+        j["error"] = "ISOImager failed to start: %s" % os_msg(e)
+    finally:
+        if mfd is not None:
+            try:
+                os.close(mfd)
+            except OSError:
+                pass
+        if p is not None and p.poll() is None:
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+        for k in ("dev", "dev2"):
+            if j.get(k):
+                _release(j[k])
+        j["pct"] = 100 if end == "done" else j.get("pct")
+        j["ended"] = time.time()
+        j["state"] = end
+
+
+def _iso_file(rel, what, exts=None):
+    """An existing file the page chose (an ISO, a checksum file, a signature, a key) -> (absolute path, parts)."""
+    parts = clean_rel(rel)
+    if not parts:
+        raise Fail(400, "Choose %s." % what)
+    if exts and not parts[-1].lower().endswith(exts):
+        raise Fail(400, "Choose a %s file for %s." % (" / ".join(exts), what))
+    with Entry(parts) as en:
+        st = en.lstat()
+        if st is None:
+            raise Fail(404, "%s doesn't exist." % parts[-1])
+        if stat.S_ISLNK(st.st_mode):
+            raise Fail(400, "%s is a symbolic link, which this file manager will not follow." % parts[-1])
+        if not stat.S_ISREG(st.st_mode):
+            raise Fail(400, "%s isn't a regular file." % parts[-1])
+    return os.path.join(ROOT, *parts), parts
+
+
+def _iso_out(d, exts=(".iso",)):
+    """Where create and backup save the ISO: an existing folder and a new name. ISOImager also writes NAME.sha256
+    (and .part / .map while it works), as root: none of them may be a symbolic link."""
+    folder = clean_rel(d.get("p"))
+    name = clean_name(str(d.get("name") or ""))
+    if not name.lower().endswith(exts):
+        raise Fail(400, "The ISO's name should end in .iso.")
+    guard_write(folder + [name])
+    fd = open_dir(folder)
+    try:
+        for n in (name, name + ".sha256", name + ".part", name + ".map"):
+            try:
+                st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise Fail(400, "%s is a symbolic link, which this file manager will not follow." % n)
+            if n == name and not stat.S_ISREG(st.st_mode):
+                raise Fail(400, "%s exists and isn't a file." % n)
+    finally:
+        os.close(fd)
+    return os.path.join(ROOT, *(folder + [name])), folder + [name]
+
+
+def _iso_owner_env(parts):
+    """The new ISO and its .sha256 get the owner and group of the folder they're saved in, like everything else made
+    in admin mode (isoimager gives its files to SUDO_UID:SUDO_GID)."""
+    fd = open_dir(parts[:-1])
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return {"SUDO_UID": str(st.st_uid), "SUDO_GID": str(st.st_gid)}
+
+
+def _iso_check_arg(d, key, what):
+    """A published checksum (hex) or a checksum file -> the argument for ISOImager, or None."""
+    v = str(d.get(key) or "").strip()
+    if not v:
+        return None
+    if ISO_HEX_RE.match(v):
+        return v.lower()
+    if re.match(r"^[0-9a-fA-F\s]+\Z", v) and "/" not in v:
+        raise Fail(400, "That checksum isn't the right length. A SHA-256 is 64 hex digits.")
+    return _iso_file(v, what)[0]
+
+
+def _iso_rom(d):
+    name = str(d.get("dev") or "")
+    if not ROM_RE.match(name):
+        raise Fail(400, "Choose a CD/DVD drive.")
+    drv = next((x for x in optical_drives() if x["name"] == name), None)
+    if not drv:
+        raise Fail(404, "That drive isn't connected any more.", refresh=True)
+    if not drv["size"]:
+        raise Fail(400, "There's no disc in %s (or the drive can't read it yet). Put one in, wait a few seconds and try again." % name, noAdmin=True)
+    return drv
+
 
 # ----------------------------------------------------------------------------- network (Network tab)
 # What the Pi listens on, who is connected right now, the firewall (ufw), and the usual ways a Pi ends up
@@ -6550,10 +6886,10 @@ class H(BaseHTTPRequestHandler):
         csrf = sess.get("csrf") or (self._resp.get("csrf") if isinstance(self._resp, dict) else "") or ""
         unlock = self._act_admin if ep not in ("admin/unlock", "login", "logout") else None
         upd = None
-        if ok and ep in ("versions/self", "versions/sdimager") and isinstance(self._act_body, dict):
+        if ok and ep in ("versions/self", "versions/sdimager", "versions/isoimager") and isinstance(self._act_body, dict):
             v = str(self._act_body.get("version") or "")
             if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
-                upd = {"what": "self" if ep == "versions/self" else "sdimager", "version": v}    # its changelog can be opened
+                upd = {"what": ep.split("/")[1], "version": v}    # its changelog can be opened
         act_add(what, self._ip(), self.headers.get("User-Agent", ""), act_who(csrf), ok, bool(unlock), unlock, upd, self._act_kind())
 
     do_GET = do_HEAD = do_POST = do_PUT = _handle
@@ -6996,7 +7332,7 @@ class H(BaseHTTPRequestHandler):
                   "services": self.api_services, "services/status": self.api_service_status,
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
                   "image/status": self.api_image_status,
-                  "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info,
+                  "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "isoimager/info": self.api_isoimg_info,
                   "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
                   "net/state": self.api_net_state, "net/job": self.api_net_job}.get(ep)
             if fn:
@@ -7013,8 +7349,8 @@ class H(BaseHTTPRequestHandler):
                   "disk/table": self.api_disk_table, "disk/create": self.api_disk_create, "disk/delete": self.api_disk_delete,
                   "disk/format": self.api_disk_format, "disk/flag": self.api_disk_flag, "disk/resize": self.api_disk_resize, "disk/apply": self.api_disk_apply,
                   "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
-                  "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start,
-                  "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/sdimager": self.api_versions_sdimager,
+                  "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start, "isoimager/start": self.api_isoimg_start,
+                  "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/sdimager": self.api_versions_sdimager, "versions/isoimager": self.api_versions_isoimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
                   "net/job": lambda d: self._json(200, self._job_dismiss(net_job, d)),
                   "versions/job": lambda d: self._json(200, self._job_dismiss(upd_job, d))}.get(ep)
@@ -7375,8 +7711,8 @@ class H(BaseHTTPRequestHandler):
             raise Fail(404, "Unknown job.")
         if j.get("kind") == "ventoy" and j["state"] == "running":
             raise Fail(409, "Setting up Ventoy can't be stopped part-way (it takes about a minute). Let it finish.")
-        if j.get("kind") == "sdimg" and j["state"] == "running":
-            sdimg_stop(j)
+        if j.get("kind") in ("sdimg", "isoimager") and j["state"] == "running":
+            sdimg_stop(j)                                # (the same for ISOImager: SIGTERM to its unit, it cleans up)
             return self._json(200, {"ok": True})
         j["cancel"] = True
         return self._json(200, {"ok": True})
@@ -7389,6 +7725,108 @@ class H(BaseHTTPRequestHandler):
             raise Fail(409, "That job is still running.")
         j["dismissed"] = True                            # no longer shown in Activity, on any device
         return self._json(200, {"ok": True})
+
+    # -- ISOImager
+    def api_isoimg_info(self):
+        return self._json(200, dict(isoimg_info(True, self._q("fresh") == "1"), drives=optical_drives()))
+
+    def api_isoimg_start(self, d):
+        if not ADMIN:
+            raise Fail(403, "ISOImager needs admin mode. Unlock admin first.")
+        if not os.access(ISOIMG_BIN, os.X_OK):
+            raise Fail(501, "ISOImager isn't installed. Install it from the dashboard (Versions) or the button on this page.", noAdmin=True)
+        op = str(d.get("op") or "")
+        if op not in ISOIMG_OPS:
+            raise Fail(400, "Unknown job.")
+        opts, pos, disk, disk2, src, dest, extra = [], [], None, None, "", None, {}
+        if op == "write":
+            iso, parts = _iso_file(d.get("iso"), "an ISO", (".iso",))
+            chk = _iso_check_arg(d, "check", "the checksum file")
+            disk = _sdimg_disk(d, write=True)            # never a protected drive; type its name; not read-only
+            opts.append("--yes")
+            if chk:
+                opts += ["--check", chk]
+            if not d.get("verify", True):
+                opts.append("--no-verify")
+            tmp = clean_rel(d.get("tempdir")) if str(d.get("tempdir") or "").strip() else None
+            if tmp:
+                os.close(open_dir(tmp))
+                opts += ["--tempdir", os.path.join(ROOT, *tmp)]
+            pos = [iso, disk["path"]]
+            src, dest = "/" + "/".join(parts), disk["name"]
+            extra["isoSize"] = os.path.getsize(iso)
+        elif op == "verify":
+            iso, parts = _iso_file(d.get("iso"), "an ISO", (".iso",))
+            chk = _iso_check_arg(d, "check", "the checksum file")
+            pos = [iso] + ([chk] if chk else [])
+            if str(d.get("sig") or "").strip():
+                opts += ["--sig", _iso_file(d.get("sig"), "the signature")[0]]
+            if str(d.get("key") or "").strip():
+                opts += ["--key", _iso_file(d.get("key"), "the public key")[0]]
+            fpr = re.sub(r"\s+", "", str(d.get("fpr") or ""))
+            if fpr:
+                if not ISO_FPR_RE.match(fpr):
+                    raise Fail(400, "A key fingerprint is 16 to 40 hex digits (spaces are fine).")
+                opts += ["--fingerprint", fpr.upper()]
+            if d.get("files"):
+                opts.append("--files")
+            if d.get("dev"):
+                disk2 = _sdimg_disk(d, write=False)
+                if disk2["protect"]:
+                    raise Fail(403, "%s can't be used here: %s." % (disk2["name"], disk2["protect"]), noAdmin=True)
+                pos.append(disk2["path"])
+            src = "/" + "/".join(parts)
+            extra["isoSize"] = os.path.getsize(iso)
+        elif op == "create":
+            folder = clean_rel(d.get("src"))
+            if not folder:
+                raise Fail(400, "Choose the folder to make the ISO from (not the top folder).")
+            os.close(open_dir(folder))
+            out, oparts = _iso_out(d)
+            if oparts[:len(folder)] == folder:
+                raise Fail(400, "The ISO can't be saved inside the folder it is made from.")
+            label = str(d.get("label") or "").strip()
+            if label:
+                if len(label) > 32 or re.search(r"[\x00-\x1f\x7f]", label):
+                    raise Fail(400, "The disc label can have up to 32 characters.")
+                opts += ["--label", label]
+            if not d.get("boot", True):
+                opts.append("--no-boot")
+            if d.get("overwrite"):
+                opts.append("--overwrite")
+            pos = [os.path.join(ROOT, *folder), out]
+            src, dest = "/" + "/".join(folder), "/" + "/".join(oparts)
+            extra["env"] = _iso_owner_env(oparts)
+        else:
+            drv = _iso_rom(d)
+            out, oparts = _iso_out(d)
+            if d.get("rescue"):
+                opts.append("--rescue")
+                extra["rescue"] = True
+            if not d.get("verify", True):
+                opts.append("--no-verify")
+            if d.get("overwrite"):
+                opts.append("--overwrite")
+            pos = [drv["path"], out]
+            disk = {"name": drv["name"]}
+            src, dest = drv["name"], "/" + "/".join(oparts)
+            extra["discSize"] = drv["size"]
+            extra["env"] = _iso_owner_env(oparts)
+        for dk in (disk, disk2):
+            if dk:
+                _claim(dk["name"], "ISOImager is using it")
+        argv = [op] + opts + ["--"] + pos
+        jid = secrets.token_hex(8)
+        j = dict({"id": jid, "kind": "isoimager", "op": op, "dev": disk and disk["name"], "dev2": disk2 and disk2["name"], "src": src,
+                  "dest": dest, "state": "running", "phase": "Starting…", "done": 0, "total": 0, "written": 0, "speed": 0, "steps": 0,
+                  "warnings": [], "error": None, "verify": False, "sha256": None, "cancel": False, "log": "", "pct": None,
+                  "unit": "pfm-isoimager-" + jid, "started": time.time(), "ended": None, "argv": argv}, **extra)
+        with lock:
+            image_prune(time.time())
+            images[jid] = j
+        log("admin: isoimager", op, src, "from", self._ip())
+        threading.Thread(target=isoimg_run, args=(j,), daemon=True).start()
+        return self._json(200, image_job_public(j))
 
     # -- SD Imager
     def api_sdimg_info(self):
@@ -7486,9 +7924,9 @@ class H(BaseHTTPRequestHandler):
     # -- versions and updates
     def api_versions_changes(self):
         what = self._q("what")
-        if what == "sdimager":
-            repo = SDIMG_REPO
-            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+        if what in GH_TOOLS:
+            repo = GH_TOOLS[what]["repo"]
+            inst = tool_installed(what)
         elif what == "self":
             repo, inst = UPDATE_REPO, VERSION
         else:
@@ -7512,6 +7950,7 @@ class H(BaseHTTPRequestHandler):
                                                                  "newer": bool(pv and _vtuple(pv) > _vtuple(VERSION)),
                                                                  "last": su and {k: su.get(k) for k in ("version", "state", "rc", "started", "ended", "log")}},
                                 "packages": pk, "listsTime": apt_lists_time(), "sdimager": sdimg_info(True, fresh),
+                                "isoimager": isoimg_info(True, fresh),
                                 "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "supported": sup,
                                            "newer": bool(vt and latest and _vtuple(latest) > _vtuple(vt["version"]))}})
 
@@ -7551,21 +7990,29 @@ class H(BaseHTTPRequestHandler):
         have = {p["pkg"] for p in (packages_state() or []) if p["installed"]}
         pk = sorted(set(pk) - have)
         sd = bool(d.get("sdimager")) and not os.access(SDIMG_BIN, os.X_OK)
-        if not pk and not sd:
+        iso = bool(d.get("isoimager")) and not os.access(ISOIMG_BIN, os.X_OK)
+        if not pk and not sd and not iso:
             raise Fail(400, "Those are already installed.", noAdmin=True)
-        sv = None
+        sv = iv = None
         if sd:                                           # SD Imager comes from its GitHub repo: the newest on main
             sv = sdimg_info(True, True).get("latest")
             if not sv:
                 raise Fail(502, "Couldn't find SD Imager on GitHub (%s), so nothing was installed. %s"
                            % (SDIMG_REPO, _sd_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+        if iso:                                          # and so does ISOImager
+            iv = isoimg_info(True, True).get("latest")
+            if not iv:
+                raise Fail(502, "Couldn't find ISOImager on GitHub (%s), so nothing was installed. %s"
+                           % (ISOIMG_REPO, _iso_latest.get("err") or "Is the Pi online?"), noAdmin=True)
 
         def run(j):
             if pk:
                 apt_install_run(j)
             if sd:
                 sdimg_github_run(j)
-        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []), sdVersion=sv)
+            if iso:
+                isoimg_github_run(j)
+        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []) + (["isoimager"] if iso else []), sdVersion=sv, isoVersion=iv)
 
     def api_versions_sdimager(self, d):
         """Install or update SD Imager from its own GitHub repo: the version the page showed, or the newest."""
@@ -7581,6 +8028,21 @@ class H(BaseHTTPRequestHandler):
         if inst and _vtuple(v) <= _vtuple(inst):
             raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
         return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v)
+
+    def api_versions_isoimager(self, d):
+        """Install or update ISOImager from its own GitHub repo: the version the page showed, or the newest."""
+        v = str(d.get("version") or "")
+        if not v:
+            v = isoimg_info(True, True).get("latest") or ""
+            if not v:
+                raise Fail(502, "Couldn't find ISOImager on GitHub (%s), so nothing was installed. %s"
+                           % (ISOIMG_REPO, _iso_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+        if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
+            raise Fail(400, "Bad version.")
+        inst = tool_installed("isoimager")
+        if inst and _vtuple(v) <= _vtuple(inst):
+            raise Fail(400, "ISOImager %s is already installed." % inst, noAdmin=True)
+        return self._upd_start("isoimager", isoimg_github_run, pkgs=["isoimager"], version=v)
 
     def api_versions_self(self, d):
         v = str(d.get("version") or "")

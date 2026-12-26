@@ -78,6 +78,7 @@
     <a href="#storage" id="tabStorage" class="tab" title="Storage"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.2 13l2-7.5h9.6l2 7.5"/><path d="M16.5 16.5h.01"/></svg><span>Storage</span></a>
     <a href="#parts" id="tabParts" class="tab" title="Partition Manager"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5V12h8.5"/><path d="M12 12l-6 6"/></svg><span>Partition Manager</span></a>
     <a href="#sdimg" id="tabSd" class="tab" title="SD Imager"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7.5L18 7v13.5H7z"/><path d="M10 3.5v3"/><path d="M12.5 3.5v3"/><path d="M15 4.5v2"/><path d="M10 13h5"/><path d="M10 16.5h5"/></svg><span>SD Imager</span></a>
+    <a href="#isoimager" id="tabIso" class="tab" title="ISOImager"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/><path d="M12 6.5a5.5 5.5 0 0 1 5.5 5.5"/></svg><span>ISOImager</span></a>
     <a href="#ventoy" id="tabVentoy" class="tab" title="Ventoy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="9" width="10" height="12.5" rx="2"/><path d="M9 9V3.5h6V9"/><path d="M11 5.5h.01M13 5.5h.01"/></svg><span>Ventoy</span></a>
   </nav>
   <div id="navShade" class="nav-shade" hidden></div>
@@ -528,6 +529,109 @@
         <div id="sdStats" class="muted iw-stats"></div>
         <details class="vt-log" id="sdLogBox"><summary>SD Imager’s output</summary><pre id="sdLog"></pre></details>
         <div class="iw-job-btns"><button type="button" class="btn small ghost" id="sdCancel">Stop</button></div>
+      </div>
+    </section>
+
+    <!-- ISOImager: isoimager (write / verify / create / back up ISO files), since 2.26.0 -->
+    <section id="isoimager" hidden>
+      <div class="sec-head">
+        <div><h2 id="isoH2">ISOImager</h2><span class="tip" id="isoLead" data-at="isoH2" data-title="ISOImager"></span><p class="muted" id="isoSum">ISO files: Linux and Windows installers on USB sticks, checksums and signatures, ISOs made from folders, and copies of CDs and DVDs.</p></div>
+      </div>
+      <nav class="net-tabs" id="isoTabs" aria-label="ISOImager"><a href="#isoimager/write" id="isoTabWrite">Write</a><a href="#isoimager/verify" id="isoTabVerify">Verify</a><a href="#isoimager/create" id="isoTabCreate">Create</a><a href="#isoimager/backup" id="isoTabBackup">Back up</a></nav>
+      <div class="card sd-inst" id="isoInst" hidden>
+        <div><b id="isoInstTitle">ISOImager isn’t installed yet.</b> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks it first.</span></div>
+        <button type="button" class="btn primary" id="isoInstBtn">Install ISOImager</button>
+      </div>
+      <div class="iw-grid" id="isoWrite" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the ISO<span class="tip">A Linux, Windows or other bootable .iso. Linux and other hybrid ISOs are copied byte for byte. A Windows ISO gets a FAT32 stick of its own, with its big install file split to fit.</span></h3>
+          <div class="iw-file"><input id="isoWrIso" placeholder="/home/pi/Downloads/ubuntu.iso" autocomplete="off" spellcheck="false" aria-label="ISO"><button type="button" class="btn" id="isoWrBrowse">Browse…</button></div>
+          <div class="field"><span id="isoWrChkL">Published checksum (optional)</span><span class="tip" data-at="isoWrChkL">The SHA-256 from the download page, or the checksum file (SHA256SUMS, x.iso.sha256). The ISO is checked first, and nothing is erased if it doesn't match.</span>
+            <div class="iw-file"><input id="isoWrChk" placeholder="SHA-256, or a checksum file" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="isoWrChkBrowse">Browse…</button></div></div>
+        </div>
+        <div class="card iw-step">
+          <div class="iw-head"><h3><span class="stepn">2</span>Choose the USB stick<span class="tip">Everything on it is erased. The drive the Pi runs from and drives the system uses are never offered, and ISOImager itself refuses internal disks and drives over 2 TB.</span></h3><button type="button" class="btn small ghost" id="isoWrRefresh">Refresh</button></div>
+          <div id="isoWrDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Write</h3>
+          <label class="check top"><input type="checkbox" id="isoWrVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the stick back afterwards and compares it with the ISO (byte for byte, or every file for a Windows stick), so you know the stick is a true copy.</span></span></label>
+          <details class="iso-more"><summary>Windows ISOs with an install.esd</summary>
+            <div class="field"><span id="isoWrTmpL">Folder for temporary files</span><span class="tip" data-at="isoWrTmpL">Only for Windows ISOs whose install file is an .esd over 4 GB: it is converted before it can be split, which needs about twice its size free. Empty: /var/tmp, on the Pi's own card.</span>
+              <div class="iw-file"><input id="isoWrTmp" placeholder="/var/tmp" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="isoWrTmpBrowse">Browse…</button></div></div>
+          </details>
+          <p class="muted small-note">A Windows stick starts on UEFI PCs only (all Windows 11 PCs and nearly all Windows 10 ones), not on old BIOS PCs. Starting real Windows Setup from one hasn’t been tested yet.</p>
+          <button type="button" class="btn primary danger-btn" id="isoWrGo" disabled>Erase and write</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="isoVerify" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the ISO</h3>
+          <div class="iw-file"><input id="isoVfIso" placeholder="/home/pi/Downloads/ubuntu.iso" autocomplete="off" spellcheck="false" aria-label="ISO"><button type="button" class="btn" id="isoVfBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>What to check it with<span class="tip">Any of these, from the ISO’s download page. With none, ISOImager shows the ISO’s SHA-256 for you to compare yourself.</span></h3>
+          <div class="field"><span id="isoVfChkL">Published checksum</span><span class="tip" data-at="isoVfChkL">The SHA-256 (or SHA-512, SHA-1, MD5) from the download page, or the checksum file (SHA256SUMS, sha256sum.txt, x.iso.sha256). Clear-signed checksum files have their signature checked too.</span>
+            <div class="iw-file"><input id="isoVfChk" placeholder="SHA-256, or a checksum file" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="isoVfChkBrowse">Browse…</button></div></div>
+          <div class="field"><span id="isoVfSigL">Signature</span><span class="tip" data-at="isoVfSigL">A GPG signature (.gpg, .sig, .asc) of the checksum file, or of the ISO itself when there’s no checksum file.</span>
+            <div class="iw-file"><input id="isoVfSig" placeholder="SHA256SUMS.gpg" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="isoVfSigBrowse">Browse…</button></div></div>
+          <div class="field"><span id="isoVfKeyL">Publisher’s public key</span><span class="tip" data-at="isoVfKeyL">Their key file, from their website. Without one, only the keys that come with the Pi’s OS are used (Debian’s, on Raspberry Pi OS), so most ISOs need their publisher’s key.</span>
+            <div class="iw-file"><input id="isoVfKey" placeholder="optional" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="isoVfKeyBrowse">Browse…</button></div></div>
+          <label class="field"><span id="isoVfFprL">Key fingerprint</span><span class="tip" data-at="isoVfFprL">Only accept a signature made with this key: copy its fingerprint from the publisher’s website (spaces are fine).</span><input id="isoVfFpr" placeholder="optional" autocomplete="off" spellcheck="false" maxlength="60"></label>
+          <label class="check"><input type="checkbox" id="isoVfFiles"> <span>Also check the files inside the ISO<span class="tip">Against the ISO’s own checksum list (md5sum.txt or sha256sum.txt), if it has one.</span></span></label>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">3</span>Compare with a USB stick (optional)<span class="tip">Does the stick hold this ISO? Byte for byte, or file by file for a Windows stick made with Write. Nothing is written.</span></h3>
+          <div id="isoVfDisks" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">4</span>Verify<span class="tip">Nothing is written: the ISO, the files and the stick are only read.</span></h3>
+          <button type="button" class="btn primary" id="isoVfGo" disabled>Verify</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="isoCreate" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the folder<span class="tip">Everything in it goes in the ISO. If it’s an unpacked installer (with isolinux, GRUB, EFI or Windows boot files), the ISO can start a PC.</span></h3>
+          <div class="iw-file"><input id="isoCrSrc" placeholder="/home/pi/my-files" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="isoCrBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need about the folder’s size free. FAT drives can’t hold an ISO over 4 GB. A .sha256 file is saved next to the ISO.</span></h3>
+          <div class="iw-file"><input id="isoCrDir" placeholder="/home/pi" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="isoCrDirBrowse">Browse…</button></div>
+          <label class="field"><span>File name</span><input id="isoCrName" autocomplete="off" spellcheck="false" placeholder="my-files.iso"></label>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Create</h3>
+          <label class="field"><span id="isoCrLabelL">Disc label (optional)</span><span class="tip" data-at="isoCrLabelL">Up to 32 characters. Empty: the label an unpacked installer’s boot menu asks for, or else the folder’s name.</span><input id="isoCrLabel" autocomplete="off" spellcheck="false" maxlength="32"></label>
+          <label class="check"><input type="checkbox" id="isoCrBoot" checked> <span>Bootable, if the folder has boot files<span class="tip">Off: a plain data disc.</span></span></label>
+          <label class="check"><input type="checkbox" id="isoCrOver"> <span>Replace an ISO with the same name<span class="tip">If this is off and the file is already there, nothing is made.</span></span></label>
+          <p class="muted small-note">On a Raspberry Pi, a GRUB-based ISO made here starts from a DVD or on UEFI, but gets no BIOS boot code for USB sticks.</p>
+          <button type="button" class="btn primary" id="isoCrGo" disabled>Create</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="isoBackup" hidden>
+        <div class="card iw-step">
+          <div class="iw-head"><h3><span class="stepn">1</span>Choose the disc drive<span class="tip">A USB CD/DVD drive plugged into the Pi, with a data disc in it. Audio CDs can’t be copied to an ISO.</span></h3><button type="button" class="btn small ghost" id="isoBkRefresh">Refresh</button></div>
+          <div id="isoBkDrives" class="iw-disks"></div>
+        </div>
+        <div class="card iw-step">
+          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need the disc’s size free. FAT drives can’t hold an ISO over 4 GB. A .sha256 file is saved next to the ISO.</span></h3>
+          <div class="iw-file"><input id="isoBkDir" placeholder="/home/pi" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="isoBkBrowse">Browse…</button></div>
+          <label class="field"><span>File name</span><input id="isoBkName" autocomplete="off" spellcheck="false" placeholder="disc.iso"></label>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">3</span>Back up</h3>
+          <label class="check top"><input type="checkbox" id="isoBkVerify" checked> <span><b>Read the disc twice and compare</b><span class="tip">Reads the disc a second time afterwards, so you know the ISO is a true copy.</span></span></label>
+          <label class="check"><input type="checkbox" id="isoBkRescue"> <span>Rescue mode, for scratched discs<span class="tip">Uses ddrescue: retries bad spots and keeps everything it can read. If parts stay unreadable, the ISO and its .map file are kept: clean the disc and back it up again with the same name to carry on.</span></span></label>
+          <label class="check"><input type="checkbox" id="isoBkOver"> <span>Replace an ISO with the same name<span class="tip">If this is off and the file is already there, nothing is copied (a rescue that is carrying on is fine).</span></span></label>
+          <button type="button" class="btn primary" id="isoBkGo" disabled>Back up</button>
+        </div>
+      </div>
+      <div class="card sd-job" id="isoJob" hidden>
+        <div class="iw-phase"><strong id="isoPhase"></strong><span id="isoTime" class="muted"></span></div>
+        <progress id="isoBar" class="iso-bar" max="100" hidden></progress>
+        <div id="isoStats" class="muted iw-stats"></div>
+        <details class="vt-log" id="isoLogBox"><summary>ISOImager’s output</summary><pre id="isoLog"></pre></details>
+        <div class="iw-job-btns"><button type="button" class="btn small ghost" id="isoCancel">Stop</button></div>
       </div>
     </section>
 
