@@ -84,6 +84,15 @@ input:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(-
 .login-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:2rem 1.75rem;box-shadow:var(--shadow)}
 .login-card h1{font-size:1.45rem;margin-top:.9rem}
 .login-card .muted{margin:.2rem 0 1rem}
+.cert-hint{margin-top:1rem;text-align:center}
+.cert-card{max-width:520px}
+.cert-card h2{font-size:1.05rem;margin:1.4rem 0 .5rem}
+.cert-card .hint{margin:.8rem 0 0}
+.cert-fp{font-size:.78rem;word-break:break-all}
+.cert-card details{border-top:1px solid var(--line);padding:.55rem 0;font-size:.9rem}
+.cert-card details summary{cursor:pointer;font-weight:600}
+.cert-card details ol{margin:.45rem 0 .2rem;padding-left:1.25rem}
+.cert-card details li{margin:.3rem 0}
 .logo{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,var(--accent),#8b5cf6);display:grid;place-items:center}
 .logo span{width:18px;height:18px;border-radius:5px;border:2.5px solid #fff;border-right-color:transparent}
 .logo.small{width:30px;height:30px;border-radius:9px}.logo.small span{width:12px;height:12px;border-width:2px;border-radius:3px}

@@ -250,6 +250,7 @@
     $('loginMsg').textContent = '';
     if (msg) $('loginMsg').appendChild(el('div', { cls: 'flash ' + (ok ? 'ok' : 'error'), text: msg }));
     $('httpHint').hidden = location.protocol === 'https:';
+    $('certHint').hidden = !S.ca;                            // setup offers a certificate to install (since 2.24.0)
     $('pw').value = '';
     $('pw').focus({ preventScroll: true });                  // (a phone opens its keyboard only when you tap)
     window.scrollTo(0, 0);
@@ -302,6 +303,7 @@
   }
   function refreshState() {
     return fetch('api/state', { credentials: 'same-origin' }).then(parse).then(function (d) {
+      S.ca = !!d.ca;
       if (d.version && !S.pageVer) S.pageVer = d.version;
       else if (d.version && d.version !== S.pageVer && !S.selfUpd) { newVersion(d.version); return null; }
       if (d.auth) { S.csrf = d.csrf; applyState(d); }

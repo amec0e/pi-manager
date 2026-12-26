@@ -46,7 +46,7 @@
 #    POST net/fix {id, sig}   GET net/job   run one fix (admin; refused if its commands changed); POST net/job {dismiss: id}
 #  Writes need the X-PFM-CSRF header (returned at login and by /state).
 # =============================================================================
-import errno, fcntl, grp, hashlib, hmac, http.client, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
+import base64, errno, fcntl, grp, html, hashlib, hmac, http.client, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
 import urllib.parse
 import tarfile
 import tempfile
@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.23.0"
+VERSION = "2.24.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -6194,6 +6194,69 @@ def _recv_fds(sock, want):
 
 
 # ----------------------------------------------------------------------------- HTTP
+# A certificate authority's certificate that phones and PCs can install, so their browsers trust this Pi's HTTPS.
+# setup.sh puts it here (or nothing): this Pi's own CA in own-port mode, or yours in shared mode. Only the public
+# certificate is ever read from it and served, never a key. tls-ca.names (root-only) is there for this Pi's own CA.
+CA_FILE = os.path.join(os.path.dirname(CONFIG_FILE), "tls-ca.crt")
+CA_OWN = os.path.join(os.path.dirname(CONFIG_FILE), "tls-ca.names")
+_ca_memo = [None, None]
+
+
+def ca_cert():
+    """-> (PEM bytes of the certificate alone, its SHA-256 fingerprint "AB:CD:..."), or None when none is offered."""
+    try:
+        st = os.stat(CA_FILE)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _ca_memo[0] == key:
+        return _ca_memo[1]
+    val = None
+    if 0 < st.st_size <= 65536:
+        try:
+            with open(CA_FILE, "rb") as fh:
+                raw = fh.read(65537)
+            m = re.search(rb"-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+?)-----END CERTIFICATE-----", raw)
+            if m and b"PRIVATE KEY" not in raw:
+                der = base64.b64decode(re.sub(rb"\s+", b"", m.group(1)), validate=True)
+                b64 = base64.b64encode(der)
+                pem = b"-----BEGIN CERTIFICATE-----\n" + b"\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + b"\n-----END CERTIFICATE-----\n"
+                h = hashlib.sha256(der).hexdigest().upper()
+                val = (pem, ":".join(h[i:i + 2] for i in range(0, 64, 2)))
+        except (OSError, ValueError):
+            val = None
+    _ca_memo[:] = [key, val]
+    return val
+
+
+CERT_STEPS = (
+    ("iPhone or iPad", [
+        "Open this page in Safari and tap <b>Download the certificate</b>, then <b>Allow</b>.",
+        "Open <b>Settings</b>: tap <b>Profile Downloaded</b> near the top (or go to General &rsaquo; VPN &amp; Device Management), then <b>Install</b>.",
+        "Go to Settings &rsaquo; General &rsaquo; About &rsaquo; <b>Certificate Trust Settings</b> and turn on full trust for it.",
+    ]),
+    ("Android", [
+        "Tap <b>Download the certificate</b>.",
+        "Open Settings &rsaquo; Security &amp; privacy &rsaquo; More security settings &rsaquo; Encryption &amp; credentials &rsaquo; <b>Install a certificate</b> &rsaquo; <b>CA certificate</b>, and pick the downloaded file. (The names differ a little between phones: search Settings for &ldquo;CA certificate&rdquo;.)",
+        "Chrome trusts it straight away. Firefox does too when its setting to use third-party CA certificates is on.",
+    ]),
+    ("Windows", [
+        "Download the certificate and open the file.",
+        "<b>Install Certificate</b> &rsaquo; Current User &rsaquo; <b>Place all certificates in the following store</b> &rsaquo; Browse &rsaquo; <b>Trusted Root Certification Authorities</b> &rsaquo; Next &rsaquo; Finish, and answer Yes.",
+        "Restart the browser. Edge, Chrome and Firefox all use it.",
+    ]),
+    ("Mac", [
+        "Download the certificate and open the file: Keychain Access adds it.",
+        "In Keychain Access, double-click it, open <b>Trust</b>, set <b>When using this certificate</b> to <b>Always Trust</b>, close the window and enter your password.",
+        "Safari, Chrome and Firefox use it.",
+    ]),
+    ("Linux", [
+        "System-wide (Debian, Ubuntu, Raspberry Pi OS): <code>sudo cp the-file.crt /usr/local/share/ca-certificates/</code> then <code>sudo update-ca-certificates</code>.",
+        "Chrome or Chromium: Settings &rsaquo; Privacy and security &rsaquo; Security &rsaquo; <b>Manage certificates</b>, and import it as an authority you trust for websites.",
+        "Firefox: Settings &rsaquo; Privacy &amp; Security &rsaquo; Certificates &rsaquo; <b>View Certificates</b> &rsaquo; Authorities &rsaquo; <b>Import</b>, and tick trusting it to identify websites.",
+    ]),
+)
+
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -6363,6 +6426,8 @@ class H(BaseHTTPRequestHandler):
             self._drain()
             return self._text(404, "Not found")
         if kind == "static":
+            if sub in ("certificate", "ca.crt"):
+                return self._cert(sub)
             return self._static(sub)
         try:
             self._api(sub)
@@ -6413,6 +6478,59 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._text(405, "Method not allowed")
 
+    def _cert(self, sub):
+        """The certificate to install on phones and PCs (no sign-in needed: it's public, and only the LAN reaches
+        this page), and a page with the steps. Its fingerprint lets you compare it with what setup printed."""
+        if self.command not in ("GET", "HEAD"):
+            self._drain()
+            return self._text(405, "Method not allowed")
+        ca = ca_cert()
+        if not ca:
+            return self._text(404, "This Pi doesn't offer a certificate to install. "
+                                   "To get one: sudo bash setup.sh --https (on the Pi), and choose this Pi's own certificate authority.")
+        pem, fpr = ca
+        host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname().split(".")[0])[:40] or "pi"
+        if sub == "ca.crt":
+            # inline: Firefox and phones offer to install it; other browsers save it under this name
+            self._headers(200, "application/x-x509-ca-cert", len(pem),
+                          {"Content-Disposition": 'inline; filename="%s-pi-manager-ca.crt"' % host})
+            if self.command != "HEAD":
+                self.wfile.write(pem)
+            return
+        own = os.path.exists(CA_OWN)
+        steps = "".join("<details><summary>%s</summary><ol>%s</ol></details>" % (t, "".join("<li>%s</li>" % x for x in li))
+                        for t, li in CERT_STEPS)
+        theme = ""
+        mt = re.search(r"(?:^|;)\s*pfm-theme=(light|dark)\b", self.headers.get("Cookie", ""))
+        if mt:
+            theme = ' data-theme="%s"' % mt.group(1)
+        page = (
+            '<!DOCTYPE html>\n<html lang="en"%s>\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
+            '<meta name="referrer" content="same-origin">\n<meta name="color-scheme" content="dark light">\n'
+            '<title>Install this Pi\'s certificate &middot; Pi-Manager</title>\n<link rel="icon" href="data:,">\n'
+            '<link rel="stylesheet" href="app.css?v=%s">\n</head>\n<body>\n'
+            '<main class="login"><div class="login-card cert-card">\n'
+            '<div class="logo" aria-hidden="true"><span></span></div>\n'
+            '<h1>Install this Pi\'s certificate</h1>\n'
+            '<p class="muted">Install it once on a phone or PC and its browser trusts Pi-Manager on <b>%s</b>: '
+            'no more warning that the connection isn\'t private.</p>\n'
+            '<a class="btn primary wide" href="ca.crt">Download the certificate</a>\n'
+            '<p class="hint">SHA-256 fingerprint:<br><code class="cert-fp">%s</code><br>'
+            'Setup showed it on the Pi when it finished. Check that they match before you install it.</p>\n'
+            '<p class="hint">%s Only the certificate is offered here, never a key.</p>\n'
+            '<h2>How to install it</h2>\n%s\n'
+            '<p class="hint"><a href="./">Back to Pi-Manager</a></p>\n'
+            '</div></main>\n</body>\n</html>\n'
+        ) % (theme, html.escape(VERSION), html.escape(host), fpr, (
+            "It belongs to a certificate authority made just for this Pi, which can only vouch for this Pi's own names "
+            "and your local network addresses, so it can't be used to pass off any other site."
+            if own else "It's the certificate of the authority that signed this Pi's HTTPS certificate."), steps)
+        b = page.encode()
+        self._headers(200, "text/html; charset=utf-8", len(b))
+        if self.command != "HEAD":
+            self.wfile.write(b)
+
     def _static(self, sub):
         if self.command not in ("GET", "HEAD"):
             self._drain()
@@ -6456,7 +6574,7 @@ class H(BaseHTTPRequestHandler):
 
         if ep == "state" and m in ("GET", "HEAD"):
             d = {"auth": bool(sess), "version": VERSION, "passwordSet": bool(auth_rec()),
-                 "maxUpload": CFG["max_upload_mb"] << 20, "https": self._https()}
+                 "maxUpload": CFG["max_upload_mb"] << 20, "https": self._https(), "ca": bool(ca_cert())}
             if sess:
                 d.update(csrf=sess["csrf"], home=rel_str(clean_rel(CFG["home"])), whole=WHOLE,
                          admin=elev_left(sess), adminOnce=bool(sess.get("elev_once")), adminSys=bool(sess.get("elev_sys")) and elev_left(sess) > 0, adminAvailable=os.path.exists(CFG["admin_socket"]))

@@ -5,6 +5,7 @@
 #  Usage (on the Pi, from the unzipped folder):
 #     sudo bash setup.sh               install, or upgrade keeping your settings
 #     sudo bash setup.sh --keep-settings   upgrade with no questions (keeps settings and passwords)
+#     sudo bash setup.sh --https       change only how it's reached: its port and its certificate
 #     sudo bash setup.sh --help        show all options
 #     sudo bash setup.sh --password    change the login password (same as: sudo pi-manager-passwd)
 #     sudo bash setup.sh --admin-password   change the admin password (same as: sudo pi-manager-passwd --admin)
@@ -23,7 +24,9 @@
 #       conf-available). Two modes:
 #         shared   - https://<pi>/pi-manager/ on the HTTPS you already have (detected
 #                    from lighttpd's parsed config); http:// is redirected to https://
-#         own port - e.g. https://<pi>:8443/pi-manager/ with its own self-signed cert
+#         own port - e.g. https://<pi>:8443/pi-manager/ (any free port), with its own certificate:
+#                    self-signed, or signed by a small certificate authority just for this Pi
+#                    whose certificate you can download and install on your devices
 #       Only URLs under /pi-manager are affected, so your other sites are untouched.
 #       Upgrading from a version that used the old "filemanager" names moves everything over
 #       (settings and passwords kept), and the old /filemanager/ address forwards to /pi-manager/.
@@ -50,6 +53,13 @@ PREV_APP_DIR="$WEB_ROOT/filemanager"         # where 2.2 to 2.20 lived (moved he
 OPT_DIR="$APP_DIR"
 ETC_DIR="$APP_DIR/conf"
 TLS_DIR="$APP_DIR/tls"
+# Own-port mode can use a small certificate authority (CA) just for this Pi instead of a self-signed certificate.
+# Its key is root-only and never served. Only its certificate (the public part) is offered for download: the
+# service reads it from CA_CRT. In shared mode CA_CRT can instead be a copy of the public certificate of YOUR
+# own CA (the one that signed your HTTPS certificate), only ever read from where it is, never changed.
+CA_KEY="$APP_DIR/conf/tls-ca.key"
+CA_CRT="$APP_DIR/conf/tls-ca.crt"
+CA_NAMES="$APP_DIR/conf/tls-ca.names"        # the names and networks the CA may vouch for (its name constraints)
 OLD_OPT_DIR="/opt/pi-filemanager"            # where v2.0 / v2.1 lived
 OLD_ETC_DIR="/etc/pi-filemanager"
 AUTH_FILE="$ETC_DIR/auth.json"
@@ -82,6 +92,7 @@ warn() { printf '%s\n' "${c_y}  warning:${c_0} $*" >&2; }
 die()  { printf '%s\n' "${c_r}  error:${c_0} $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+HTTPS_ONLY=0     # --https: keep every setting except where it lives, its port and its certificate
 UNATTENDED=0     # --keep-settings: no questions; every yes/no gets its default unless the call gives a safer answer
 ask() {   # ask "question" default -> echoes answer
     local q="$1" def="${2:-}" ans
@@ -234,6 +245,9 @@ Run it from the unzipped pi-manager folder, with sudo:
   sudo bash setup.sh                    Install, or upgrade. Asks its questions as it goes.
   sudo bash setup.sh --keep-settings    Upgrade with no questions: keeps your settings and both
                                         passwords, and answers the rest the safe way (see below).
+  sudo bash setup.sh --https            Change only how Pi-Manager is reached: on your existing HTTPS or its
+                                        own port, which port, and its certificate. Everything else and both
+                                        passwords are kept. Your other sites and their certificates are never changed.
   sudo bash setup.sh --password         Change the login password (same as: sudo pi-manager-passwd)
   sudo bash setup.sh --admin-password   Change the admin password (same as: sudo pi-manager-passwd --admin)
   sudo bash setup.sh --help             Show this help.
@@ -255,6 +269,8 @@ case "${1:-}" in
     -h|--help|help) usage; exit 0 ;;
     -k|--keep-settings|--keep) UNATTENDED=1; shift
         [ "$#" -eq 0 ] || { usage >&2; die "--keep-settings doesn't go with other options ($*)."; } ;;
+    --https) HTTPS_ONLY=1; shift
+        [ "$#" -eq 0 ] || { usage >&2; die "--https doesn't go with other options ($*)."; } ;;
     ""|--password|--admin-password) ;;
     *) usage >&2; die "Unknown option: $1" ;;
 esac
@@ -430,18 +446,303 @@ if [ -f "$SRC_ETC/install.env" ]; then
     fi
 fi
 
-port_free() { # port -> 0 if nothing listens and lighttpd doesn't use it
-    local p="$1"
+port_free() { # port -> 0 if nothing listens on it and lighttpd's config doesn't use it
+    local p="$1" f hex
     # -R: the files in conf-enabled are symlinks, which -r skips. Our own conf doesn't count (an upgrade keeps its port).
-    local f
     while IFS= read -r f; do
         grep -qsE "Pi-Manager|Pi File Manager" "$f" || return 1   # (older versions wrote the old name)
     done < <(grep -RlsE "^[^#]*(server\.port[[:space:]]*=[[:space:]]*$p\b|:$p\")" "$LIGHTTPD_CONF" "$LIGHTTPD_DIR"/conf-enabled/)
-    if have ss && [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ]; then return 1; fi
+    # lighttpd's parsed config also covers files it includes from anywhere else. Our own conf only ever names
+    # the port it has now, which port_ok accepts before asking here.
+    if lighttpd -p -f "$LIGHTTPD_CONF" 2>/dev/null | grep -E "^[^#]*(server\.port[[:space:]]*=[[:space:]]*$p([^0-9]|\$)|:$p\")" >/dev/null; then
+        return 1
+    fi
+    if have ss; then
+        [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ] && return 1
+    elif [ -r /proc/net/tcp ]; then                       # no ss: the kernel's own list of listening sockets
+        hex="$(printf ':%04X' "$p")"
+        awk -v h="$hex" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 1
+    fi
     return 0
+}
+port_users() { # port -> the programs listening on it, e.g. "nginx,python3" (empty if it can't tell)
+    have ss || return 0
+    ss -Hltnp "sport = :$1" 2>/dev/null | grep -o '(("[^"]*"' | cut -d'"' -f2 | sort -u | paste -sd, - || true
+}
+# Ports from 1024 up that browsers refuse to open (they belong to other protocols)
+BROWSER_BLOCKED=" 1719 1720 1723 2049 3659 4045 4190 5060 5061 6000 6566 6665 6666 6667 6668 6669 6679 6697 10080 "
+port_ok() { # port -> 0 if Pi-Manager can have it as its own port; otherwise says why (on stderr)
+    local p="$1" who
+    [[ "$p" =~ ^[0-9]{4,5}$ ]] && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] || { warn "Use a number between 1024 and 65535."; return 1; }
+    case "$BROWSER_BLOCKED" in *" $p "*) warn "Browsers refuse to open port $p (it's kept for another kind of service). Pick another."; return 1 ;; esac
+    if [ "$UPGRADE" = 1 ] && [ "$p" = "${PFM_SVC_PORT:-}" ]; then
+        warn "Port $p is where Pi-Manager's service listens inside the Pi. Pick another."; return 1
+    fi
+    if [ "$UPGRADE" = 1 ] && [ "${PFM_MODE:-}" = port ] && [ "$p" = "${PFM_PORT:-}" ]; then return 0; fi   # its own port now
+    port_free "$p" && return 0
+    who="$(port_users "$p")"
+    warn "Port $p is already in use${who:+ (by $who)}. Pick another: nothing that uses it now is moved or stopped."
+    return 1
+}
+
+# ---- certificates (own-port mode's certificate authority, and finding yours in shared mode)
+HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
+HOST_FQDN="$(hostname -f 2>/dev/null || echo "$HOST_SHORT")"
+pi_ipv4s() { hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$' || true; }
+# The names a certificate for this Pi covers, one per line (DNS:<name> or IP:<address>): localhost, its host
+# names and its IPv4 addresses. Odd host names (anything but letters, digits, dots and dashes) are left out.
+tls_wanted() { tls_wanted_all | awk '!seen[$0]++'; }     # (the full host name is often the short one)
+tls_wanted_all() {
+    local h
+    for h in localhost "$HOST_SHORT" "$HOST_SHORT.local" "$HOST_FQDN"; do
+        h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]')"
+        [[ "$h" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] && echo "DNS:$h"
+    done
+    echo "IP:127.0.0.1"
+    pi_ipv4s | sed 's/^/IP:/'
+}
+# What the CA may vouch for (its name constraints, kept in CA_NAMES): the names above, 127.0.0.0/8, the networks
+# allowed to connect, and any address of the Pi outside them. Nothing else, so even its key couldn't be used
+# to pass off any other site.
+ca_scope() {
+    { tls_wanted | grep '^DNS:'; echo "IP:127.0.0.0/8"; for n in $ALLOWED_NETS; do echo "IP:$n"; done; tls_wanted | grep '^IP:'; } |
+    python3 -c '
+import sys, ipaddress
+nets, out = [], []
+for line in sys.stdin.read().split():
+    kind, _, v = line.partition(":")
+    if kind == "DNS":
+        if line not in out: out.append(line)
+        continue
+    try: n = ipaddress.ip_network(v, strict=False)
+    except ValueError: continue
+    if n.version == 4 and not any(n.subnet_of(m) for m in nets):
+        nets.append(n); out.append("IP:%s" % n)
+print("\n".join(out))'
+}
+# The wanted names the CA in CA_NAMES may vouch for ($1 = covered) or may not ($1 = uncovered)
+ca_filter() {
+    tls_wanted | PFM_SCOPE="$(cat "$CA_NAMES" 2>/dev/null || true)" PFM_WANT="$1" python3 -c '
+import os, sys, ipaddress
+dns, nets = set(), []
+for line in os.environ["PFM_SCOPE"].split():
+    kind, _, v = line.partition(":")
+    if kind == "DNS": dns.add(v)
+    elif kind == "IP":
+        try: nets.append(ipaddress.ip_network(v, strict=False))
+        except ValueError: pass
+for line in sys.stdin.read().split():
+    kind, _, v = line.partition(":")
+    ok = (any(v == d or v.endswith("." + d) for d in dns) if kind == "DNS"
+          else any(ipaddress.ip_address(v) in n for n in nets))
+    if ok == (os.environ["PFM_WANT"] == "covered"): print(line)'
+}
+ca_usable() { # 0 if our CA's key, certificate and scope are all there and it's good for 90 more days
+    [ -s "$CA_KEY" ] && [ -s "$CA_CRT" ] && [ -s "$CA_NAMES" ] || return 1
+    openssl x509 -in "$CA_CRT" -noout -checkend 7776000 >/dev/null 2>&1 || return 1
+    [ "$(openssl x509 -in "$CA_CRT" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$CA_KEY" -pubout 2>/dev/null)" ]
+}
+make_ca() { # a new CA for this Pi: EC P-256, 10 years, may only sign server certificates for ca_scope's names
+    local t i=0 line
+    t="$(mktemp -d)"
+    ca_scope > "$t/names"
+    [ -s "$t/names" ] || { rm -rf "$t"; die "Could not work out this Pi's names and networks for its certificate authority."; }
+    {
+        printf '%s\n' "[req]" "distinguished_name = dn" "x509_extensions = v3" "prompt = no" \
+            "[dn]" "CN = Pi-Manager CA for $HOST_SHORT" "O = Pi-Manager (this Pi only)" \
+            "[v3]" "basicConstraints = critical, CA:TRUE, pathlen:0" "keyUsage = critical, keyCertSign, cRLSign" \
+            "subjectKeyIdentifier = hash" "nameConstraints = critical, @nc" "[nc]"
+        while IFS= read -r line; do
+            i=$((i + 1))
+            case "$line" in
+                DNS:*) echo "permitted;DNS.$i = ${line#DNS:}" ;;
+                IP:*)  echo "permitted;IP.$i = $(python3 -c 'import sys, ipaddress; n = ipaddress.ip_network(sys.argv[1]); print("%s/%s" % (n.network_address, n.netmask))' "${line#IP:}")" ;;
+            esac
+        done < "$t/names"
+    } > "$t/ca.cnf"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$t/ca.key" 2>/dev/null &&
+    openssl req -x509 -new -config "$t/ca.cnf" -key "$t/ca.key" -sha256 -days 3650 \
+        -set_serial "0x$(openssl rand -hex 16)" -out "$t/ca.crt" 2>"$t/err" \
+        || { cat "$t/err" >&2; rm -rf "$t"; die "openssl could not create the certificate authority."; }
+    # the key: root only. The certificate: readable by the service, which offers it for download.
+    install -o root -g root -m 0600 "$t/ca.key" "$CA_KEY.new"
+    install -o root -g root -m 0600 "$t/names" "$CA_NAMES.new"
+    install -o root -g "$SVC_GROUP" -m 0644 "$t/ca.crt" "$CA_CRT.new"
+    rm -rf "$t"
+    mv -f "$CA_KEY.new" "$CA_KEY"; mv -f "$CA_NAMES.new" "$CA_NAMES"; mv -f "$CA_CRT.new" "$CA_CRT"
+}
+leaf_ok() { # 0 if TLS_DIR's certificate is our CA's, matches its key, is good for 60 more days and covers $1's names
+    local c="$TLS_DIR/cert.pem" k="$TLS_DIR/key.pem" have n
+    [ -s "$c" ] && [ -s "$k" ] || return 1
+    openssl verify -CAfile "$CA_CRT" -purpose sslserver "$c" >/dev/null 2>&1 || return 1
+    openssl x509 -in "$c" -noout -checkend 5184000 >/dev/null 2>&1 || return 1
+    [ "$(openssl x509 -in "$c" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$k" -pubout 2>/dev/null)" ] || return 1
+    have="$(openssl x509 -in "$c" -noout -ext subjectAltName 2>/dev/null | sed 1d | tr ',' '\n' | sed 's/^[[:space:]]*//; s/^IP Address:/IP:/' || true)"
+    for n in $1; do printf '%s\n' "$have" | grep -xF "$n" >/dev/null || return 1; done
+}
+make_leaf() { # $1 = names -> TLS_DIR/cert.pem + key.pem, signed by our CA (825 days: the most Apple devices accept)
+    local t
+    t="$(mktemp -d)"
+    printf '%s\n' "basicConstraints = critical, CA:FALSE" "keyUsage = critical, digitalSignature" \
+        "extendedKeyUsage = serverAuth" "subjectAltName = $(printf '%s' "$1" | tr ' ' ',')" \
+        "subjectKeyIdentifier = hash" "authorityKeyIdentifier = keyid" > "$t/ext"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$t/key.pem" 2>/dev/null &&
+    openssl req -new -key "$t/key.pem" -subj "/CN=$HOST_SHORT Pi-Manager" -out "$t/req.csr" 2>/dev/null &&
+    openssl x509 -req -in "$t/req.csr" -CA "$CA_CRT" -CAkey "$CA_KEY" -set_serial "0x$(openssl rand -hex 16)" \
+        -days 825 -sha256 -extfile "$t/ext" -out "$t/cert.pem" 2>"$t/err" &&
+    openssl verify -CAfile "$CA_CRT" -purpose sslserver "$t/cert.pem" >/dev/null 2>>"$t/err" \
+        || { cat "$t/err" >&2; rm -rf "$t"; die "openssl could not create the HTTPS certificate."; }
+    # lighttpd re-reads these as www-data on a graceful reload, so www-data must be able to read them
+    install -d -o root -g www-data -m 0750 "$TLS_DIR"
+    install -o root -g www-data -m 0640 "$t/key.pem" "$TLS_DIR/key.pem.new"
+    install -o root -g www-data -m 0644 "$t/cert.pem" "$TLS_DIR/cert.pem.new"
+    rm -rf "$t"
+    mv -f "$TLS_DIR/key.pem.new" "$TLS_DIR/key.pem"; mv -f "$TLS_DIR/cert.pem.new" "$TLS_DIR/cert.pem"
+}
+drop_ca() { rm -f "$CA_KEY" "$CA_NAMES" "$CA_CRT"; }   # (copies stay in this run's root-only backup)
+fp() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2; }
+
+# Shared mode: the certificate lighttpd uses on that port, and ssl.ca-file, from its parsed config (so files it
+# includes from anywhere count). Lines: "pem <path>" and "ca <path>", the port's own first, then the global ones.
+https_files() {
+    lighttpd -p -f "$LIGHTTPD_CONF" 2>/dev/null | awk -v port="$1" -v mainport="$MAIN_PORT" '
+        /\$SERVER\["socket"\] == "/ && /\{[[:space:]]*$/ {
+            s = ""; if (match($0, /== "[^"]*"/)) s = substr($0, RSTART + 4, RLENGTH - 5)
+            n = split(s, a, ":"); here = (a[n] == port); depth = 1; next
+        }
+        depth > 0 && /^[[:space:]]*\} # end of \$SERVER\["socket"\]/ { depth = 0; next }
+        /^[[:space:]]*ssl\.(pemfile|ca-file)[[:space:]]*=[[:space:]]*"/ {
+            k = ($0 ~ /ssl\.pemfile/) ? "pem" : "ca"
+            if (!match($0, /"[^"]*"/)) next
+            v = k " " substr($0, RSTART + 1, RLENGTH - 2)
+            if (depth > 0 && here) own[++no] = v
+            else if (depth == 0) glob[++ng] = v
+        }
+        END { for (i = 1; i <= no; i++) print own[i]; for (i = 1; i <= ng; i++) print glob[i] }
+    ' || true
+}
+# -> the path of YOUR certificate authority's certificate, when it signed the HTTPS certificate on port $1 and
+# sits in ssl.ca-file or next to that certificate. Only a self-signed root with CA:TRUE that the certificate
+# checks out against counts (so never a public CA's intermediate). Files holding a private key are skipped.
+# Everything is only read.
+find_their_ca() {
+    have openssl || return 0
+    local t pem="" k v c dir subj iss n=0
+    while IFS=' ' read -r k v; do [ "$k" = pem ] && [ -z "$pem" ] && pem="$v"; done < <(https_files "$1")
+    [ -n "$pem" ] && [ -r "$pem" ] || return 0
+    t="$(mktemp -d)"
+    if ! openssl x509 -in "$pem" -out "$t/leaf.pem" 2>/dev/null; then rm -rf "$t"; return 0; fi
+    iss="$(openssl x509 -in "$t/leaf.pem" -noout -issuer -nameopt RFC2253 2>/dev/null | sed 's/^issuer= *//')"
+    subj="$(openssl x509 -in "$t/leaf.pem" -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject= *//')"
+    if [ -z "$iss" ] || [ "$iss" = "$subj" ]; then rm -rf "$t"; return 0; fi     # self-signed: there is no CA
+    dir="$(dirname "$pem")"
+    {
+        while IFS=' ' read -r k v; do [ "$k" = ca ] && printf '%s\0' "$v"; done < <(https_files "$1")
+        find "$dir" -maxdepth 1 -type f \( -name '*.crt' -o -name '*.pem' -o -name '*.cer' \) -size -64k -print0 2>/dev/null || true
+    } > "$t/cands"
+    while IFS= read -r -d '' c; do
+        n=$((n + 1)); [ "$n" -le 64 ] || break
+        [ -r "$c" ] && [ ! "$c" -ef "$pem" ] || continue
+        grep -q 'PRIVATE KEY' "$c" 2>/dev/null && continue
+        [ "$(openssl x509 -in "$c" -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject= *//')" = "$iss" ] || continue
+        [ "$(openssl x509 -in "$c" -noout -issuer -nameopt RFC2253 2>/dev/null | sed 's/^issuer= *//')" = "$iss" ] || continue
+        openssl x509 -in "$c" -noout -text 2>/dev/null | grep -A1 'Basic Constraints' | grep 'CA:TRUE' >/dev/null || continue
+        openssl verify -CAfile "$c" "$t/leaf.pem" >/dev/null 2>&1 || continue
+        printf '%s\n' "$c"; break
+    done < "$t/cands"
+    rm -rf "$t"
 }
 
 # ----------------------------------------------------------------------------- 1. questions
+# Where it lives, its port and its certificate. Asked on a first install, on a re-run that doesn't keep the
+# settings, and with --https. Your other sites, and their ports and certificates, are never changed.
+ask_where() {
+    local c_ def_mode def_port n_ from_
+    echo
+    say "Where should Pi-Manager live?"
+    if [ -n "$HTTPS_PORT" ]; then
+        HTTPS_SUFFIX=""; [ "$HTTPS_PORT" != 443 ] && HTTPS_SUFFIX=":$HTTPS_PORT"
+        echo "    1) https://<pi-ip>$HTTPS_SUFFIX/$URL_DIR/ - next to your other sites, using the HTTPS"
+        echo "       you already have (same certificate). http:// is always redirected to https://."
+        echo "    2) Its own port with its own certificate (e.g. https://<pi-ip>:8443/$URL_DIR/)."
+        echo "       A separate browser origin, so a bug in one of your other pages can't reach it."
+        def_mode=1; [ "${PFM_MODE:-}" = port ] && def_mode=2
+        while true; do
+            c_="$(ask "  Choose 1 or 2" "$def_mode")"
+            case "$c_" in 1) MODE=shared; break ;; 2) MODE=port; break ;; esac
+        done
+    else
+        echo "    No HTTPS was found in your lighttpd config, so it gets its own port and certificate."
+        echo "    (Your other sites are left exactly as they are: nothing of theirs is switched to HTTPS.)"
+        MODE=port
+    fi
+    USE_HTTPS=1          # always HTTPS: the password and your files never cross the WLAN in plain text
+    if [ "$MODE" = shared ]; then PORT="$HTTPS_PORT"; return 0; fi
+    # suggest the port it has now, else 8443, else the first free one after 8443
+    def_port=8443; [ "${PFM_MODE:-}" = port ] && [ -n "${PFM_PORT:-}" ] && def_port="$PFM_PORT"
+    from_="$def_port"; n_=0
+    while ! port_ok "$def_port" 2>/dev/null; do
+        n_=$((n_ + 1)); [ "$n_" -le 200 ] || { def_port=""; break; }
+        def_port=$((from_ + n_))
+    done
+    echo
+    echo "    Pi-Manager's port: any free port from 1024 up. It's checked first, and a port something else"
+    echo "    already uses (another site, or any other program) is refused, so nothing of yours is moved."
+    [ -n "$def_port" ] && [ "$def_port" != "$from_" ] && echo "    (Port $from_ is in use, so $def_port is suggested.)"
+    while true; do
+        PORT="$(ask "  Port" "$def_port")"
+        port_ok "$PORT" && break
+        [ "$UNATTENDED" = 1 ] && die "No free port to use."
+    done
+}
+# Own-port mode: a self-signed certificate, or one from a small certificate authority (CA) just for this Pi
+ask_cert() {
+    local c_ def_ unc_
+    echo
+    say "Certificate for https://<pi-ip>:$PORT/$URL_DIR/"
+    echo "    1) Self-signed. Each browser warns that the connection isn't private until you accept it,"
+    echo "       on every device (and again if the browser forgets)."
+    echo "    2) Signed by a small certificate authority (CA) just for this Pi. Install its certificate once on each"
+    echo "       phone or PC (the sign-in page has a download link and the steps) and the warning goes away."
+    echo "       Its private key stays on the Pi, readable by root only, and the CA can only vouch for this Pi's"
+    echo "       names ($HOST_SHORT, $HOST_SHORT.local) and your local networks ($ALLOWED_NETS), never for any other site."
+    echo "    Either way only Pi-Manager's own certificate is made; your other certificates are never touched."
+    def_=2                                                           # a first install
+    if [ "${PFM_TLS:-}" = ca ]; then def_=2
+    elif [ "$UPGRADE" = 1 ] && [ "${PFM_MODE:-}" = port ]; then def_=1   # it has a self-signed one now: keep that
+    fi
+    while true; do
+        c_="$(ask "  Choose 1 or 2" "$def_")"
+        case "$c_" in 1) TLS_KIND=self; break ;; 2) TLS_KIND=ca; break ;; esac
+    done
+    ASKED_CERT=1; NEW_CA=0
+    if [ "$TLS_KIND" = ca ] && [ "${PFM_TLS:-}" = ca ] && [ -s "$CA_KEY" ] && [ -s "$CA_CRT" ] && [ -s "$CA_NAMES" ]; then
+        unc_="$(ca_filter uncovered | sed 's/^[A-Z]*://' | paste -sd' ' - || true)"
+        echo "    This Pi already has its certificate authority (SHA-256 $(fp "$CA_CRT"))."
+        [ -n "$unc_" ] && echo "    It doesn't cover: $unc_ (the Pi's names or addresses changed). A new one would."
+        if yesno "  Keep it? (devices that installed it keep working; No = a new one, to install again on each device)" "$( [ -n "$unc_" ] && echo N || echo Y )"; then
+            NEW_CA=0
+        else
+            NEW_CA=1
+        fi
+    elif [ "$TLS_KIND" = ca ]; then
+        NEW_CA=1
+    fi
+}
+# Shared mode: offer YOUR CA's certificate for download, when one signed your HTTPS certificate
+ask_their_ca() {
+    local their_
+    their_="$(find_their_ca "$HTTPS_PORT")"
+    TLS_KIND=shared
+    [ -n "$their_" ] || return 0
+    echo
+    say "Your HTTPS certificate is signed by your own certificate authority: $their_"
+    echo "    Pi-Manager can offer that authority's certificate (only the public certificate, never a key) for download"
+    echo "    on its sign-in page, with the steps to install it on a phone or PC so the browser trusts the Pi."
+    echo "    It's only read (and copied again on each setup run). Nothing of yours is changed."
+    if yesno "  Offer it for download?" Y; then TLS_KIND=shared-ca; THEIR_CA="$their_"; fi
+}
+THEIR_CA=""; NEW_CA=0; TLS_KIND=""; TLS_PREF=""; ASKED_CERT=0
 KEEP_CONFIG=0
 [ "$MIGRATE" = 1 ] && say "It will be moved from $OLD_OPT_DIR and $OLD_ETC_DIR to $APP_DIR (so your site backups include it)."
 if [ "$MIGRATE" = 1 ] || [ "$RENAME" = 1 ] || [ -d "$PREV_APP_DIR" ]; then OLD_URL=1; fi
@@ -451,9 +752,12 @@ if [ "$UPGRADE" = 1 ] && [ -f "$SRC_ETC/config.json" ] && [ -n "${PFM_RUN_USER:-
         [ -f "$SRC_ETC/auth.json" ] || die "--keep-settings: the login password file is missing ($SRC_ETC/auth.json). Nothing was changed. Run setup without --keep-settings."
         [ "${PFM_ADMIN:-0}" != 1 ] || [ -f "$SRC_ETC/admin.json" ] || die "--keep-settings: the admin password file is missing ($SRC_ETC/admin.json). Nothing was changed. Run setup without --keep-settings."
     fi
-    if yesno "Keep your existing settings and password?" Y; then KEEP_CONFIG=1; fi
+    if [ "$HTTPS_ONLY" = 1 ]; then KEEP_CONFIG=1; say "--https: your other settings and both passwords are kept."
+    elif yesno "Keep your existing settings and password?" Y; then KEEP_CONFIG=1; fi
 elif [ "$UNATTENDED" = 1 ]; then
     die "--keep-settings: there are no settings to keep (no 2.x install with its settings was found). Nothing was changed. Run setup without --keep-settings."
+elif [ "$HTTPS_ONLY" = 1 ]; then
+    die "--https changes an existing install, and none with its settings was found. Nothing was changed. Run setup without --https."
 fi
 
 if [ "$KEEP_CONFIG" = 1 ]; then
@@ -461,9 +765,27 @@ if [ "$KEEP_CONFIG" = 1 ]; then
     DATA_DIR="$PFM_DATA_DIR"; PORT="$PFM_PORT"; USE_HTTPS=1; ALLOWED_NETS="$PFM_ALLOWED_NETS"
     [ "${PFM_HTTPS:-1}" = 1 ] || say "Plain-http mode is no longer offered: port $PORT will now use HTTPS (self-signed)."
     MAX_UPLOAD="$PFM_MAX_UPLOAD"; MODE="$PFM_MODE"; SVC_PORT="$PFM_SVC_PORT"
-    if [ "$MODE" = shared ]; then
-        [ -n "$HTTPS_PORT" ] || die "Your HTTPS setup is no longer found in lighttpd; re-run and choose new settings."
-        PORT="$HTTPS_PORT"
+    if [ "$HTTPS_ONLY" = 1 ]; then
+        ask_where
+        if [ "$MODE" = port ]; then ask_cert; else ask_their_ca; fi
+    else
+        # an upgrade: the same port and the same kind of certificate (installs from before 2.24 have no
+        # PFM_TLS: they keep their self-signed certificate, or your HTTPS's, as they were)
+        if [ "$MODE" = shared ]; then
+            [ -n "$HTTPS_PORT" ] || die "Your HTTPS setup is no longer found in lighttpd; re-run and choose new settings."
+            PORT="$HTTPS_PORT"
+            TLS_KIND=shared
+            if [ "${PFM_TLS:-}" = shared-ca ]; then
+                THEIR_CA="$(find_their_ca "$HTTPS_PORT")"
+                if [ -n "$THEIR_CA" ]; then TLS_KIND=shared-ca
+                else
+                    TLS_PREF=shared-ca      # offered again once it's back, at the next setup run
+                    warn "Your own certificate authority's certificate wasn't found next to your HTTPS certificate, so the sign-in page doesn't offer it for now. The next setup run looks again."
+                fi
+            fi
+        else
+            TLS_KIND=self; [ "${PFM_TLS:-}" = ca ] && TLS_KIND=ca
+        fi
     fi
 else
     echo
@@ -510,35 +832,7 @@ else
     echo "    The root part runs as a separate small service that only Pi-Manager can talk to."
     if yesno "  Turn on admin unlock?" "$( [ "${PFM_ADMIN:-1}" = 0 ] && echo N || echo Y )"; then ADMIN=1; else ADMIN=0; fi
 
-    echo
-    say "Where should Pi-Manager live?"
-    if [ -n "$HTTPS_PORT" ]; then
-        HTTPS_SUFFIX=""; [ "$HTTPS_PORT" != 443 ] && HTTPS_SUFFIX=":$HTTPS_PORT"
-        echo "    1) https://<pi-ip>$HTTPS_SUFFIX/$URL_DIR/ - next to your other sites, using the HTTPS"
-        echo "       you already have (same certificate). http:// is always redirected to https://."
-        echo "    2) Its own port with its own certificate (e.g. https://<pi-ip>:8443/$URL_DIR/)."
-        echo "       A separate browser origin, so a bug in one of your other pages can't reach it."
-        DEF_MODE=1; [ "${PFM_MODE:-}" = port ] && DEF_MODE=2
-        while true; do
-            c_="$(ask "  Choose 1 or 2" "$DEF_MODE")"
-            case "$c_" in 1) MODE=shared; break ;; 2) MODE=port; break ;; esac
-        done
-    else
-        echo "    No HTTPS was found in your lighttpd config, so it gets its own port and certificate."
-        MODE=port
-    fi
-    if [ "$MODE" = shared ]; then
-        USE_HTTPS=1; PORT="$HTTPS_PORT"
-    else
-        USE_HTTPS=1; DEF_PORT=8443      # always HTTPS: the password and your files never cross the WLAN in plain text
-        while true; do
-            PORT="$(ask "  Port" "$DEF_PORT")"
-            [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || { warn "Use a number between 1024 and 65535."; continue; }
-            port_free "$PORT" || [ "$UPGRADE" = 1 ] || { warn "Port $PORT is already in use."; continue; }
-            break
-        done
-    fi
-
+    ask_where
     echo
     say "Which networks may connect? (everything else gets 403 Forbidden)"
     DETECTED="$(ip -o -4 route show proto kernel scope link 2>/dev/null \
@@ -552,6 +846,7 @@ else
         for n in $ALLOWED_NETS; do valid_cidr "$n" || { warn "\"$n\" is not an IPv4 network like 192.168.1.0/24"; bad=1; }; done
         [ -n "$ALLOWED_NETS" ] && [ "$bad" = 0 ] && break
     done
+    if [ "$MODE" = port ]; then ask_cert; else ask_their_ca; fi
 
     echo
     echo "    Upload size limit. 0 = no limit: an upload is only refused if the disk"
@@ -564,7 +859,7 @@ else
 
     SVC_PORT="${PFM_SVC_PORT:-8091}"
     if [ "$UPGRADE" != 1 ]; then
-        while ! port_free "$SVC_PORT"; do SVC_PORT=$((SVC_PORT + 1)); done
+        while ! port_free "$SVC_PORT" || [ "$SVC_PORT" = "$PORT" ]; do SVC_PORT=$((SVC_PORT + 1)); done
     fi
 fi
 
@@ -782,8 +1077,6 @@ open(p, "w").write(json.dumps(c, indent=2) + "\n")'
 fi
 ok "code and settings are owned by root, so the service cannot modify itself"
 
-HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
-HOST_FQDN="$(hostname -f 2>/dev/null || echo "$HOST_SHORT")"
 if [ "$KEEP_CONFIG" != 1 ] || [ ! -f "$ETC_DIR/config.json" ]; then
     PFM_C_ROOT="$DATA_DIR" PFM_C_HOSTS="localhost $HOST_SHORT $HOST_SHORT.local $HOST_FQDN" \
     PFM_C_PORT="$SVC_PORT" PFM_C_MAX="$MAX_UPLOAD" PFM_C_STATE="$STATE_DIR" PFM_C_AUTH="$AUTH_FILE" \
@@ -840,8 +1133,9 @@ for f_ in "$ETC_DIR"/*; do
     [ -f "$f_" ] || continue
     case "$(basename "$f_")" in
         config.json|auth.json) chown root:"$SVC_GROUP" "$f_"; chmod 0640 "$f_" ;;
+        tls-ca.crt)            chown root:"$SVC_GROUP" "$f_"; chmod 0644 "$f_" ;;     # a public certificate (offered for download)
         install.env)           chown root:root "$f_"; chmod 0640 "$f_" ;;
-        *)                     chown root:root "$f_"; chmod 0600 "$f_" ;;     # admin.json, and anything else
+        *)                     chown root:root "$f_"; chmod 0600 "$f_" ;;     # admin.json, tls-ca.key, and anything else
     esac
 done
 if [ -d "$TLS_DIR" ]; then
@@ -952,20 +1246,86 @@ if [ "$ADMIN" = 1 ]; then
 fi
 
 
-# ----------------------------------------------------------------------------- 5. TLS (own-port mode only)
-if [ "$MODE" = port ] && [ "$USE_HTTPS" = 1 ] && { [ ! -s "$TLS_DIR/cert.pem" ] || [ ! -s "$TLS_DIR/key.pem" ]; }; then
-    say "Creating a self-signed certificate (valid 10 years)"
+# ----------------------------------------------------------------------------- 5. TLS
+# Only Pi-Manager's own files: tls/ (own-port mode) and conf/tls-ca.* . Your certificates are never written.
+[ -n "$TLS_KIND" ] || { if [ "$MODE" = port ]; then TLS_KIND=self; else TLS_KIND=shared; fi; }
+case "$TLS_KIND" in
+    self)
+        if [ -e "$CA_KEY" ]; then
+            ok "this Pi's certificate authority is removed (a copy is in $BACKUP_DIR, root-only)"
+        fi
+        drop_ca
+        # a certificate a CA signed (from when it used one): a self-signed one is made instead (just below)
+        if [ -s "$TLS_DIR/cert.pem" ] && [ "$(openssl x509 -in "$TLS_DIR/cert.pem" -noout -issuer -nameopt RFC2253 2>/dev/null | sed 's/^issuer= *//')" != \
+             "$(openssl x509 -in "$TLS_DIR/cert.pem" -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject= *//')" ]; then
+            rm -f "$TLS_DIR/cert.pem" "$TLS_DIR/key.pem"
+        fi ;;
+    ca)
+        if [ "$NEW_CA" != 1 ] && ! ca_usable; then
+            NEW_CA=1
+            if [ -s "$CA_CRT" ]; then warn "This Pi's certificate authority is missing a file or about to expire, so a new one is made. Install the new certificate on your devices (the sign-in page has the link)."; fi
+        fi
+        if [ "$NEW_CA" = 1 ]; then
+            say "Creating this Pi's certificate authority (valid 10 years)"
+            make_ca
+            ok "certificate authority: $CA_CRT (its key: $CA_KEY, root only)"
+            echo "    It may only vouch for: $(sed 's/^[A-Z]*://' "$CA_NAMES" | paste -sd' ' -)"
+        fi
+        WANT_="$(ca_filter covered | paste -sd' ' - || true)"
+        UNC_="$(ca_filter uncovered | sed 's/^[A-Z]*://' | paste -sd' ' - || true)"
+        [ -n "$UNC_" ] && warn "This Pi's certificate authority doesn't cover $UNC_ (its names or addresses changed), so the certificate leaves them out. To include them: sudo bash setup.sh --https, and choose a new certificate authority."
+        if ! leaf_ok "$WANT_"; then
+            say "Creating Pi-Manager's HTTPS certificate, signed by this Pi's certificate authority (valid 825 days)"
+            make_leaf "$WANT_"
+            ok "certificate: $TLS_DIR/cert.pem (for $(printf '%s' "$WANT_" | sed 's/[A-Z]*://g'))"
+        else
+            ok "Pi-Manager's HTTPS certificate is current (signed by this Pi's certificate authority)"
+        fi ;;
+    shared-ca)
+        t_="$(mktemp -d)"
+        # only the certificate is written out, whatever else that file holds
+        openssl x509 -in "$THEIR_CA" -out "$t_/ca.crt" 2>/dev/null || { rm -rf "$t_"; die "Could not read $THEIR_CA."; }
+        install -o root -g "$SVC_GROUP" -m 0644 "$t_/ca.crt" "$CA_CRT.new"; rm -rf "$t_"
+        rm -f "$CA_KEY" "$CA_NAMES"; mv -f "$CA_CRT.new" "$CA_CRT"
+        ok "the sign-in page offers your certificate authority's certificate (copied from $THEIR_CA, which isn't changed)" ;;
+    shared)
+        if [ -e "$CA_KEY" ]; then
+            ok "Pi-Manager's own certificate authority is removed: your HTTPS's certificate is used (a copy is in $BACKUP_DIR, root-only)"
+        fi
+        drop_ca ;;
+esac
+if [ "$TLS_KIND" = self ] && [ -s "$TLS_DIR/cert.pem" ] && [ -s "$TLS_DIR/key.pem" ]; then
+    SELF_REDO=""
+    if ! openssl x509 -in "$TLS_DIR/cert.pem" -noout -checkend 5184000 >/dev/null 2>&1; then
+        SELF_REDO="it has less than 60 days left"
+    elif [ "$ASKED_CERT" = 1 ] && openssl x509 -in "$TLS_DIR/cert.pem" -noout -text 2>/dev/null | grep -A1 'Basic Constraints' | grep 'CA:TRUE' >/dev/null; then
+        # made by Pi-Manager before 2.24.0: openssl marks a self-signed certificate as a CA by default, and
+        # Firefox refuses a CA certificate as a site's own (SEC_ERROR_CA_CERT_USED_AS_END_ENTITY)
+        SELF_REDO="it was made as a CA certificate, which Firefox won't accept as a site's certificate"
+    fi
+    if [ -n "$SELF_REDO" ]; then
+        say "Replacing Pi-Manager's self-signed certificate: $SELF_REDO"
+        rm -f "$TLS_DIR/cert.pem" "$TLS_DIR/key.pem"
+    fi
+fi
+if [ "$TLS_KIND" = self ] && { [ ! -s "$TLS_DIR/cert.pem" ] || [ ! -s "$TLS_DIR/key.pem" ]; }; then
+    say "Creating a self-signed certificate (valid 825 days, the most Apple devices accept)"
     install -d -o root -g www-data -m 0750 "$TLS_DIR"
-    SAN="DNS:localhost,DNS:$HOST_SHORT,DNS:$HOST_SHORT.local,IP:127.0.0.1"
-    [ "$HOST_FQDN" != "$HOST_SHORT" ] && SAN="$SAN,DNS:$HOST_FQDN"
-    for ip in $(hostname -I 2>/dev/null || true); do [[ "$ip" =~ ^[0-9.]+$ ]] && SAN="$SAN,IP:$ip"; done
-    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
-        -keyout "$TLS_DIR/key.pem" -out "$TLS_DIR/cert.pem" \
-        -subj "/CN=$HOST_SHORT Pi-Manager" -addext "subjectAltName=$SAN" >/dev/null 2>&1 \
-        || die "openssl could not create the certificate."
+    t_="$(mktemp -d)"
+    # a server certificate (CA:FALSE), not a CA: Firefox only lets you accept the warning for one of those
+    printf '%s\n' "[req]" "distinguished_name = dn" "x509_extensions = v3" "prompt = no" \
+        "[dn]" "CN = $HOST_SHORT Pi-Manager" \
+        "[v3]" "basicConstraints = critical, CA:FALSE" "keyUsage = critical, digitalSignature" \
+        "extendedKeyUsage = serverAuth" "subjectKeyIdentifier = hash" \
+        "subjectAltName = $(tls_wanted | paste -sd, -)" > "$t_/self.cnf"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$t_/key.pem" 2>/dev/null &&
+    openssl req -x509 -new -config "$t_/self.cnf" -key "$t_/key.pem" -sha256 -days 825 \
+        -set_serial "0x$(openssl rand -hex 16)" -out "$t_/cert.pem" 2>/dev/null \
+        || { rm -rf "$t_"; die "openssl could not create the certificate."; }
     # lighttpd re-reads these as www-data on a graceful reload, so www-data must be able to read them
-    chown root:www-data "$TLS_DIR/key.pem" "$TLS_DIR/cert.pem"
-    chmod 0640 "$TLS_DIR/key.pem"; chmod 0644 "$TLS_DIR/cert.pem"
+    install -o root -g www-data -m 0640 "$t_/key.pem" "$TLS_DIR/key.pem"
+    install -o root -g www-data -m 0644 "$t_/cert.pem" "$TLS_DIR/cert.pem"
+    rm -rf "$t_"
     chgrp www-data "$TLS_DIR"
     ok "certificate: $TLS_DIR/cert.pem"
     echo "    SHA-256 fingerprint: $(openssl x509 -in "$TLS_DIR/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
@@ -1207,6 +1567,16 @@ if [ -z "$BODY" ]; then
     die "Nothing answered at $URL_LOCAL (see /var/log/lighttpd/error.log and: sudo journalctl -u pi-manager)."
 elif printf '%s' "$BODY" | grep 'id="loginForm"' >/dev/null && printf '%s' "$STATE_JSON" | grep '"version"' >/dev/null; then
     ok "login page and service OK at $URL_LOCAL"
+    if [ "$TLS_KIND" = ca ]; then
+        python3 - "$PORT" "$CA_CRT" <<'EOF' 2>/dev/null || die "lighttpd's HTTPS on port $PORT didn't check out against this Pi's certificate authority."
+import socket, ssl, sys
+c = ssl.create_default_context(cafile=sys.argv[2])
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10) as s:
+    with c.wrap_socket(s, server_hostname="127.0.0.1"):
+        pass
+EOF
+        ok "the HTTPS certificate checks out against this Pi's certificate authority"
+    fi
 else
     die "Something answered at $URL_LOCAL but it was not Pi-Manager."
 fi
@@ -1337,6 +1707,7 @@ PFM_MODE=$(q "$MODE")
 PFM_PORT=$(q "$PORT")
 PFM_SVC_PORT=$(q "$SVC_PORT")
 PFM_HTTPS=$(q "$USE_HTTPS")
+PFM_TLS=$(q "${TLS_PREF:-$TLS_KIND}")
 PFM_DATA_DIR=$(q "$DATA_DIR")
 PFM_RUN_USER=$(q "$RUN_USER")
 PFM_SVC_GROUP=$(q "$SVC_GROUP")
@@ -1406,7 +1777,15 @@ for ip in $(hostname -I 2>/dev/null || true); do
     [[ "$ip" =~ ^[0-9.]+$ ]] && echo "    $SCHEME://$ip$PORT_SUFFIX/$URL_DIR/"
 done
 echo "    $SCHEME://$HOST_SHORT.local$PORT_SUFFIX/$URL_DIR/   (if your device resolves .local names)"
-[ "$USE_HTTPS" = 1 ] && [ "$MODE" = port ] && echo "    Your browser will warn about the self-signed certificate the first time; that is expected."
+case "$TLS_KIND" in
+    self) echo "    Your browser will warn about the self-signed certificate the first time; that is expected." ;;
+    ca|shared-ca)
+        echo
+        echo "    To stop the browser's certificate warning, install this Pi's certificate on each phone or PC:"
+        echo "    the sign-in page has a link to it and the steps (or open .../$URL_DIR/certificate)."
+        echo "    Its SHA-256 fingerprint, to compare with what the page shows:"
+        echo "      $(fp "$CA_CRT")" ;;
+esac
 echo
 if [ "$WHOLE" = 1 ]; then echo "    Shows:             the whole filesystem, opening in /$HOME_REL (as $SVC_USER)"
 else echo "    Shows:             $DATA_DIR (as $SVC_USER)"; fi

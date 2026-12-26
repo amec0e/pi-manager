@@ -4,6 +4,29 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.24.0 (choose the port, and a certificate your devices can trust)
+
+- Own-port mode can use a small certificate authority (CA) made just for this Pi instead of a self-signed
+  certificate. Install its certificate once on a phone or PC and the browser stops warning. The sign-in page links
+  to `/pi-manager/certificate`: the download, its SHA-256 fingerprint (setup prints the same one) and the steps for
+  iPhone and iPad, Android, Windows, Mac and Linux. The CA's key is root-only and never served, and the CA can only
+  vouch for this Pi's names, its addresses and the allowed networks. Pi-Manager's certificate lasts 825 days, and
+  setup makes a new one when it's near its end or the Pi's address changed.
+- In shared mode, when your HTTPS certificate is signed by your own certificate authority, setup offers to put that
+  CA's certificate on the same page. Only the public certificate is copied, and your files are only read.
+- Setup's port question checks the port properly: one that another program, another site or any file lighttpd's
+  config includes already uses is refused and says what uses it, and so are ports browsers won't open. If 8443 is
+  taken, the next free port is suggested. A re-run suggests the port Pi-Manager has now. Before, a re-run that
+  didn't keep the settings could take a port that something else was using.
+- New `sudo bash setup.sh --https`: change only where Pi-Manager lives, its port and its certificate. Everything
+  else and both passwords are kept.
+- The self-signed option makes a proper server certificate now (not a CA certificate), valid 825 days, so Firefox
+  lets you accept it. Before, openssl's default made it a CA certificate, which Firefox refuses as a site's own
+  (SEC_ERROR_CA_CERT_USED_AS_END_ENTITY). An older one is replaced when you choose self-signed again (with
+  `--https`, or a re-run that doesn't keep the settings), and any self-signed one when it has under 60 days left.
+- Updates keep the port and the certificate you have. Installs from before 2.24.0 keep their self-signed
+  certificate. Setup never switches your other sites to HTTPS and never changes your certificates.
+
 ## 2.23.0 (SD Imager only from its GitHub repository)
 
 - SD Imager no longer comes in Pi-Manager's zip. Installing it (Versions card, **Install all**, or the SD Imager

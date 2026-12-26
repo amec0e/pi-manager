@@ -1,4 +1,4 @@
-# Pi-Manager v2.23.0
+# Pi-Manager v2.24.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -105,8 +105,10 @@ Every question shows its default in `[brackets]`. Press Enter to accept it.
 | What to show | **1** = the whole filesystem, opening in your home folder | **2** = only one folder (default: your home folder). |
 | Turn on admin unlock | Yes | See *Admin unlock* below. |
 | Where it lives | **1** = `https://<pi-ip>/pi-manager/` on your existing HTTPS | Offered only if setup finds HTTPS already set up in lighttpd. **2** = its own port. |
-| Port (option 2 only) | `8443` | Always HTTPS, with its own self-signed certificate. |
+| Port (option 2 only) | `8443` (or the port it has now) | Any free port from 1024 up. A port that something else already uses (another site, a program, a port lighttpd's config names) is refused, and so are ports browsers won't open. If 8443 is taken, the next free one is suggested. Always HTTPS. |
 | Allowed networks | your detected LAN, e.g. `192.168.1.0/24` | Everyone else gets 403. `127.0.0.1` is always allowed. |
+| Certificate (option 2 only) | **2** = this Pi's own certificate authority | **1** = self-signed (the browser warns on each device). See *HTTPS certificate* below. An existing install keeps what it has. |
+| Offer your CA's certificate (option 1 only) | Yes | Only asked when your HTTPS certificate is signed by your own certificate authority. See *HTTPS certificate* below. |
 | Largest single file | 0 = no limit | An upload is only refused if the disk would end up with less than 256 MB free. |
 | Password | (typed on the Pi) | 10+ characters, typed twice, not shown. |
 | Admin password | (typed on the Pi) | Can be the same as the login password, or a different one. |
@@ -182,6 +184,47 @@ with an **Update** button. Updating needs the admin password (for that one chang
 If setup stops, the version you had keeps running with its settings, the Versions card says the update failed
 (with setup's exit code), and setup's output is in `/var/cache/pi-manager-update/update.log`.
 
+### HTTPS certificate
+
+Pi-Manager is only ever offered over HTTPS. Setup never switches your other sites to HTTPS, and never
+changes your own certificates.
+
+**Own port (option 2).** Pi-Manager gets its own certificate, one of two kinds:
+
+* **This Pi's own certificate authority (CA)**, the default on a new install. Setup makes a small CA just for
+  this Pi and uses it to sign Pi-Manager's certificate. Install the CA's certificate once on each phone or PC
+  and the browser stops warning that the connection isn't private.
+  * The sign-in page has a link, *Install this Pi's certificate*, to a page (`/pi-manager/certificate`) with the
+    download and the steps for iPhone and iPad, Android, Windows, Mac and Linux.
+  * That page shows the certificate's SHA-256 fingerprint. Setup prints the same fingerprint on the Pi when it
+    finishes, so you can check you got the right one before you install it.
+  * The CA's key is `conf/tls-ca.key`, readable by root only. It is never served: only the certificate is.
+  * The CA can only vouch for this Pi's own names (its host name, `<name>.local`, `localhost`), `127.0.0.0/8`,
+    the networks allowed to connect and the Pi's own addresses (X.509 name constraints). Even someone who
+    got its key couldn't use it to pass off any other site.
+  * Pi-Manager's certificate is valid for 825 days, the most Apple devices accept. Every setup run, an in-app
+    update included, makes a new one when it has less than 60 days left or the Pi got a new address. Devices
+    that installed the CA keep trusting it.
+* **Self-signed** (1). The browser warns on each device until you accept it. It's a server certificate
+  (not a CA one, which Firefox refuses), valid for 825 days, and setup makes a new one when it has less than
+  60 days left. Installs from before 2.24.0 keep the one they have; choosing self-signed again with
+  `sudo bash setup.sh --https` replaces it, which fixes Firefox refusing it.
+
+**On your existing HTTPS (option 1).** Pi-Manager uses your certificate as it is. If that certificate is signed
+by your own certificate authority (setup looks in `ssl.ca-file` and next to the certificate in lighttpd's config),
+setup offers to put that CA's certificate on the same download page. Only the certificate is copied, to
+`conf/tls-ca.crt`; your files are only read. A certificate from a public CA (Let's Encrypt and so on) needs nothing.
+
+### Changing the port or the certificate later (`--https`)
+
+```bash
+sudo bash setup.sh --https
+```
+
+This asks only where Pi-Manager lives, its port and its certificate. Your other settings and both passwords
+are kept. If you keep this Pi's CA, devices that installed it keep working; say No to make a new one (to
+install again on each device), for example after the Pi moved to another network.
+
 ### Updating with no questions (`--keep-settings`)
 
 `sudo bash setup.sh --help` lists every option. `--keep-settings` (or `-k`) upgrades without asking anything:
@@ -190,6 +233,8 @@ If setup stops, the version you had keeps running with its settings, the Version
   missing), it stops before changing anything and tells you to run setup without it.
 * Questions about installing things get their usual default (Yes): packages it needs, the optional disk tools,
   7-Zip and Ventoy, each only if missing.
+* It keeps the port and the kind of certificate. It doesn't make a new certificate authority unless the old
+  one's files are gone.
 * It never removes anything or changes sudo: the old `pifiles` account and PHP in lighttpd are left as they
   are, and sudo isn't touched. Run setup without the flag when you want those questions.
 
@@ -347,6 +392,7 @@ sudo journalctl -u pi-manager -u pi-manager-admin   # logs: sign-ins, admin acti
 sudo pi-manager-uninstall          # remove everything (your files are never touched)
 sudo bash setup.sh                     # run from a newer zip to upgrade (keeps your settings)
 sudo bash setup.sh --keep-settings     # the same, with no questions
+sudo bash setup.sh --https             # change only the port and the certificate
 sudo bash setup.sh --help              # all setup options
 ```
 
@@ -362,12 +408,15 @@ that back up your sites pick it up (code, settings, both password hashes and the
 | `/var/www/html/pi-manager/conf/auth.json` | login password hash | root:yourgroup 0640 |
 | `/var/www/html/pi-manager/conf/admin.json` | admin password hash | root:root 0600 |
 | `/var/www/html/pi-manager/conf/install.env` | your setup answers (used for upgrades) | root 0640 |
-| `/var/www/html/pi-manager/tls/` | self-signed cert + key (own-port mode only) | root:www-data 0640 |
+| `/var/www/html/pi-manager/tls/` | Pi-Manager's HTTPS certificate + key (own-port mode only) | root:www-data 0640 |
+| `/var/www/html/pi-manager/conf/tls-ca.key`, `tls-ca.names` | this Pi's certificate authority: its key and the names it may vouch for (only if you chose it) | root:root 0600 |
+| `/var/www/html/pi-manager/conf/tls-ca.crt` | the CA certificate offered for download (only the public certificate) | root:yourgroup 0644 |
 
 Setup sets these owners and modes again on every run, an in-app update included.
 
 **None of these files can be downloaded.** lighttpd sends every request for `/pi-manager/` to the
-service, which only ever hands out the login page, its script and its stylesheet. On top of that,
+service, which only ever hands out the login page, its script and its stylesheet (and, when setup offers
+one, the public CA certificate and its install page). On top of that,
 `49-pi-manager-protect.conf` tells lighttpd to refuse `conf/`, `tls/`, `static/` and the `.py`,
 `.sh`, `.json`, `.pem` and `.env` files outright, and the `conf/` folder isn't readable by the web
 server either. Even with both confs switched off, nothing in `conf/` is served (tested).
