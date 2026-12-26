@@ -1,8 +1,19 @@
 # Changelog
 
-Each version of Pi-Manager, newest first. The Versions card on the dashboard reads this file (its **Changes**
+Each version of Pi-Manager, newest first. The Versions card on the dashboard reads this file (its **Changelog**
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
+
+## 2.26.1 (coloured service status and log, Changelog next to Update)
+
+- Processes → Services → **Status and recent log** is coloured like a terminal: the state green when it's running,
+  red when it failed and amber while it starts or stops, exit codes green or red, times and host names dimmed, and
+  each log line red when it reads like an error or amber when it reads like a warning. It reads well in light and
+  dark mode. The log is still shown only as text: any colour codes or control characters in it are dropped.
+- The dashboard's Versions card shows a **Changelog** button next to **Update** as soon as an update for
+  Pi-Manager, SD Imager or ISOImager is known, without opening the full list first. It reads the changelog only
+  when pressed. In the full list the button is called **Changelog** too (it was **Changes**).
+- The "available" text for an update is easier to read in light mode.
 
 ## 2.26.0 (ISOImager: write, check, make and back up ISO files)
 

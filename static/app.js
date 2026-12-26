@@ -220,7 +220,8 @@
       var inp = $('modalInput');
       $('modalField').hidden = o.input === false;
       $('modalLabel').textContent = o.label || '';
-      $('modalPre').hidden = !o.pre; $('modalPre').textContent = o.pre || '';
+      $('modalPre').hidden = !o.pre; $('modalPre').textContent = o.pre || ''; $('modalPre').classList.toggle('log', !!o.preLog);
+      if (o.preLog && o.pre) logPaint($('modalPre'), o.pre);
       $('modalForm').classList.toggle('wide', !!o.wide); $('modalCancel').hidden = !!o.info;
       $('modalField2').hidden = !o.label2; $('modalLabel2').textContent = o.label2 || ''; $('modalInput2').value = o.value2 || '';
       inp.type = o.type || 'text'; inp.value = o.value || ''; inp.autocomplete = o.type === 'password' ? 'off' : 'off';
@@ -2696,8 +2697,53 @@
   async function svcStatus(unit, name) {
     var d = await api('services/status?u=' + encodeURIComponent(unit));
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
-    ask({ title: name, input: false, ok: 'Close', wide: true, info: true, pre: d.text,
+    ask({ title: name, input: false, ok: 'Close', wide: true, info: true, pre: d.text, preLog: true,
       text: adminLeft() ? '' : 'Unlock admin to see every log line (without it, some lines may be hidden).' });
+  }
+  // Status and recent log, coloured like a terminal: the state green (running), red (failed) or amber (starting,
+  // stopping), times and host names dimmed, and each log line red or amber when it reads like an error or a warning.
+  // The text comes from other programs, so it's only ever added as text (never as HTML), with any colour codes and
+  // control characters in it dropped first.
+  function logClean(t) {
+    return String(t || '').replace(/\x1b[\]P^_X][\s\S]*?(?:\x07|\x1b\\|$)/g, '').replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
+      .replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  }
+  var LOG_TIME = /^((?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?:\.\d+)?)|(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?))( +)(\S+)( +)([^\s:\[]+(?:\[\d+\])?)(:)(.*)$/;
+  var LOG_ERR = /\b(?:errors?|fail(?:ed|ure|s)?|fatal|crit(?:ical)?|panic|emerg(?:ency)?|denied|refused|segfault|exception|traceback|abort(?:ed)?|cannot|can't|couldn't|unable|core-dump|status=[1-9]\d*\/\w+|code=(?:killed|dumped))\b/i;
+  var LOG_WARN = /\b(?:warn(?:ing)?s?|deprecated|timed out|timeout|retry(?:ing)?|ignoring|degraded|not found|unsupported)\b/i;
+  var LOG_OK = /^\s*(?:Started|Finished|Reloaded|Listening on|Reached target)\b|\b(?:succeeded|status=0\/SUCCESS)\b/;
+  function logLevel(t) { return LOG_ERR.test(t) ? 'lg-err' : LOG_WARN.test(t) ? 'lg-warn' : LOG_OK.test(t) ? 'lg-ok' : ''; }
+  function logStateCls(st) {
+    return st === 'active' ? 'lg-ok' : st === 'failed' ? 'lg-err' : /ing$/.test(st) ? 'lg-warn' : st === 'inactive' ? 'lg-dim' : '';
+  }
+  function logPaint(pre, text) {
+    pre.textContent = '';
+    var t = logClean(text), am = /^\s*Active:\s*([a-z-]+)/m.exec(t), state = logStateCls(am ? am[1] : ''), head = true;
+    function add(cls, s) { if (s) pre.appendChild(cls ? el('span', { cls: cls, text: s }) : document.createTextNode(s)); }
+    t.split('\n').forEach(function (ln, i) {
+      if (i) add('', '\n');
+      var m;
+      if (!ln.trim()) { head = false; return add('', ln); }
+      if (i === 0 && (m = /^([^\w\s(])( +)(\S+)(.*)$/.exec(ln))) {          // "● name.service - description"
+        add(state || 'lg-dim', m[1]); add('', m[2]); add('lg-name', m[3]); add('', m[4]); return;
+      }
+      if ((m = LOG_TIME.exec(ln))) {                                         // "Dec 26 04:48:11 host prog[123]: message"
+        head = false;
+        add('lg-dim', m[1]); add('', m[2]); add('lg-dim', m[3]); add('', m[4]); add('lg-src', m[5]); add('lg-dim', m[6]);
+        add(logLevel(m[7]), m[7]); return;
+      }
+      if (/^-- .* --$/.test(ln.trim()) || /^Hint:/.test(ln)) return add('lg-dim', ln);   // "-- Boot … --", "-- No entries --"
+      if (/^Warning:/.test(ln)) return add('lg-warn', ln);
+      if (head && (m = /^( *)([A-Z][A-Za-z ]{1,18}:)( +)(.*)$/.exec(ln))) {  // "     Active: active (running) since …"
+        add('', m[1]); add('lg-dim', m[2]); add('', m[3]);
+        var key = m[2], v = m[4], p;
+        if (key === 'Active:' && (p = /^([a-z-]+)( \([^)]*\))?(.*)$/.exec(v))) { add(state, p[1] + (p[2] || '')); add('lg-dim', p[3]); return; }
+        if (key === 'Loaded:' && (p = /^([a-z-]+)(.*)$/.exec(v))) { add(p[1] === 'loaded' ? '' : 'lg-err', p[1]); add('', p[2]); return; }
+        if ((p = /^(.*?)(\(code=[^)]*\))(.*)$/.exec(v))) { add('', p[1]); add(/status=0\/SUCCESS|code=exited, status=0\b/.test(p[2]) ? 'lg-ok' : 'lg-err', p[2]); add('', p[3]); return; }
+        return add('', v);
+      }
+      add(head ? '' : logLevel(ln), ln);                                     // the tree of processes, or a message's next line
+    });
   }
   function words0(action, name) { return (action === 'restart' ? 'Restarting ' : action === 'stop' ? 'Stopping ' : 'Starting ') + name; }
   async function svcDo(unit, name, action) {
@@ -3045,7 +3091,8 @@
     if (vt && vt.installed && vt.latest) vtSt = stOf({ installed: vt.installed, candidate: vt.newer ? vt.latest : vt.installed, short: vt.latest }, function () { verVentoy(vt.latest); });
     var me = d && d.self;
     row('Pi-Manager', v.fileManager, !me || !me.latest ? null : me.newer
-      ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + me.latest + ' available)' }), VER.polling ? null : verUpBtn('Update', function () { verSelf(me); })])
+      ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + me.latest + ' available)' }), el('span', { cls: 'ver-btns' }, [
+        VER.polling ? null : verUpBtn('Update', function () { verSelf(me); }), verChangesBtn('self', 'Pi-Manager')])])
       : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
     if (me && me.last && me.last.state === 'error') row('Last update', 'to ' + me.last.version + ' failed', el('span', { cls: 'ver-tag bad', text: '(setup stopped with code ' + me.last.rc + ')' }));
     var vtv = (vt && vt.installed) || v.ventoy;
@@ -3053,12 +3100,14 @@
     var sdi = d && d.sdimager, sdv = (sdi && sdi.installed) || v.sdimager;
     var sdt = sdTarget(sdi);
     row('SD Imager', sdv || 'Not installed', !sdi ? null : !sdv ? (sdt && !VER.polling ? verSdBtn('Install') : null)
-      : sdt ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + sdt.ver + ' available)' }), VER.polling ? null : verUpBtn('Update', verSdInstall)])
+      : sdt ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + sdt.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
+        VER.polling ? null : verUpBtn('Update', verSdInstall), verChangesBtn('sdimager', 'SD Imager')])])
       : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
     var isi = d && d.isoimager, isv = (isi && isi.installed) || v.isoimager;
     var ist = sdTarget(isi);
     row('ISOImager', isv || 'Not installed', !isi ? null : !isv ? (ist && !VER.polling ? verIsoBtn('Install') : null)
-      : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), VER.polling ? null : verUpBtn('Update', verIsoInstall)])
+      : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
+        VER.polling ? null : verUpBtn('Update', verIsoInstall), verChangesBtn('isoimager', 'ISOImager')])])
       : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }));
     verMissPaint();
     if (!(d && d.packages)) {          // not checked yet, or no apt: what the file manager can see by itself
@@ -3083,10 +3132,10 @@
     var x = el('button', { type: 'button', cls: 'btn small', text: 'Set up\u2026' }); x.title = 'Drives \u2192 Ventoy';
     x.addEventListener('click', function () { location.hash = '#ventoy'; }); return x;
   }
-  // Changes: the CHANGELOG.md on the repo's main branch, read as a plain file through the Pi (no GitHub API, so no
+  // Changelog: the CHANGELOG.md on the repo's main branch, read as a plain file through the Pi (no GitHub API, so no
   // "60 an hour" limit), shown here: the versions newer than yours, or the newest few.
   function verChangesBtn(what, name) {
-    var b = el('button', { type: 'button', cls: 'btn small', text: 'Changes' });
+    var b = el('button', { type: 'button', cls: 'btn small', text: 'Changelog' });
     b.addEventListener('click', function () { verChanges(what, name, b); });
     return b;
   }
