@@ -4,6 +4,17 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.23.0 (SD Imager only from its GitHub repository)
+
+- SD Imager no longer comes in Pi-Manager's zip. Installing it (Versions card, **Install all**, or the SD Imager
+  page) downloads the newest version from amec0e/SDImager, checks `linux/sdimager` and `VERSION` against GitHub's
+  checksums, and installs it to `/usr/local/sbin/sdimager`. The first install needs the Pi to be online; when GitHub
+  can't be reached, the page says so and nothing is installed.
+- A copy you already have keeps working, and updates only ever install a newer version. Setup removes the old copy
+  from the app folder (`tools/sdimager`).
+- The uninstaller still only removes SD Imager when it's the unchanged copy Pi-Manager installed: Pi-Manager now
+  keeps its checksum in `conf/sdimager.sha256` (setup records it for a copy installed from an older zip).
+
 ## 2.22.9 (Ventoy gets its own page, Image Writer is gone)
 
 - **Ventoy** is its own item in the menu, under Drives (after SD Imager), instead of the second mode of Image

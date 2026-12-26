@@ -1681,17 +1681,18 @@
   }
   function sdInstPaint() {
     var i = SD.info; if (!i) return;
-    var need = !i.installed || i.newer;
+    var need = !i.installed || i.remote;            // since 2.23.0 SD Imager comes only from its GitHub repo
     $('sdInst').hidden = !need;
-    $('sdInstTitle').textContent = i.installed ? 'SD Imager ' + i.bundled + ' is available (you have ' + i.installed + ').' : 'SD Imager isn\u2019t installed yet.';
-    $('sdInstTxt').textContent = i.bundled ? 'It comes with Pi-Manager; installing puts it in ' + i.path + '.' : 'The copy that comes with Pi-Manager is missing: run setup again.';
+    $('sdInstTitle').textContent = i.installed ? 'SD Imager ' + i.latest + ' is available (you have ' + i.installed + ').' : 'SD Imager isn\u2019t installed yet.';
+    $('sdInstTxt').textContent = i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
+      : (i.latestErr || 'Couldn\u2019t reach GitHub to get SD Imager.') + ' Installing needs the Pi to be online.';
     $('sdInstBtn').textContent = i.installed ? 'Update SD Imager' : 'Install SD Imager';
-    $('sdInstBtn').disabled = !i.bundled;
+    $('sdInstBtn').disabled = !i.latest;
     sdCheck();
   }
   $('sdInstBtn').addEventListener('click', async function () {
     if (!(await needAdmin('Installing SD Imager'))) return;
-    var d = await api('versions/sdimager', {});
+    var d = await api('versions/sdimager', { source: 'github', version: SD.info && SD.info.latest });
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     $('sdInstBtn').disabled = true; $('sdInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
     for (var i = 0; i < 40; i++) {
@@ -2830,23 +2831,21 @@
         : upd ? 'A newer version is out, but its changelog doesn\u2019t list it yet. The latest changes it has:'
         : 'You have the newest. The latest changes:' });
   }
-  function verSdMissing() { var i = VER.data && VER.data.sdimager; return !!(i && !i.installed && i.bundled); }
-  // Which SD Imager Install / Update brings: a newer one from its own GitHub repo (since 2.22.5), else the copy
-  // that comes with Pi-Manager when that's newer than the installed one. null: nothing to do.
+  function verSdMissing() { var i = VER.data && VER.data.sdimager; return !!(i && !i.installed && i.latest); }
+  // Which SD Imager Install / Update brings: the newest on its own GitHub repo, when it isn't installed or that's
+  // newer (since 2.23.0 it doesn't come with Pi-Manager). null: nothing to do.
   function sdTarget(i) {
     if (!i) return null;
     if (i.remote && i.latest) return { ver: i.latest, gh: true };
-    if (i.bundled && (!i.installed || i.newer)) return { ver: i.bundled, gh: false };
     return null;
   }
   function verSdBtn(label) { var x = el('button', { type: 'button', cls: 'btn small', text: label }); x.addEventListener('click', verSdInstall); return x; }
   function verSdInstall() {
-    var i = VER.data && VER.data.sdimager || {}, t = sdTarget(i) || { ver: i.bundled, gh: false };
+    var i = VER.data && VER.data.sdimager || {}, t = sdTarget(i); if (!t) return;
     var where = i.path || '/usr/local/sbin/sdimager';
     ask({ title: (i.installed ? 'Update SD Imager to ' : 'Install SD Imager ') + t.ver + '?', input: false, ok: i.installed ? 'Update' : 'Install',
-      text: (t.gh ? 'Downloads sdimager ' + t.ver + ' from GitHub (' + (i.repoPath || 'linux/sdimager') + ' on the main branch of ' + i.repo + ') and only installs it if the script and its VERSION file match the checksums GitHub lists for them, and both say ' + t.ver + '. It goes in ' + where + '.'
-        : 'Copies sdimager ' + t.ver + ', which comes with Pi-Manager, to ' + where + '.') + ' Drives \u2192 SD Imager uses it to back up, restore, shrink and verify Pi cards.' }).then(function (ok) {
-      if (ok) verStart('versions/sdimager', t.gh ? { source: 'github', version: t.ver } : {}, (i.installed ? 'Updating' : 'Installing') + ' SD Imager');
+      text: 'Downloads sdimager ' + t.ver + ' from GitHub (' + (i.repoPath || 'linux/sdimager') + ' on the main branch of ' + i.repo + ') and only installs it if the script and its VERSION file match the checksums GitHub lists for them, and both say ' + t.ver + '. It goes in ' + where + '. Drives \u2192 SD Imager uses it to back up, restore, shrink and verify Pi cards.' }).then(function (ok) {
+      if (ok) verStart('versions/sdimager', { source: 'github', version: t.ver }, (i.installed ? 'Updating' : 'Installing') + ' SD Imager');
     });
   }
   function verMissPaint() {
@@ -2859,7 +2858,7 @@
     var names = (sd ? ['SD Imager'] : []).concat(pkgs);
     ask({ title: 'Install ' + (names.length === 1 ? names[0] : names.length + ' add-ons') + '?', input: false, ok: 'Install',
       text: (pkgs.length ? 'Runs apt to install ' + pkgs.join(', ') + ' from your OS\u2019s package servers (signed, made for this OS).' : '') +
-        (sd ? (pkgs.length ? ' ' : '') + 'Copies SD Imager (sdimager), which comes with Pi-Manager, to /usr/local/sbin.' : '') + ' Nothing else is changed.' +
+        (sd ? (pkgs.length ? ' ' : '') + 'Downloads SD Imager (sdimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') + ' Nothing else is changed.' +
         (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that on the Firewall page.' : '') }).then(function (ok) {
       if (ok) verStart('versions/install', { pkgs: pkgs, sdimager: !!sd }, 'Installing add-ons');
     });
@@ -2894,9 +2893,8 @@
     var sdi = d.sdimager || {}, sdt = sdTarget(sdi), sdRole = 'back up, restore, shrink and verify Pi cards (sdimager)';
     var sdNotes = sdi.latest ? verChangesBtn('sdimager', 'SD Imager') : null;
     var sdSt;
-    if (!sdi.installed) sdSt = status('', sdt ? 'Not installed (' + sdt.ver + (sdt.gh ? ' is on GitHub).' : ' comes with Pi-Manager).') : 'Not installed.', sdt && !busy ? verSdBtn('Install') : null);
-    else if (sdt && sdt.gh) sdSt = status('up', sdt.ver + ' is out', busy ? sdNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verSdInstall), sdNotes]));
-    else if (sdt) sdSt = status('up', sdt.ver + ' comes with this version', busy ? null : upBtn('Update', verSdInstall));
+    if (!sdi.installed) sdSt = status('', sdt ? 'Not installed (' + sdt.ver + ' is on GitHub).' : 'Not installed.', sdt && !busy ? verSdBtn('Install') : null);
+    else if (sdt) sdSt = status('up', sdt.ver + ' is out', busy ? sdNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verSdInstall), sdNotes]));
     else sdSt = status('ok', '\u2713 Up to date');
     if (sdi.latestErr) sdSt.appendChild(el('small', { cls: 'ver-note muted', text: sdi.latestErr }));   // its repo has no VERSION yet, or GitHub didn't answer
     row('SD Imager', sdRole, sdi.installed, sdSt);

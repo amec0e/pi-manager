@@ -1,4 +1,4 @@
-# Pi-Manager v2.22.9
+# Pi-Manager v2.23.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 
@@ -26,7 +26,8 @@ A password-protected web dashboard and file manager for a headless Raspberry Pi 
   wrote single `.img`/`.iso` files, is gone: a Raspberry Pi image goes on a card or USB drive with SD Imager's **Restore**.
 * **SD Imager** (new in 2.20.0, Drives → SD Imager): back up a Pi card in a USB reader to a small image of just
   the used space, restore an image to a card (and grow it to fill the card), shrink a full-size `.img`, and verify
-  images. It uses `sdimager`, which comes in the zip and is installed from the dashboard's Versions card.
+  images. It uses `sdimager`, from its own repository ([amec0e/SDImager](https://github.com/amec0e/SDImager)), which
+  Pi-Manager downloads, checks and installs for you from the dashboard's Versions card or the SD Imager page.
 * **Services** (its own tab, under Processes): every systemd service with its state (running, failed, stopped, ran and finished) and whether it starts
   at boot. One **Filter** button picks which of those you see. See its status and recent log lines; restart, stop or start it after unlocking admin.
 * **Notifications** (the top-bar button; it was called Activity before 2.22.0): every message (what worked, what
@@ -281,14 +282,15 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
   **(X available)** with an **Update** button (since 2.21.0; see "Updating from the Versions card"), and the full
   list adds **Changes** (see below). The check only reads that one public file.
 * **SD Imager** (since 2.22.5) is checked against the `VERSION` file on the main branch of its own repository,
-  [amec0e/SDImager](https://github.com/amec0e/SDImager), as well as the copy that comes with Pi-Manager. When GitHub
+  [amec0e/SDImager](https://github.com/amec0e/SDImager). Since 2.23.0 it no longer comes in Pi-Manager's zip: it's
+  only installed from there, so the first install needs the Pi to be online. When it isn't installed, or GitHub
   has a newer one, its line says **(X available)** / **X is out** with **Update** (or **Install**) and **Changes**.
-  Updating needs the admin password: the Pi asks GitHub for main's list of files (with their git checksums),
+  Installing or updating needs the admin password: the Pi asks GitHub for main's list of files (with their git checksums),
   downloads main as a zip, checks its `linux/sdimager` script and its top-level `VERSION` file against that list, and
   installs it only if the VERSION file, the script's own `VERSION=` line and the version you chose all agree. (Since
-  2.22.6 the script is taken from the repository's `linux/` folder; there's no copy at the top any more.) If the repository or its
-  VERSION file isn't there yet, the line says so and the copy that comes with Pi-Manager is used as before. The
-  copy in Pi-Manager never replaces a newer one you installed from GitHub.
+  2.22.6 the script is taken from the repository's `linux/` folder; there's no copy at the top any more.) If GitHub can't be
+  reached, or the repository or its VERSION file isn't there, the line says so and nothing is installed. A copy you
+  already have keeps working: an update only ever installs a newer version.
 * **Changes** (since 2.22.5) shows what's new in the page: the `CHANGELOG.md` on the repository's main branch
   (Pi-Manager's, or SD Imager's), the versions newer than yours or, if you're up to date, the newest few. It's read
   as a plain file through the Pi, so it doesn't count against GitHub's limit of 60 API questions an hour (before,
@@ -307,7 +309,7 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
 | Item | Where "latest" comes from | Update button |
 |---|---|---|
 | lighttpd, its TLS module, Python, OpenSSL, 7-Zip, curl, parted, fdisk, util-linux, e2fsprogs, dosfstools, exfatprogs, ntfs-3g, udisks2, ufw, miniupnpc, gdisk, zstd | **apt**, your OS's own signed package servers | only when apt has a newer version |
-| SD Imager (`sdimager`) | the `VERSION` file on the main branch of [amec0e/SDImager](https://github.com/amec0e/SDImager), and the copy in this zip | when either is newer than the one installed: from GitHub, `linux/sdimager` is checked against GitHub's git checksums first |
+| SD Imager (`sdimager`) | the `VERSION` file on the main branch of [amec0e/SDImager](https://github.com/amec0e/SDImager) | when it isn't installed, or GitHub has a newer one: `linux/sdimager` is checked against GitHub's git checksums first |
 | Ventoy | Ventoy's **official GitHub releases** (the same place setup downloads it from) | only when a newer release is out |
 | Pi-Manager | the `VERSION` file on the main branch of [amec0e/pi-manager](https://github.com/amec0e/pi-manager); only that public file is read, nothing about your Pi is sent | when main has a newer version: downloads that commit, checks every file against GitHub's git checksums and runs setup with your settings kept |
 
@@ -331,7 +333,7 @@ shows a push straight away, where the plain file can lag up to 5 minutes behind.
   when it isn't there: **ufw** (Network → Firewall), **miniupnpc** (the Router (UPnP) check),
   **SD Imager**, **gdisk** (GPT cards in SD Imager) and **zstd** (zstd-compressed SD Imager backups). Each has an
   **Install** button, and when more than one is missing **Install all** installs them in one go (admin unlock
-  needed; apt for the packages, and SD Imager is copied from the zip to `/usr/local/sbin/sdimager`). Installing
+  needed; apt for the packages, and SD Imager is downloaded from its GitHub repository, checked and installed to `/usr/local/sbin/sdimager`). Installing
   ufw doesn't turn the firewall on. Ventoy's button (**Set up…**) takes you to the Ventoy page, where it's downloaded
   and checked.
 
@@ -1000,9 +1002,11 @@ Ventoy has Linux tools for 64-bit ARM and for PCs only. On a Pi it needs the **6
 
 ### SD Imager (Drives → SD Imager, new in 2.20.0)
 
-SD Imager runs `sdimager` (1.1.2, included in the zip as `tools/sdimager`) on the Pi. **SD Imager** is one item in the side
+SD Imager runs `sdimager` on the Pi. It comes from its own repository, [amec0e/SDImager](https://github.com/amec0e/SDImager)
+(since 2.23.0 it isn't in Pi-Manager's zip; you can also run it by itself, without Pi-Manager or lighttpd, for recovery). **SD Imager** is one item in the side
 menu (like Partition Manager) with four tabs on its page: **Back up**, **Restore**, **Shrink** and **Verify**. The first time, the page (or the dashboard's Versions card) offers **Install SD
-Imager**, which copies it to `/usr/local/sbin/sdimager`. Every job needs admin unlock.
+Imager**, which downloads the newest version from GitHub, checks it against GitHub's checksums and installs it to
+`/usr/local/sbin/sdimager` (the Pi needs to be online for this). Every job needs admin unlock.
 
 * **Cards in a USB reader (or other plugged-in drives).** The drive the Pi starts from, and every other
   protected drive (see *What's protected* above), is not offered and is refused by the root helper. **Refresh**
@@ -1031,7 +1035,7 @@ Imager**, which copies it to `/usr/local/sbin/sdimager`. Every job needs admin u
 The job's steps, time and output show on the page and in **Notifications**, wherever you are. **Stop** works like
 Ctrl-C: SD Imager deletes the unfinished image and makes the card writable again (a stopped restore leaves the
 card half-written). sdimager is your own tool: the uninstaller only removes `/usr/local/sbin/sdimager` if it's
-still the unchanged copy installed from here.
+still the unchanged copy Pi-Manager installed (it keeps the copy's checksum in `conf/sdimager.sha256`).
 
 ## Permissions and owner (⋯ → Permissions and owner)
 

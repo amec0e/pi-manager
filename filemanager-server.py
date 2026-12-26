@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.22.9"
+VERSION = "2.23.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -4508,14 +4508,14 @@ def ventoy_run(j):
 
 
 # ----------------------------------------------------------------------------- SD Imager (sdimager)
-#  sdimager is a separate bash tool (shipped in tools/ and installed from the dashboard's Versions card to
-#  /usr/local/sbin). It backs up a Pi card from a USB reader to a small image of just the used space, writes an
+#  sdimager is a separate bash tool from its own repo (SDIMG_REPO), installed from GitHub from the dashboard's
+#  Versions card or the SD Imager page to /usr/local/sbin (since 2.23.0 it no longer comes in Pi-Manager's zip). It backs up a Pi card from a USB reader to a small image of just the used space, writes an
 #  image back (optionally growing it to fill the card), shrinks a full-size .img and verifies images. Here it
 #  always runs with --yes (the page asks first: typing the drive name for a restore). The drive the Pi starts from,
 #  and every protected drive, is refused before it starts, except a backup of a system drive with its one-change
 #  unlock: that one runs with --allow-mounted (a live copy of the running system).
 SDIMG_BIN = CFG.get("sdimager_bin") or "/usr/local/sbin/sdimager"
-SDIMG_BUNDLE = os.path.join(HERE, "tools", "sdimager")
+SDIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "sdimager.sha256")   # SHA-256 of the copy Pi-Manager installed (root-only; the uninstaller checks it)
 SDIMG_OPS = ("backup", "restore", "shrink", "verify")
 SDIMG_IMG_EXT = (".img", ".img.gz", ".img.xz", ".img.zst")
 
@@ -4537,16 +4537,13 @@ _sd_latest = {"t": 0, "v": None, "url": None, "err": None}
 
 
 def sdimg_info(remote=False, fresh=False):
-    """What's installed, what comes with Pi-Manager, and (remote) the newest on SDIMG_REPO's main branch.
-    remote: newer on GitHub than both of the others, so Install / Update takes it from there."""
+    """What's installed and (remote) the newest on SDIMG_REPO's main branch.
+    remote: there is one on GitHub to install, or newer than the installed one, so Install / Update takes it."""
     inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-    bund = sdimg_version(SDIMG_BUNDLE)
-    newer = bool(inst and bund and _vtuple(bund) > _vtuple(inst))
-    out = {"installed": inst, "bundled": bund, "newer": newer, "path": SDIMG_BIN, "repo": SDIMG_REPO, "repoPath": SDIMG_REPO_PATH}
+    out = {"installed": inst, "path": SDIMG_BIN, "repo": SDIMG_REPO, "repoPath": SDIMG_REPO_PATH}
     if remote:
         lv, url, err = gh_version(SDIMG_REPO, _sd_latest, fresh, "a new SD Imager")
-        best = max([_vtuple(x) for x in (inst, bund) if x] or [(0,)])
-        out.update(latest=lv, url=url, latestErr=err, remote=bool(lv and _vtuple(lv) > best))
+        out.update(latest=lv, url=url, latestErr=err, remote=bool(lv and (not inst or _vtuple(lv) > _vtuple(inst))))
     return out
 
 
@@ -4555,7 +4552,7 @@ def sdimg_github_run(j):
     question), and the SDIMG_REPO_PATH script and the top-level VERSION from main's zip, each checked against
     GitHub's git checksum for it. The script's own VERSION line, the VERSION file and the version you chose must
     all agree."""
-    v = j["version"]
+    v = j.get("sdVersion") or j["version"]
     curl = tool("curl")
     if not curl:
         raise Fail(501, "curl isn't installed on the Pi (sudo apt install curl).")
@@ -4602,26 +4599,16 @@ def sdimg_github_run(j):
         j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (SDIMG_REPO, sha[:12], name) + out[-2000:]
         if code != 0:
             raise Fail(500, "Couldn't install sdimager: %s" % (out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
+        try:                                             # so the uninstaller knows this copy is Pi-Manager's (and unchanged)
+            with open(SDIMG_MARK + ".tmp", "w") as fh:
+                fh.write(hashlib.sha256(open(got[name], "rb").read()).hexdigest() + "\n")
+            os.chmod(SDIMG_MARK + ".tmp", 0o600)
+            os.replace(SDIMG_MARK + ".tmp", SDIMG_MARK)
+        except OSError:
+            pass
         _ver_cache["t"] = 0
     finally:
         shutil_rmtree(work)
-
-
-def sdimg_install_run(j):
-    bund = sdimg_version(SDIMG_BUNDLE)
-    if not bund:
-        raise Fail(500, "The copy of sdimager that comes with Pi-Manager is missing. Run setup again.")
-    inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-    if inst and _vtuple(inst) > _vtuple(bund):          # a newer one from SD Imager's GitHub repo: never go back
-        if j.get("kind") == "install":
-            return
-        raise Fail(400, "SD Imager %s is installed, newer than the %s that comes with Pi-Manager, so it was kept." % (inst, bund))
-    j["phase"] = "Installing SD Imager (sdimager) to %s…" % SDIMG_BIN
-    code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", SDIMG_BUNDLE, SDIMG_BIN], timeout=60, ok=None)
-    j["log"] = (j.get("log") or "") + out[-2000:]
-    if code != 0:
-        raise Fail(500, "Couldn't install sdimager: %s" % (out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
-    _ver_cache["t"] = 0
 
 
 def sdimg_phase(line):
@@ -7200,7 +7187,7 @@ class H(BaseHTTPRequestHandler):
 
     # -- SD Imager
     def api_sdimg_info(self):
-        return self._json(200, sdimg_info())
+        return self._json(200, sdimg_info(True, self._q("fresh") == "1"))
 
     def api_sdimg_start(self, d):
         if not ADMIN:
@@ -7358,24 +7345,34 @@ class H(BaseHTTPRequestHandler):
         sd = bool(d.get("sdimager")) and not os.access(SDIMG_BIN, os.X_OK)
         if not pk and not sd:
             raise Fail(400, "Those are already installed.", noAdmin=True)
+        sv = None
+        if sd:                                           # SD Imager comes from its GitHub repo: the newest on main
+            sv = sdimg_info(True, True).get("latest")
+            if not sv:
+                raise Fail(502, "Couldn't find SD Imager on GitHub (%s), so nothing was installed. %s"
+                           % (SDIMG_REPO, _sd_latest.get("err") or "Is the Pi online?"), noAdmin=True)
 
         def run(j):
             if pk:
                 apt_install_run(j)
             if sd:
-                sdimg_install_run(j)
-        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []))
+                sdimg_github_run(j)
+        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []), sdVersion=sv)
 
     def api_versions_sdimager(self, d):
-        if d.get("source") == "github":                  # a newer one on SD Imager's own GitHub repo
-            v = str(d.get("version") or "")
-            if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
-                raise Fail(400, "Bad version.")
-            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-            if inst and _vtuple(v) <= _vtuple(inst):
-                raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
-            return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v)
-        return self._upd_start("sdimager", sdimg_install_run, pkgs=["sdimager"], version=sdimg_version(SDIMG_BUNDLE))
+        """Install or update SD Imager from its own GitHub repo: the version the page showed, or the newest."""
+        v = str(d.get("version") or "")
+        if not v:
+            v = sdimg_info(True, True).get("latest") or ""
+            if not v:
+                raise Fail(502, "Couldn't find SD Imager on GitHub (%s), so nothing was installed. %s"
+                           % (SDIMG_REPO, _sd_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+        if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
+            raise Fail(400, "Bad version.")
+        inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
+        if inst and _vtuple(v) <= _vtuple(inst):
+            raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
+        return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v)
 
     def api_versions_self(self, d):
         v = str(d.get("version") or "")

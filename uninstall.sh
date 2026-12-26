@@ -63,7 +63,7 @@ echo "  - lighttpd confs     $CONF_FILE and $GUARD_FILE"
 echo "  - sessions and log   $STATE_DIR"
 echo "  - setup backups      /var/backups/pi-manager"
 echo "  - Ventoy (if added)  /usr/local/lib/pi-manager"
-echo "  - SD Imager          /usr/local/sbin/sdimager (only if it is the unchanged copy installed from here)"
+echo "  - SD Imager          /usr/local/sbin/sdimager (only if it is the unchanged copy Pi-Manager installed)"
 echo "  - update downloads   /var/cache/pi-manager-update"
 echo "  - helper commands    $BIN_DIR/pi-manager-{uninstall,passwd}"
 echo "  - network tweak      /etc/sysctl.d/60-pi-manager-net.conf (if present)"
@@ -132,9 +132,13 @@ if id pifiles >/dev/null 2>&1 || getent group pifiles >/dev/null 2>&1; then
     fi
 fi
 # the app folder goes last; only now is its "never serve these files" guard switched off too
-# SD Imager: only removed if it is the copy the file manager installed (unchanged)
-if [ -f /usr/local/sbin/sdimager ] && [ -f "$APP_DIR/tools/sdimager" ] && cmp -s "$APP_DIR/tools/sdimager" /usr/local/sbin/sdimager; then
-    rm -f /usr/local/sbin/sdimager
+# SD Imager: only removed if it is the copy Pi-Manager installed, unchanged: its checksum is in conf/sdimager.sha256 (since
+# 2.23.0), or (older installs) it matches the copy that came in the zip
+if [ -f /usr/local/sbin/sdimager ]; then
+    if { [ -f "$APP_DIR/conf/sdimager.sha256" ] && [ "$(sha256sum /usr/local/sbin/sdimager | cut -d' ' -f1)" = "$(head -c 64 "$APP_DIR/conf/sdimager.sha256")" ]; } ||
+       { [ -f "$APP_DIR/tools/sdimager" ] && cmp -s "$APP_DIR/tools/sdimager" /usr/local/sbin/sdimager; }; then
+        rm -f /usr/local/sbin/sdimager
+    fi
 fi
 for d in /var/www/html/pi-manager "$PREV_APP_DIR"; do
     if [ -f "$d/filemanager-server.py" ]; then rm -rf -- "$d"; fi

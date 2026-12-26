@@ -729,14 +729,12 @@ if [ -d "$BACKUP_DIR/old-php-app" ]; then
     rm -rf -- "$APP_DIR"
     ok "removed the old PHP version from $APP_DIR (copy in $BACKUP_DIR)"
 fi
-install -d -o root -g root -m 0755 "$OPT_DIR" "$OPT_DIR/static" "$OPT_DIR/static/vendor" "$OPT_DIR/tools"
+install -d -o root -g root -m 0755 "$OPT_DIR" "$OPT_DIR/static" "$OPT_DIR/static/vendor"
 if [ ! "$HERE" -ef "$APP_DIR" ]; then             # (re-running the installed copy: files are already in place)
     install -o root -g root -m 0644 "$HERE/filemanager-server.py" "$OPT_DIR/filemanager-server.py"
     install -o root -g root -m 0644 "$HERE/static/index.html" "$HERE/static/app.js" "$HERE/static/app.css" "$OPT_DIR/static/"
     install -o root -g root -m 0644 "$HERE/static/vendor/xterm.js" "$HERE/static/vendor/xterm.css" \
         "$HERE/static/vendor/addon-fit.js" "$HERE/static/vendor/addon-webgl.js" "$HERE/static/vendor/LICENSE-xterm.txt" "$OPT_DIR/static/vendor/"
-    # SD Imager (sdimager) comes along; it's installed to /usr/local/sbin from the dashboard's Versions card
-    if [ -f "$HERE/tools/sdimager" ]; then install -o root -g root -m 0755 "$HERE/tools/sdimager" "$OPT_DIR/tools/sdimager"; fi
 fi
 echo "$VERSION" > "$OPT_DIR/VERSION"
 if [ -d "$PREV_STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
@@ -745,6 +743,16 @@ fi
 install -d -o "$SVC_USER" -g "$SVC_GROUP" -m 0700 "$STATE_DIR"
 chown -R "$SVC_USER:$SVC_GROUP" "$STATE_DIR"
 install -d -o root -g "$SVC_GROUP" -m 0750 "$ETC_DIR"
+# SD Imager no longer comes in the zip (since 2.23.0): it's installed from its own GitHub repo (Versions card or the
+# SD Imager page). A copy installed from an older zip keeps working. If it's still that unchanged copy, remember its
+# checksum so the uninstaller can still tell it's Pi-Manager's; then the old copy in the app folder goes.
+if [ -f "$OPT_DIR/tools/sdimager" ]; then
+    if [ -f /usr/local/sbin/sdimager ] && [ ! -f "$ETC_DIR/sdimager.sha256" ] && cmp -s "$OPT_DIR/tools/sdimager" /usr/local/sbin/sdimager; then
+        sha256sum /usr/local/sbin/sdimager | cut -d' ' -f1 > "$ETC_DIR/sdimager.sha256"
+    fi
+    rm -f "$OPT_DIR/tools/sdimager"
+fi
+rmdir "$OPT_DIR/tools" 2>/dev/null || true
 chgrp "$SVC_GROUP" "$ETC_DIR"; chmod 0750 "$ETC_DIR"
 if [ "$MIGRATE" = 1 ]; then                       # bring the settings and passwords over from /etc
     for f_ in config.json auth.json admin.json; do
@@ -826,7 +834,7 @@ fi
 find "$OPT_DIR" \( -path "$ETC_DIR" -o -path "$TLS_DIR" \) -prune -o -exec chown -h root:root {} +
 find "$OPT_DIR" \( -path "$ETC_DIR" -o -path "$TLS_DIR" \) -prune -o -type d -exec chmod 0755 {} +
 find "$OPT_DIR" \( -path "$ETC_DIR" -o -path "$TLS_DIR" \) -prune -o -type f -exec chmod 0644 {} +
-for f_ in "$OPT_DIR/setup.sh" "$OPT_DIR/tools/sdimager"; do [ -f "$f_" ] && chmod 0755 "$f_"; done
+[ -f "$OPT_DIR/setup.sh" ] && chmod 0755 "$OPT_DIR/setup.sh"
 chown root:"$SVC_GROUP" "$ETC_DIR"; chmod 0750 "$ETC_DIR"
 for f_ in "$ETC_DIR"/*; do
     [ -f "$f_" ] || continue
