@@ -55,7 +55,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.0"
+VERSION = "2.27.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -2967,6 +2967,79 @@ UPDATE_ZIP = str(CFG.get("update_zip") or "https://codeload.github.com").rstrip(
 SELF_DIR = CFG.get("self_update_dir") or "/var/cache/pi-manager-update"     # root's work folder for updating Pi-Manager itself
 
 
+# -- network trouble in plain words. A Pi on Wi-Fi now and then can't look a name up for a moment, so the questions
+#    and downloads below try again a couple of times when the network (not GitHub's answer) was the problem.
+NET_CHECK = "Check the Pi's internet connection and try again."
+CURL_NET_RC = (5, 6, 7, 35, 52, 56)      # curl: proxy or host not found, no connection, TLS start, empty reply, cut off
+
+
+def net_why(e):
+    """An exception from urllib -> (what went wrong in words, kind): kind "net" when the Pi couldn't reach the
+    server at all, "http" when the server answered with an error, "other" for anything else."""
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return "GitHub is turning away questions from this network for now (HTTP %d); try again in a while" % e.code, "http"
+        if e.code >= 500:
+            return "GitHub had a problem of its own (HTTP %d); try again in a while" % e.code, "http"
+        return "the server said HTTP %d" % e.code, "http"
+    r = getattr(e, "reason", e)
+    host = ""
+    if isinstance(r, socket.gaierror) or "name resolution" in str(r) or "not known" in str(r):
+        return "the Pi couldn't look up the server's address (its DNS didn't answer)", "net"
+    if isinstance(r, (socket.timeout, TimeoutError)) or "timed out" in str(r):
+        return "the server didn't answer in time", "net"
+    if isinstance(r, (ConnectionError, OSError)) and not isinstance(r, str):
+        if "CERTIFICATE" in str(r).upper():
+            return "the secure connection failed (is the Pi's clock right?)", "net"
+        return "the Pi couldn't connect%s (%s)" % (host, os_msg(r) if getattr(r, "errno", None) else str(r)[:80]), "net"
+    return str(e)[:120], "other"
+
+
+def curl_why(rc, msg):
+    """curl's exit code and message -> (what went wrong in words, kind), as net_why."""
+    m = re.search(r"returned error: (\d{3})", msg or "")
+    if rc == 22 and m:
+        code = int(m.group(1))
+        if code in (403, 429):
+            return "GitHub is turning away questions from this network for now (HTTP %d); try again in a while" % code, "http"
+        if code >= 500:
+            return "GitHub had a problem of its own (HTTP %d); try again in a while" % code, "http"
+        return "the server said HTTP %d" % code, "http"
+    h = re.search(r"resolve (?:proxy|host):?\s*(\S+)", msg or "")
+    if rc in (5, 6):
+        return "the Pi couldn't look up %s (its DNS didn't answer)" % (h.group(1) if h else "the server's address"), "net"
+    if rc == 7:
+        return "the Pi couldn't connect to the server", "net"
+    if rc == 28:
+        return "the server stopped answering (it timed out)", "net"
+    if rc == 18:
+        return "the connection closed before the whole file came", "net"
+    if rc in (35, 60):
+        return "the secure connection failed (is the Pi's clock right?)", "net"
+    if rc in (52, 56):
+        return "the connection was cut off", "net"
+    return (msg or "curl exit code %d" % rc)[-200:], "other"
+
+
+def net_open(rq, timeout=10, tries=3):
+    """urllib.request.urlopen, trying again (after 1 s, then 2 s) when the name couldn't be looked up or the
+    connection was refused: a moment's hiccup on the Pi's network. A timeout or an answer from the server isn't
+    tried again."""
+    import urllib.request
+    import urllib.error
+    for n in range(tries):
+        try:
+            return urllib.request.urlopen(rq, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as e:
+            r = e.reason
+            if n + 1 >= tries or isinstance(r, (socket.timeout, TimeoutError)) or "timed out" in str(r):
+                raise
+            time.sleep(n + 1)
+
+
 def _vtuple(v):
     try:
         return tuple(int(x) for x in str(v).split("."))
@@ -2982,11 +3055,12 @@ def gh_version(repo, cache, fresh=False, what="a new version"):
     says), and the raw file if the API doesn't answer. A repo or VERSION file that isn't there yet says so."""
     now = time.time()
     age = now - cache["t"]
-    if (age < 3600 and not fresh or age < 15 and cache.get("fresh")) and (cache["v"] or cache["err"]):
+    keep = 3600 if cache["v"] else 120          # a failed check is asked again after 2 minutes, not an hour
+    if (age < keep and not fresh or age < 15 and cache.get("fresh")) and (cache["v"] or cache["err"]):
         return cache["v"], cache["url"], cache["err"]
     import urllib.request
     import urllib.error
-    v, err, missing = None, None, 0
+    v, err, missing, kind = None, None, 0, None
     urls = [("%s/%s/main/VERSION" % (UPDATE_RAW, repo), {})]
     if fresh:
         urls.insert(0, ("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, repo), {"Accept": "application/vnd.github.raw"}))
@@ -2994,23 +3068,27 @@ def gh_version(repo, cache, fresh=False, what="a new version"):
         try:
             h = {"User-Agent": "pi-manager", "Cache-Control": "no-cache"}
             h.update(hdr)
-            with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=10) as r:
+            with net_open(urllib.request.Request(url, headers=h)) as r:
                 txt = r.read(256).decode("utf-8", "replace").strip()
             m = re.match(r"^v?(\d{1,3}\.\d{1,3}\.\d{1,3})$", txt)
             v = m.group(1) if m else None
-            err = None if v else "its VERSION file doesn't hold a version"
+            err, kind = (None, None) if v else ("its VERSION file doesn't hold a version", "other")
         except urllib.error.HTTPError as e:
             missing += e.code == 404
-            err = str(e)[:120]
+            err, kind = net_why(e)
         except Exception as e:  # noqa
-            err = str(e)[:120]
-        if v:
+            err, kind = net_why(e)
+        if v or kind == "net":                  # (the other address goes through the same network)
             break
     if not v and missing == len(urls):
         msg = "%s has no VERSION file on its main branch yet (or the repository isn't public yet)." % repo
+    elif v:
+        msg = None
+    elif kind == "net":
+        msg = "Couldn't reach GitHub to check for %s: %s. %s" % (what, err, NET_CHECK)
     else:
-        msg = None if v else ("Couldn't check GitHub for %s (%s)." % (what, err))
-    cache.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % repo, err=msg)
+        msg = "Couldn't check GitHub for %s: %s." % (what, err)
+    cache.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % repo, err=msg, net=kind == "net" and not v)
     return cache["v"], cache["url"], cache["err"]
 
 
@@ -3029,22 +3107,23 @@ def ventoy_latest():
     v, err = None, None
     try:
         rq = urllib.request.Request(VENTOY_SRC["latest_page"], headers={"User-Agent": "pi-manager"})
-        with urllib.request.urlopen(rq, timeout=10) as r:
+        with net_open(rq) as r:
             m = re.search(r"/tag/v?(\d+\.\d+\.\d+)$", r.geturl())
         v = m.group(1) if m else None
-        err = None if v else "GitHub didn't say"
+        err, kind = (None, None) if v else ("GitHub didn't say", "other")
     except Exception as e:  # noqa
-        err = str(e)[:120]
-    if not v:
+        err, kind = net_why(e)
+    if not v and kind != "net":
         try:
             rq = urllib.request.Request(VENTOY_SRC["latest_api"], headers={"User-Agent": "pi-manager", "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(rq, timeout=10) as r:
+            with net_open(rq) as r:
                 tag = json.loads(r.read(1 << 20) or b"{}").get("tag_name") or ""
             m = re.match(r"^v?(\d+\.\d+\.\d+)$", tag)
             v = m.group(1) if m else None
         except Exception as e:  # noqa
-            err = err or str(e)[:120]
-    _vt_latest.update(t=now, v=v, err=None if v else ("Couldn't reach GitHub to check Ventoy (%s)." % err))
+            err, kind = net_why(e)
+    _vt_latest.update(t=now if v else now - 3600 + 120, v=v,     # a failed check is asked again after 2 minutes
+                      err=None if v else ("Couldn't reach GitHub to check for a new Ventoy: %s.%s" % (err, " " + NET_CHECK if kind == "net" else "")))
     return _vt_latest["v"], _vt_latest["err"]
 
 
@@ -3065,12 +3144,13 @@ def gh_changes(repo, installed, fresh=False, only=None):
         txt, err = None, None
         try:
             rq = urllib.request.Request("%s/%s/main/CHANGELOG.md" % (UPDATE_RAW, repo), headers={"User-Agent": "pi-manager"})
-            with urllib.request.urlopen(rq, timeout=10) as r:
+            with net_open(rq) as r:
                 txt = r.read(1 << 20).decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            err = ("%s has no CHANGELOG.md on its main branch yet." % repo) if e.code == 404 else ("GitHub said: %s" % str(e)[:120])
+            err = ("%s has no CHANGELOG.md on its main branch yet." % repo) if e.code == 404 else ("Couldn't get the changelog: %s." % net_why(e)[0])
         except Exception as e:  # noqa
-            err = "Couldn't reach GitHub (%s)." % str(e)[:120]
+            why, kind = net_why(e)
+            err = "Couldn't reach GitHub for the changelog: %s.%s" % (why, " " + NET_CHECK if kind == "net" else "")
         items = []
         for part in re.split(r"(?m)^##\s+", txt or "")[1:]:
             head, _, body = part.partition("\n")
@@ -3442,12 +3522,26 @@ def apt_install_run(j, pkgs=None):
              "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Installing")
 
 
-def _curl_small(curl, url, dst, limit):
-    p = popen_root([curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", "120",
-                    "--max-filesize", str(limit), "-o", dst, url], extra_env=_proxy_env())
-    p.wait()
-    msg = p.stdout.read().decode("utf-8", "replace").strip()
-    return p.returncode == 0, msg[-200:]
+def _curl_small(curl, url, dst, limit, why=False):
+    """-> (ok, curl's message), or with why (ok, what went wrong in words, kind) as curl_why. Tried up to 3 times
+    when the network (a name that couldn't be looked up, a refused or cut connection) was the problem."""
+    for n in range(3):
+        p = popen_root([curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", "120",
+                        "--max-filesize", str(limit), "-o", dst, url], extra_env=_proxy_env())
+        p.wait()
+        msg = p.stdout.read().decode("utf-8", "replace").strip()[-200:]
+        if p.returncode not in CURL_NET_RC or n == 2:
+            break
+        time.sleep(2 * (n + 1))
+    if why:
+        return (True, "", None) if p.returncode == 0 else (False,) + curl_why(p.returncode, msg)
+    return p.returncode == 0, (curl_why(p.returncode, msg)[0] if p.returncode else msg)
+
+
+def _jlog(j, line):
+    """Add a line to an update job's output (the commands it runs and what they found), shown under its row in
+    Notifications while it runs."""
+    j["log"] = ((j.get("log") or "") + line.rstrip() + "\n")[-6000:]
 
 
 def _dl_progress(j, dst, hdr):
@@ -3465,7 +3559,10 @@ def _dl_progress(j, dst, hdr):
         last = blocks[-1] if blocks else ""
         st = re.match(r"HTTP/\S+\s+(\d{3})", last)
         cl = re.findall(r"(?mi)^content-length:\s*(\d+)\s*$", last)
-        if st and st.group(1).startswith("2") and cl and int(cl[-1]) > 0:
+        cr = re.findall(r"(?mi)^content-range:\s*bytes\s+\d+-\d+/(\d+)\s*$", last)
+        if st and st.group(1) == "206" and cr and int(cr[-1]) > 0:      # going on from the middle: the whole size
+            total = int(cr[-1])
+        elif st and st.group(1).startswith("2") and cl and int(cl[-1]) > 0:
             total = int(cl[-1])
     except OSError:
         pass
@@ -3474,30 +3571,52 @@ def _dl_progress(j, dst, hdr):
 
 
 def _curl_watch(j, curl, url, dst, limit, max_time=900):
-    """_curl_small for the bigger downloads, with the job's done/total/pct kept up to date while it runs."""
+    """_curl_small for the bigger downloads, with the job's done/total/pct kept up to date while it runs. When the
+    network fails (after 2 s, then 4 s) it tries again, going on from where the download stopped if the server
+    allows that (it starts again from nothing if not). Every caller checks the file's checksum afterwards."""
     hdr = dst + ".hdr"
-    for f in (dst, hdr):
+    resume, tries = False, 0
+    while True:
+        tries += 1
+        for f in ((hdr,) if resume else (dst, hdr)):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        p = popen_root([curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", str(max_time),
+                        "--max-filesize", str(limit)] + (["-C", "-"] if resume else []) + ["-D", hdr, "-o", dst, url],
+                       extra_env=_proxy_env())
         try:
-            os.unlink(f)
-        except OSError:
-            pass
-    p = popen_root([curl, "-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", str(max_time),
-                    "--max-filesize", str(limit), "-D", hdr, "-o", dst, url], extra_env=_proxy_env())
-    try:
-        j["done"], j["total"], j["pct"] = 0, None, None
-        while p.poll() is None:
-            time.sleep(0.4)
+            j["done"], j["total"], j["pct"] = 0, None, None
+            while p.poll() is None:
+                time.sleep(0.4)
+                _dl_progress(j, dst, hdr)
             _dl_progress(j, dst, hdr)
-        _dl_progress(j, dst, hdr)
-        msg = p.stdout.read().decode("utf-8", "replace").strip()
-    finally:
-        if p.poll() is None:
-            p.kill()
+            msg = p.stdout.read().decode("utf-8", "replace").strip()[-200:]
+        finally:
+            if p.poll() is None:
+                p.kill()
+            try:
+                os.unlink(hdr)
+            except OSError:
+                pass
+        rc = p.returncode
+        if rc == 0 or tries >= 4:
+            break
+        if rc == 33 and resume:              # the server can't go on from the middle: from the start, once
+            resume = False
+            _jlog(j, "  the server can't go on from the middle; starting the download again")
+            continue
+        if rc not in CURL_NET_RC + (18,):    # (18: the connection closed before the whole file came)
+            break
         try:
-            os.unlink(hdr)
+            resume = os.path.getsize(dst) > 0
         except OSError:
-            pass
-    return p.returncode == 0, msg[-200:]
+            resume = False
+        _jlog(j, "  %s; trying again in %d s%s" % (curl_why(rc, msg)[0], 2 * tries,
+                                                    " from where it stopped (%s)" % _hsize(os.path.getsize(dst)) if resume else ""))
+        time.sleep(2 * tries)
+    return rc == 0, (curl_why(rc, msg)[0] if rc else msg)
 
 
 def self_update_status():
@@ -3579,10 +3698,12 @@ def _git_blob_sha(path):
 
 
 def _get_json(curl, url, dst, what):
-    ok, msg = _curl_small(curl, url, dst, 8 << 20)
+    ok, why, kind = _curl_small(curl, url, dst, 8 << 20, why=True)
     if not ok:
-        raise Fail(502, "Couldn't get %s from GitHub%s. (Is the Pi online? GitHub also allows only 60 of these "
-                        "questions an hour per address; try again later.)" % (what, (" (" + msg + ")") if msg else ""))
+        if kind == "net":
+            raise Fail(502, "Couldn't reach GitHub for %s: %s. %s" % (what, why, NET_CHECK))
+        raise Fail(502, "Couldn't get %s from GitHub: %s. (GitHub allows only 60 of these questions an hour per "
+                        "address; try again later.)" % (what, why))
     try:
         with open(dst, encoding="utf-8") as fh:
             return json.load(fh)
@@ -3616,7 +3737,10 @@ def self_update_run(j):
     # One question to GitHub's API (it answers only 60 an hour per address): main's list of files with their checksums.
     # The zip of main comes from codeload, which isn't counted. If main moves on in between, the checksums don't match
     # and nothing is used.
-    t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, UPDATE_REPO), os.path.join(SELF_DIR, ".part-tree"), "its list of files")
+    u = "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, UPDATE_REPO)
+    _jlog(j, "Updating Pi-Manager %s to %s from %s" % (VERSION, v, UPDATE_REPO))
+    _jlog(j, "$ curl -fsSL %s" % u)
+    t = _get_json(curl, u, os.path.join(SELF_DIR, ".part-tree"), "its list of files")
     sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
     if not re.match(r"^[0-9a-f]{40}$", sha) or t.get("truncated") or not isinstance(t.get("tree"), list):
         raise Fail(502, "GitHub's list of files for this version is incomplete, so nothing was downloaded.")
@@ -3630,10 +3754,14 @@ def self_update_run(j):
             raise Fail(502, "This version holds something other than plain files (%s), so it wasn't used." % pth[:100])
         want[pth] = (bsha, mode == "100755")
     part = os.path.join(SELF_DIR, ".part-zip")
+    _jlog(j, "  main is at tree %s, %d files" % (sha[:12], len(want)))
     _upd_step(j, "download", "Downloading Pi-Manager %s\u2026" % v)
-    ok, msg = _curl_watch(j, curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, UPDATE_REPO), part, 200 << 20)
+    u = "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, UPDATE_REPO)
+    _jlog(j, "$ curl -fsSL -o main.zip %s" % u)
+    ok, msg = _curl_watch(j, curl, u, part, 200 << 20)
     if not ok:
-        raise Fail(502, "Couldn't download Pi-Manager %s%s. (Is the Pi online?)" % (v, (" (" + msg + ")") if msg else ""))
+        raise Fail(502, "Couldn't download Pi-Manager %s: %s. %s" % (v, msg or "it failed", NET_CHECK))
+    _jlog(j, "  %s downloaded" % _hsize(os.path.getsize(part)))
     if os.stat(part).st_uid != 0:
         raise Fail(502, "The download isn't owned by root, so it wasn't used.")
     _upd_step(j, "verify", "Unpacking and checking every file against GitHub's checksums\u2026")
@@ -3664,6 +3792,7 @@ def self_update_run(j):
         raise Fail(502, "The download isn't laid out like Pi-Manager, so it wasn't used.")
     if ver != v:
         raise Fail(409, "GitHub has moved on to %s since the check. Check again, then update." % (ver or "something else"), noAdmin=True)
+    _jlog(j, "  all %d files match GitHub's checksums, and VERSION says %s" % (len(got), v))
     runner = os.path.join(SELF_DIR, "run-update.sh")
     with open(runner, "w") as fh:
         fh.write(SELF_RUNNER)
@@ -3679,6 +3808,7 @@ def self_update_run(j):
         pass
     _self_status(version=v, state="running", started=time.time(), was=VERSION, tree=sha)
     _upd_step(j, "install", "Running Pi-Manager %s's setup (your settings are kept)\u2026" % v)
+    _jlog(j, "$ sudo ./setup.sh --keep-settings")
     argv = ["/bin/bash", runner, top, v, SELF_DIR]
     if _systemd():                                      # its own unit: outside this helper's limits, and it outlives our restart
         subprocess.run([tool("systemd-run"), "--quiet", "--collect", "--unit=pi-manager-update-%d" % int(time.time()),
@@ -3696,12 +3826,12 @@ def _self_follow(j, v):
     """Show the new setup's steps (its "==> ..." lines in update.log) until it restarts Pi-Manager, which ends this
     process: the page then shows the restart. If setup stops before that, its result (status.json) ends the job."""
     logf = os.path.join(SELF_DIR, "update.log")
-    t0, seen = time.time(), ""
+    t0, seen, pre = time.time(), "", j.get("log") or ""     # (the steps before setup stay at the top)
     while time.time() - t0 < 1800:
         time.sleep(1)
         st = self_update_status() or {}
         if st.get("version") == v and st.get("state") in ("done", "error"):
-            j["log"] = str(st.get("log") or "")[-6000:]
+            j["log"] = (pre + str(st.get("log") or ""))[-6000:]
             if st["state"] == "error":
                 raise Fail(500, "Pi-Manager %s's setup stopped with code %s, so the version you had keeps running with its "
                                 "settings. Details: sudo cat %s" % (v, st.get("rc"), logf))
@@ -3716,7 +3846,7 @@ def _self_follow(j, v):
         if steps and steps[-1] != seen:
             seen = steps[-1]
             j["phase"] = "Running the new setup: %s" % seen.strip()[:120]
-        j["log"] = txt[-6000:]
+        j["log"] = (pre + txt)[-6000:]
     _upd_step(j, "restart", "The new setup is still running\u2026")
 
 
@@ -3734,8 +3864,10 @@ def ventoy_update_run(j):
     sums = []
     j["items"] = ["ventoy"]
     _upd_step(j, "check", "Getting Ventoy %s's published checksums\u2026" % v, item="ventoy")
+    _jlog(j, "Updating Ventoy to %s" % v)
     for url in VENTOY_SRC["sums"]:
         part = os.path.join(VENTOY_HOME, ".sums.part")
+        _jlog(j, "$ curl -fsSL %s" % url.format(v=v))
         ok, msg = _curl_small(curl, url.format(v=v), part, 65536)
         got = None
         if ok:
@@ -3753,6 +3885,7 @@ def ventoy_update_run(j):
         host = urllib.parse.urlsplit(url).hostname
         if not got:
             raise Fail(502, "Couldn't get Ventoy %s's checksum from %s%s, so it wasn't downloaded. Try again later." % (v, host, (" (" + msg + ")") if msg else ""))
+        _jlog(j, "  %s: SHA-256 %s" % (host, got))
         sums.append(got)
     if len(set(sums)) != 1:
         raise Fail(502, "GitHub and SourceForge publish different checksums for Ventoy %s, so it wasn't used." % v)
@@ -3765,12 +3898,15 @@ def ventoy_update_run(j):
             except OSError:
                 pass
             _upd_step(j, "download", "Downloading Ventoy %s from %s\u2026" % (v, urllib.parse.urlsplit(url).hostname))
+            _jlog(j, "$ curl -fsSL -o %s %s" % (want, url.format(v=v)))
             ok, msg = _curl_watch(j, curl, url.format(v=v), part, 200 << 20)
             if ok:
+                _jlog(j, "  %s downloaded" % _hsize(os.path.getsize(part)))
                 break
+            _jlog(j, "  " + (msg or "failed"))
             errs.append("%s: %s" % (urllib.parse.urlsplit(url).hostname, msg or "failed"))
         else:
-            raise Fail(502, "Couldn't download Ventoy %s. %s (Is the Pi online?)" % (v, " / ".join(errs)))
+            raise Fail(502, "Couldn't download Ventoy %s. %s. %s" % (v, " / ".join(errs), NET_CHECK))
         _upd_step(j, "verify", "Checking Ventoy %s's SHA-256 checksum\u2026" % v, pct=0)
         h = hashlib.sha256()
         with open(part, "rb") as fh:
@@ -3783,7 +3919,9 @@ def ventoy_update_run(j):
                 j["pct"] = min(100, int(100 * n / size))
         if not hmac.compare_digest(h.hexdigest(), sums[0]):
             raise Fail(502, "The Ventoy %s download doesn't match its published SHA-256 checksum, so it wasn't used." % v)
+        _jlog(j, "  the download matches the published SHA-256")
         _upd_step(j, "install", "Unpacking Ventoy %s\u2026" % v)
+        _jlog(j, "$ tar -xzf %s -C %s" % (want, VENTOY_HOME))
         _ventoy_extract(part, v)
     finally:
         try:
@@ -4086,6 +4224,27 @@ def swap_devs():
     return out
 
 
+def _tag_all(tag, val):
+    """Every partition whose PARTUUID or UUID (tag: "partuuid" / "uuid") is val. A copy of a Pi's card (on a USB
+    drive, say) has the same ones as the card, and /dev/disk/by-partuuid then names only one of them: whichever
+    udev saw last, often the copy."""
+    val, out = str(val).lower(), []
+
+    def walk(ds):
+        for d in ds:
+            if str(d.get(tag) or "").lower() == val:
+                out.append(d.get("kname") or d.get("name"))
+            walk(d.get("children") or [])
+    try:
+        walk(_lsblk())
+    except (Fail, OSError, subprocess.SubprocessError):
+        pass
+    if not out:
+        kn = _by_tag(tag, val)
+        out = [kn] if kn else []
+    return out
+
+
 def protected_disks():
     """{disk name: reason}. Never changed: the boot drive and anything the running system uses."""
     prot = {}
@@ -4095,20 +4254,27 @@ def protected_disks():
         for d in parent_disks(kn):
             prot.setdefault(d, why)
     ms = mounts()
-    for kn, mp, fst, src in ms:
-        if mp in ("/", "/boot", "/boot/firmware", "/boot/efi"):
+    mounted = {kn for kn, mp, fst, src in ms if kn}
+    for kn, mp, fst, src in ms:          # (a drive with only /boot/firmware on it is "used by the system", below)
+        if mp == "/":
             mark(kn, "the Pi starts from this drive")
-    for tok in _sys("/proc/cmdline").split():
+    # The kernel's root= only when / isn't on a drive that can be seen (an overlay, say): what's really mounted is
+    # what counts. A root= that names several partitions (the card and a copy of it) means the mounted one.
+    root_seen = any(kn and mp == "/" for kn, mp, fst, src in ms)
+    for tok in ([] if root_seen else _sys("/proc/cmdline").split()):
         if tok.startswith("root="):
             v = tok[5:]
-            kn = ""
+            kns = []
             if v.startswith("PARTUUID="):
-                kn = _by_tag("partuuid", v[9:].lower())
+                kns = _tag_all("partuuid", v[9:])
             elif v.startswith("UUID="):
-                kn = _by_tag("uuid", v[5:])
+                kns = _tag_all("uuid", v[5:])
             elif v.startswith("/dev/"):
-                kn = os.path.basename(os.path.realpath(v))
-            mark(kn, "the Pi starts from this drive")
+                kns = [os.path.basename(os.path.realpath(v))]
+            if len(kns) > 1:
+                kns = [k for k in kns if k in mounted] or kns
+            for kn in kns:
+                mark(kn, "the Pi starts from this drive")
     for kn, mp, fst, src in ms:
         if kn and not mp.startswith(USER_AREAS):
             mark(kn, "the system uses it (mounted at %s)" % mp)
@@ -4412,6 +4578,18 @@ def disks():
         disk["free"] = free
         out.append(disk)
     out.sort(key=lambda x: ({"sd": 0, "nvme": 1, "usb": 2, "sata": 3}.get(x["kind"], 5), x["name"]))
+    # A drive that's a copy of the one the Pi starts from (the same partition IDs): worth knowing, since with both
+    # plugged in when the Pi starts, it may start from the copy, or mix the two.
+    boot = [d for d in out if d["protect"] and "starts from" in d["protect"]]
+    for d in out:
+        if d in boot:
+            continue
+        ids = {str(p.get("partuuid") or "").lower() for p in d["parts"]} - {""}
+        for b in boot:
+            bids = {str(p.get("partuuid") or "").lower() for p in b["parts"]} - {""}
+            if (d.get("ptuuid") and d.get("ptuuid") == b.get("ptuuid")) or ids & bids:
+                d["copyOf"] = b["name"]
+                break
     return out
 
 
@@ -4991,6 +5169,14 @@ def tool_info(key, remote=False, fresh=False):
     return out
 
 
+def gh_missing(name, repo, cache):
+    """The error when the newest version of a tool couldn't be found out just before installing it."""
+    if cache.get("net"):
+        return Fail(502, "%s wasn't installed. %s" % (name, cache.get("err") or "Couldn't reach GitHub. " + NET_CHECK), noAdmin=True)
+    return Fail(502, "Couldn't find %s on GitHub (%s), so nothing was installed. %s" % (name, repo, cache.get("err") or NET_CHECK),
+                noAdmin=True)
+
+
 def sdimg_info(remote=False, fresh=False):
     return tool_info("sdimager", remote, fresh)
 
@@ -5015,10 +5201,14 @@ def tool_github_run(j, key, v):
         j.setdefault("items", [key])
         _upd_step(j, "check", "Asking GitHub for %s %s\u2026" % (N, v), item=key)
         # one API question (main's list of files and their checksums); the files come in the zip of main from codeload
-        t = _get_json(curl, "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, repo), os.path.join(work, "tree"), N + "'s list of files")
+        u = "%s/repos/%s/git/trees/main?recursive=1" % (UPDATE_API, repo)
+        _jlog(j, "%s %s: %s from %s" % ("Updating" if tool_installed(key) else "Installing", N, v, repo))
+        _jlog(j, "$ curl -fsSL %s" % u)
+        t = _get_json(curl, u, os.path.join(work, "tree"), N + "'s list of files")
         sha = str(t.get("sha") or "") if isinstance(t, dict) else ""
         if not re.match(r"^[0-9a-f]{40}$", sha):
             raise Fail(502, "GitHub didn't send %s's list of files. Try again later." % N)
+        _jlog(j, "  main is at tree %s, %d files" % (sha[:12], len(t.get("tree") or [])))
         tree = {str(e.get("path")): e for e in (t.get("tree") or []) if isinstance(e, dict)}
         name = T["path"]
         if tree.get(name, {}).get("type") != "blob" or tree.get("VERSION", {}).get("type") != "blob":
@@ -5026,9 +5216,12 @@ def tool_github_run(j, key, v):
                        % (repo, name, " (GitHub's list of its files was cut short)" if t.get("truncated") else ""))
         part = os.path.join(work, "main.zip")
         _upd_step(j, "download", "Downloading %s %s\u2026" % (N, v))
-        ok, msg = _curl_watch(j, curl, "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, repo), part, 64 << 20)
+        u = "%s/%s/zip/refs/heads/main" % (UPDATE_ZIP, repo)
+        _jlog(j, "$ curl -fsSL -o main.zip %s" % u)
+        ok, msg = _curl_watch(j, curl, u, part, 64 << 20)
         if not ok:
-            raise Fail(502, "Couldn't download %s %s%s. (Is the Pi online?)" % (N, v, (" (" + msg + ")") if msg else ""))
+            raise Fail(502, "Couldn't download %s %s: %s. %s" % (N, v, msg or "it failed", NET_CHECK))
+        _jlog(j, "  %s downloaded" % _hsize(os.path.getsize(part)))
         if os.stat(part).st_uid != 0:
             raise Fail(502, "The download isn't owned by root, so it wasn't used.")
         _upd_step(j, "verify", "Checking %s %s against GitHub's checksums\u2026" % (N, v))
@@ -5041,6 +5234,7 @@ def tool_github_run(j, key, v):
             if not os.path.isfile(dst) or os.path.islink(dst) or not hmac.compare_digest(_git_blob_sha(dst), want):
                 raise Fail(502, "%s's %s doesn't match GitHub's checksum for it, so nothing was installed. "
                                 "If a new version was published just now, check again in a minute." % (N, n))
+            _jlog(j, "  %s matches GitHub's checksum (%s)" % (n, want[:12]))
             got[n] = dst
         fv = open(got["VERSION"], encoding="utf-8", errors="replace").read().strip().lstrip("v")
         sv = tool_version(got[name])
@@ -5048,9 +5242,14 @@ def tool_github_run(j, key, v):
             raise Fail(409, "%s on GitHub is now %s, not %s. Check again, then update." % (N, fv or "?", v))
         if sv != v:
             raise Fail(502, "%s's VERSION file on GitHub says %s, but its script says %s, so it wasn't installed." % (N, fv, sv or "nothing"))
+        _jlog(j, "  the VERSION file and the script both say %s" % v)
         _upd_step(j, "install", "Installing %s %s to %s\u2026" % (N, v, T["bin"]))
+        _jlog(j, "$ install -o root -g root -m 0755 %s %s" % (name.split("/")[-1], T["bin"]))
         code, out = run_root(["install", "-o", "root", "-g", "root", "-m", "0755", got[name], T["bin"]], timeout=60, ok=None)
-        j["log"] = (j.get("log") or "") + "From %s, main (tree %s): %s and VERSION checked against GitHub's checksums.\n" % (repo, sha[:12], name) + out[-2000:]
+        if out.strip():
+            _jlog(j, out.strip()[-2000:])
+        if code == 0:
+            _jlog(j, "  %s %s is installed" % (N, v))
         if code != 0:
             raise Fail(500, "Couldn't install %s: %s" % (T["cmd"], out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % code))
         try:                                             # so the uninstaller knows this copy is Pi-Manager's (and unchanged)
@@ -8505,13 +8704,11 @@ class H(BaseHTTPRequestHandler):
         if sd:                                           # SD Imager comes from its GitHub repo: the newest on main
             sv = sdimg_info(True, True).get("latest")
             if not sv:
-                raise Fail(502, "Couldn't find SD Imager on GitHub (%s), so nothing was installed. %s"
-                           % (SDIMG_REPO, _sd_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+                raise gh_missing("SD Imager", SDIMG_REPO, _sd_latest)
         if iso:                                          # and so does ISOImager
             iv = isoimg_info(True, True).get("latest")
             if not iv:
-                raise Fail(502, "Couldn't find ISOImager on GitHub (%s), so nothing was installed. %s"
-                           % (ISOIMG_REPO, _iso_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+                raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
 
         def run(j):
             if pk:
@@ -8529,8 +8726,7 @@ class H(BaseHTTPRequestHandler):
         if not v:
             v = sdimg_info(True, True).get("latest") or ""
             if not v:
-                raise Fail(502, "Couldn't find SD Imager on GitHub (%s), so nothing was installed. %s"
-                           % (SDIMG_REPO, _sd_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+                raise gh_missing("SD Imager", SDIMG_REPO, _sd_latest)
         if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
             raise Fail(400, "Bad version.")
         inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
@@ -8544,8 +8740,7 @@ class H(BaseHTTPRequestHandler):
         if not v:
             v = isoimg_info(True, True).get("latest") or ""
             if not v:
-                raise Fail(502, "Couldn't find ISOImager on GitHub (%s), so nothing was installed. %s"
-                           % (ISOIMG_REPO, _iso_latest.get("err") or "Is the Pi online?"), noAdmin=True)
+                raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
         if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
             raise Fail(400, "Bad version.")
         inst = tool_installed("isoimager")

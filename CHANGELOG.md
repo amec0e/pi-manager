@@ -4,6 +4,31 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.27.1 (a copy of the Pi's card is no longer taken for the Pi's own drive, and network hiccups are retried)
+
+- Fixed: a drive holding a copy of the Pi's system (an SD card in a USB reader, say) could be shown everywhere as the
+  drive the Pi starts from: "(system drive)" in Partition Manager, and locked or left out in SD Imager, ISOImager,
+  Ventoy and Storage. A copy has the same partition IDs as the card, and the kernel's root= setting was matched
+  by those IDs. Now what the running system has actually mounted decides (root= is only used when / isn't on a
+  drive that can be seen), so only the real one is the system drive. A drive that's a copy of it gets a plain note
+  instead: it has the same partition IDs as the drive the Pi starts from, so unplug it before the Pi restarts. A
+  drive that only holds the mounted /boot/firmware now says the system uses it, not that the Pi starts from it.
+- A moment's network trouble on the Pi no longer ends an update or install straight away: checking GitHub for a new
+  version, and every download, tries again a couple of times when a name can't be looked up or the connection
+  fails. A download that's cut off goes on from where it stopped (or starts again if the server can't do that),
+  keeps its percentage right, and is still checked against its checksums.
+- Network errors say what happened in plain words ("the Pi couldn't look up the server's address (its DNS didn't
+  answer)", "the connection was cut off", "GitHub is turning away questions from this network for now") and that
+  the Pi couldn't reach GitHub, instead of saying SD Imager or ISOImager couldn't be found. A failed check is asked
+  again after 2 minutes instead of being kept for an hour.
+- A message that comes again in Notifications shows once, moved to the top, with how many times it came.
+- SD Imager and ISOImager show the commands they run while they install or update in Notifications (**Show the
+  output**), like apt: the request to GitHub, the download and its size, each checksum, and the install. Updating
+  Pi-Manager and Ventoy shows them too, before setup's own output.
+- The SD Imager and ISOImager pages have a card at the top like Ventoy's: the version that's ready (and that it's
+  the newest, or that a newer one is available, with **Update to x.y.z**), or that it isn't installed yet, with
+  **Install**. When GitHub can't be reached, it says so there.
+
 ## 2.27.0 (updates show each step as it happens, and how much space add-ons take)
 
 - Every update and install from the Versions card (Pi-Manager, Ventoy, SD Imager, ISOImager and apt packages, one

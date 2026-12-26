@@ -416,6 +416,7 @@
       <div class="card pm-card">
         <label class="field pm-pick"><span>Drive</span><select id="ptDisk"></select></label>
         <div class="pm-sys" id="ptSys" hidden><span id="ptSysTxt"></span></div>
+        <p class="disk-why" id="ptCopy" hidden></p>
         <div id="ptInfo" class="pm-info muted"></div>
         <div id="ptBar" class="pbar big" role="listbox" aria-label="Partitions"></div>
         <div id="ptLegend" class="pm-legend"></div>
@@ -437,7 +438,7 @@
       </div>
       <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/shrink" id="sdTabShrink">Shrink</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
       <div class="card sd-inst" id="sdInst" hidden>
-        <div><b id="sdInstTitle">SD Imager isn’t installed yet.</b> <span class="tip" id="sdInstTxt" data-title="SD Imager">Installing downloads it from its GitHub repository and checks it first.</span></div>
+        <div><span id="sdInstTitle"><b>SD Imager isn’t installed yet.</b></span> <span class="tip" id="sdInstTxt" data-title="SD Imager">Installing downloads it from its GitHub repository and checks it first.</span><small class="sd-inst-note muted" id="sdInstNote" hidden></small></div>
         <button type="button" class="btn primary" id="sdInstBtn">Install SD Imager</button>
       </div>
       <div class="iw-grid" id="sdBackup" hidden>
@@ -539,7 +540,7 @@
       </div>
       <nav class="net-tabs" id="isoTabs" aria-label="ISOImager"><a href="#isoimager/write" id="isoTabWrite">Write</a><a href="#isoimager/verify" id="isoTabVerify">Verify</a><a href="#isoimager/create" id="isoTabCreate">Create</a><a href="#isoimager/backup" id="isoTabBackup">Back up</a></nav>
       <div class="card sd-inst" id="isoInst" hidden>
-        <div><b id="isoInstTitle">ISOImager isn’t installed yet.</b> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks it first.</span></div>
+        <div><span id="isoInstTitle"><b>ISOImager isn’t installed yet.</b></span> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks it first.</span><small class="sd-inst-note muted" id="isoInstNote" hidden></small></div>
         <button type="button" class="btn primary" id="isoInstBtn">Install ISOImager</button>
       </div>
       <div class="iw-grid" id="isoWrite" hidden>

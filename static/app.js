@@ -1296,6 +1296,7 @@
       head.appendChild(acts);
       card.appendChild(head);
       if (k.protect) card.appendChild(el('p', { cls: 'disk-why', text: 'Can\u2019t be changed here: ' + k.protect + '.' }));
+      if (k.copyOf) card.appendChild(el('p', { cls: 'disk-why', text: copyNote(k) }));
       card.appendChild(diskFree(k));
       card.appendChild(diskBar(k, false));
       var tb = el('table', { cls: 'ptable2' }), body = el('tbody');
@@ -1472,6 +1473,11 @@
     return v;
   }
   function pmNextN(v) { var n = 1; while (v.parts.some(function (p) { return p.partn === n; })) n++; return n; }
+  function copyNote(k) {                             // a copy of the drive the Pi starts from: just so it's known
+    var b = diskByName(k.copyOf), nm = b ? (b.kind === 'sd' ? 'the SD card' : b.model) + ' (' + b.path + ')' : k.copyOf;
+    return 'This drive has the same partition IDs as ' + nm + ', the drive the Pi starts from (one is a copy of the other). ' +
+      'If both are plugged in when the Pi starts, it may start from this one: unplug it first.';
+  }
   function pmLocked(k) { return !!(k && k.protect && !k.sysEdit); }
   function pmAdd(k, o) {
     (DV.qs[k.name] = DV.qs[k.name] || []).push(o);
@@ -1498,6 +1504,7 @@
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
     var v = pmSim(k), locked = pmLocked(k);
     $('ptSys').hidden = !k.protect;
+    $('ptCopy').hidden = !k.copyOf; $('ptCopy').textContent = k.copyOf ? copyNote(k) : '';
     if (k.protect) {
       $('ptSysTxt').textContent = 'This is a system drive (' + k.protect + '). You can line up changes to the partitions the running system isn\u2019t using; ' +
         'Apply asks for the admin password, for those changes only. Partitions it uses (marked In use) always stay locked.';
@@ -1723,38 +1730,51 @@
     ['backup', 'restore', 'shrink', 'verify'].forEach(function (x) { $('sdTab' + x[0].toUpperCase() + x.slice(1)).classList.toggle('active', x === op); });
     sdCheck();
   }
+  // The card at the top of the SD Imager and ISOImager pages, like Ventoy's "Ventoy on this Pi": the version that's
+  // ready, or that it isn't installed yet, and Install / Update when GitHub has one to install.
+  function toolCard(p, name, i) {
+    var card = $(p + 'Inst'), t = $(p + 'InstTitle'), btn = $(p + 'InstBtn'), busy = btn.dataset.busy === '1';
+    card.hidden = false;
+    card.classList.toggle('ready', !!i.installed && !i.remote);
+    t.textContent = '';
+    if (i.installed) {
+      t.appendChild(el('b', { cls: 'ok', text: name + ' ' + i.installed + ' is ready.' }));
+      t.appendChild(document.createTextNode(i.remote ? ' Version ' + i.latest + ' is available.' : i.latest ? ' It\u2019s the newest.' : ''));
+    } else t.appendChild(el('b', { text: name + ' isn\u2019t installed yet.' }));
+    var note = $(p + 'InstNote');
+    note.textContent = !i.latest && i.latestErr ? i.latestErr : '';
+    note.hidden = !note.textContent;
+    $(p + 'InstTxt').textContent = i.installed ? name + ' ' + i.installed + ' is in ' + i.path + ', from GitHub (' + i.repo + ').' +
+      (i.remote ? ' Updating downloads ' + i.latest + ' and checks it against GitHub\u2019s checksums first.' : '')
+      : i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
+      : 'Installing needs the Pi to be online: it comes from GitHub (' + i.repo + ').';
+    btn.hidden = !!i.installed && !i.remote && !busy;
+    if (!busy) { btn.textContent = i.installed ? 'Update to ' + i.latest : 'Install ' + name; btn.disabled = !i.latest; }
+  }
+  async function toolInstall(p, name, url, i, reload) {
+    var btn = $(p + 'InstBtn');
+    if (!(await needAdmin((i && i.installed ? 'Updating ' : 'Installing ') + name))) return;
+    var d = await api(url, { source: 'github', version: i && i.latest });
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = 'Installing\u2026'; actOne('ver', d);
+    for (var n = 0; n < 300; n++) {
+      await sleep(1000);
+      var j = await api('versions/job').catch(function () { return null; });
+      if (j && j.status === 200 && j.job) { actOne('ver', j.job); if (j.job.state === 'running') btn.textContent = verStepShort(j.job); }
+      if (j && j.status === 200 && j.job && j.job.state !== 'running') {
+        if (j.job.state === 'done') flash('ok', name + ' is installed.'); else flash('error', j.job.error || 'Installing ' + name + ' failed.');
+        break;
+      }
+    }
+    btn.dataset.busy = ''; await reload(); VER.sig = ''; verQuiet();
+  }
   async function sdLoad() {
     var d = await api('sdimg/info');
     if (d.status !== 200) return;
     SD.info = d; sdInstPaint();
   }
-  function sdInstPaint() {
-    var i = SD.info; if (!i) return;
-    var need = !i.installed || i.remote;            // since 2.23.0 SD Imager comes only from its GitHub repo
-    $('sdInst').hidden = !need;
-    $('sdInstTitle').textContent = i.installed ? 'SD Imager ' + i.latest + ' is available (you have ' + i.installed + ').' : 'SD Imager isn\u2019t installed yet.';
-    $('sdInstTxt').textContent = i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
-      : (i.latestErr || 'Couldn\u2019t reach GitHub to get SD Imager.') + ' Installing needs the Pi to be online.';
-    $('sdInstBtn').textContent = i.installed ? 'Update SD Imager' : 'Install SD Imager';
-    $('sdInstBtn').disabled = !i.latest;
-    sdCheck();
-  }
-  $('sdInstBtn').addEventListener('click', async function () {
-    if (!(await needAdmin('Installing SD Imager'))) return;
-    var d = await api('versions/sdimager', { source: 'github', version: SD.info && SD.info.latest });
-    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
-    $('sdInstBtn').disabled = true; $('sdInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
-    for (var i = 0; i < 300; i++) {
-      await sleep(1000);
-      var j = await api('versions/job').catch(function () { return null; });
-      if (j && j.status === 200 && j.job) { actOne('ver', j.job); if (j.job.state === 'running') $('sdInstBtn').textContent = verStepShort(j.job); }
-      if (j && j.status === 200 && j.job && j.job.state !== 'running') {
-        if (j.job.state === 'done') flash('ok', 'SD Imager is installed.'); else flash('error', j.job.error || 'Installing SD Imager failed.');
-        break;
-      }
-    }
-    await sdLoad(); VER.sig = ''; verQuiet();
-  });
+  function sdInstPaint() { if (SD.info) { toolCard('sd', 'SD Imager', SD.info); sdCheck(); } }
+  $('sdInstBtn').addEventListener('click', function () { toolInstall('sd', 'SD Imager', 'versions/sdimager', SD.info, sdLoad); });
   function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased, sys: system drives can be picked (live backup)}
     var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect || (opt.sys && k.sysEdit); }) : [];
     var cur = (box.querySelector('input:checked') || {}).value;
@@ -1917,32 +1937,8 @@
     if (d.status !== 200) return;
     ISO.info = d; isoInstPaint();
   }
-  function isoInstPaint() {
-    var i = ISO.info; if (!i) return;
-    $('isoInst').hidden = !(!i.installed || i.remote);
-    $('isoInstTitle').textContent = i.installed ? 'ISOImager ' + i.latest + ' is available (you have ' + i.installed + ').' : 'ISOImager isn\u2019t installed yet.';
-    $('isoInstTxt').textContent = i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
-      : (i.latestErr || 'Couldn\u2019t reach GitHub to get ISOImager.') + ' Installing needs the Pi to be online.';
-    $('isoInstBtn').textContent = i.installed ? 'Update ISOImager' : 'Install ISOImager';
-    $('isoInstBtn').disabled = !i.latest;
-    isoCheck();
-  }
-  $('isoInstBtn').addEventListener('click', async function () {
-    if (!(await needAdmin('Installing ISOImager'))) return;
-    var d = await api('versions/isoimager', { source: 'github', version: ISO.info && ISO.info.latest });
-    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
-    $('isoInstBtn').disabled = true; $('isoInstBtn').textContent = 'Installing\u2026'; actOne('ver', d);
-    for (var i = 0; i < 300; i++) {
-      await sleep(1000);
-      var j = await api('versions/job').catch(function () { return null; });
-      if (j && j.status === 200 && j.job) { actOne('ver', j.job); if (j.job.state === 'running') $('isoInstBtn').textContent = verStepShort(j.job); }
-      if (j && j.status === 200 && j.job && j.job.state !== 'running') {
-        if (j.job.state === 'done') flash('ok', 'ISOImager is installed.'); else flash('error', j.job.error || 'Installing ISOImager failed.');
-        break;
-      }
-    }
-    await isoLoad(); VER.sig = ''; verQuiet();
-  });
+  function isoInstPaint() { if (ISO.info) { toolCard('iso', 'ISOImager', ISO.info); isoCheck(); } }
+  $('isoInstBtn').addEventListener('click', function () { toolInstall('iso', 'ISOImager', 'versions/isoimager', ISO.info, isoLoad); });
   function isoPick(input, title, re, folder) {
     PICK = { title: title, re: re, folder: folder, cb: function (rel) { $(input).value = show(rel); isoCheck(); } };
     var v = sdRel($(input).value);
@@ -4495,14 +4491,17 @@
   // A message: an icon, the text, when, and Dismiss (plus a button of its own, such as Unlock admin).
   var NOTE_MAX = 100, noteBlink = null;
   function noteAdd(type, msg, btn) {
-    var err = type === 'error', o = { kind: 'note', finished: true, dismiss: null, extra: btn || null };
+    var err = type === 'error', o = { kind: 'note', finished: true, dismiss: null, extra: btn || null, type: type, msg: msg, times: 1 };
+    ACT.rows.filter(function (x) { return x.kind === 'note' && x.type === type && x.msg === msg; }).forEach(function (x) {
+      o.times += x.times || 1; actRemove(x);           // the same message again: one row, moved to the top, with a count
+    });
     o.btn = el('button', { type: 'button', cls: 'linkbtn', text: 'Dismiss' });
     o.btn.addEventListener('click', function () { actRemove(o); });
     var ic = el('span', { cls: 'act-ic note-ic' }), s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
     s.appendChild(svg('path', { d: err ? 'M12 7.5v5.5M12 16.5v.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' : 'M7.5 12.5l3 3 6-6.5M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z' }));
     ic.appendChild(s);
     o.el = el('div', { cls: 'uprow act-item act-note ' + (err ? 'err' : 'done') }, [ic,
-      el('div', { cls: 'act-names' }, [el('span', { cls: 'act-msg', text: msg }), el('small', { cls: 'act-sub', text: (err ? 'Problem' : 'Done') + ' \u00b7 ' + hm() })]),
+      el('div', { cls: 'act-names' }, [el('span', { cls: 'act-msg', text: msg }), el('small', { cls: 'act-sub', text: (err ? 'Problem' : 'Done') + ' \u00b7 ' + hm() + (o.times > 1 ? ' \u00b7 ' + o.times + ' times' : '') })]),
       o.btn, btn ? el('div', { cls: 'act-extra' }, [btn]) : null]);
     if (btn) btn.addEventListener('click', function () { actRemove(o); });
     actAdd(o);
