@@ -1165,7 +1165,7 @@ chown root:"$SVC_GROUP" "$ETC_DIR"; chmod 0750 "$ETC_DIR"
 for f_ in "$ETC_DIR"/*; do
     [ -f "$f_" ] || continue
     case "$(basename "$f_")" in
-        config.json|auth.json|users.json|settings.json|cleaned.json) chown root:"$SVC_GROUP" "$f_"; chmod 0640 "$f_" ;;
+        config.json|auth.json|users.json|settings.json|cleaned.json|update-check.json) chown root:"$SVC_GROUP" "$f_"; chmod 0640 "$f_" ;;
         tls-ca.crt)            chown root:"$SVC_GROUP" "$f_"; chmod 0644 "$f_" ;;     # a public certificate (offered for download)
         install.env)           chown root:root "$f_"; chmod 0640 "$f_" ;;
         *)                     chown root:root "$f_"; chmod 0600 "$f_" ;;     # admin.json, tls-ca.key, and anything else

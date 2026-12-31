@@ -1,4 +1,4 @@
-# Pi-Manager v2.29.3
+# Pi-Manager v2.29.4
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: it only answers addresses in the networks you allow, and only over HTTPS.
@@ -11,8 +11,8 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 
 * **Dashboard**: CPU (per core, with a live graph), temperature, voltage and throttling warnings, memory, disks, a
   live graph of what each drive reads and writes, the network with its addresses, firewall and SSH, uptime, OS and
-  failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates,
-  shows each update's steps as they happen, and how much space the add-ons that aren't installed would take. With
+  failed services. The **Versions** card shows the updates for Pi-Manager and the packages it uses,
+  each update's steps as they happen, and how much space the add-ons that aren't installed would take. With
   several updates, **Update all** does them in one go, with Pi-Manager's own update always last.
 * **Files**: browse the whole filesystem (or one folder), newest first. Upload (resumable, drag and drop), download, edit,
   create, rename, move, copy, delete, and change permissions and owner in plain words. Replacing a file keeps its
@@ -44,7 +44,7 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
   commands typed in its Terminal, with who, which device and when. Entries from
   an address that isn't private are marked.
 * **Settings**: add people with their own name and password, choose who may unlock admin mode or use the Terminal, set
-  the automatic sign-out, and keep a phone's screen on while Pi-Manager is open.
+  the automatic sign-out and when to check for updates, and keep a phone's screen on while Pi-Manager is open.
 * **Sharing**: a separate page for guests (`/pi-manager/share`) that shows only the folder you choose. People ask for
   access, you approve it, and they can download, upload, create and delete files there. Nothing else is open to them.
 * **Notifications**: messages and the progress of every upload and long job, with **Cancel**. Jobs that run on the
@@ -105,6 +105,9 @@ When it finishes it prints the address, for example `https://192.168.1.50/pi-man
 
 ## Updating
 
+* **When it checks**: every day at 03:00, unless you choose another time, every week, every month, or only when you
+  press **Check for updates** (**Settings → Updates**). The time is the Pi's own. Opening the page doesn't check. It
+  only checks: nothing is installed until you press **Update**.
 * **From the dashboard**: **Dashboard → Versions** shows **Update** when a newer version is on the main branch of
   [amec0e/pi-manager](https://github.com/amec0e/pi-manager). It needs the admin password. Every downloaded file is
   checked against GitHub's checksums before setup runs (that catches a damaged download, it isn't a signature), and
@@ -243,7 +246,11 @@ These can erase data for good. Back up first.
 * **SD Imager backups** need the least room on an ext4 or NTFS drive. On exFAT there must be room for the whole card, and
   FAT32 can't hold files over 4 GB.
 * **Archive passwords** are never stored. If you forget one, the files can't be recovered.
-* If you unplug one drive and plug in another that gets the same name, the change is refused.
+* **Swapped drives**: if a drive is unplugged or swapped while something is working on it, that stops, and doesn't carry
+  on with the new one. A drive that was being written is incomplete then. Telling two sticks of the same model apart
+  needs Linux 5.15 or newer (`uname -r` shows yours).
+* **One thing at a time**: while a drive is being changed, written or backed up, nothing else in Pi-Manager can mount,
+  change or remove it, and Pi-Manager can't be updated.
 
 ## Where things live
 

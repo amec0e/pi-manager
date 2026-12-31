@@ -259,7 +259,7 @@
       $('modalField').hidden = o.input === false;
       $('modalLabel').textContent = o.label || '';
       $('modalPre').hidden = !o.pre; $('modalPre').textContent = o.pre || ''; $('modalPre').classList.toggle('log', !!o.preLog);
-      if (o.preLog && o.pre) logPaint($('modalPre'), o.pre); else if (o.preMd && o.pre) mdPaint($('modalPre'), o.pre);
+      if (o.preLog && o.pre) logPaint($('modalPre'), o.pre); else if (o.preMd && o.pre) mdDoc($('modalPre'), o.pre);
       $('modalForm').classList.toggle('wide', !!o.wide); $('modalCancel').hidden = !!o.info;
       $('modalField2').hidden = !o.label2; $('modalLabel2').textContent = o.label2 || ''; $('modalInput2').value = o.value2 || '';
       inp.type = o.type || 'text'; inp.value = o.value || '';
@@ -759,7 +759,7 @@
     if (h === 'term') { setView('term'); return; }
     if (h === 'net' || h === 'net/connections' || h === 'net/ports' || h === 'net/firewall' || h === 'net/rules') { netSub({ net: 'fw', 'net/connections': 'ov', 'net/ports': 'ports', 'net/firewall': 'fw', 'net/rules': 'rules' }[h]); setView('net'); return; }
     if (/^ssh(\/(hardening|keys|backups))?$/.test(h)) { subTabs(SH, h.split('/')[1] || 'status'); setView('ssh'); return; }
-    if (/^settings(\/(users|session))?$/.test(h)) { subTabs(ST, h.split('/')[1] || 'account'); setView('settings'); return; }
+    if (/^settings(\/(users|updates|session))?$/.test(h)) { subTabs(ST, h.split('/')[1] || 'account'); setView('settings'); return; }
     if (h === 'imgw') { location.replace('#ventoy'); return; }        // Image Writer's old address (before 2.22.9)
     if (h === 'storage' || h === 'parts' || h === 'ventoy') { setView(h); return; }
     if (/^sdimg(\/(backup|restore|shrink|expand|verify))?$/.test(h)) { sdSub(h.split('/')[1] || 'backup'); setView('sdimg'); return; }
@@ -1589,6 +1589,23 @@
     if (!S.adminAvailable) { flash('error', (what || 'Changing drives') + ' needs admin unlock, which is turned off. Re-run setup to turn it on.'); return false; }
     return (await unlockAdmin(true, what || 'Changing drives', each)) === true && adminLeft() > 0;
   }
+  // An answer that never came (browsers stop waiting after a few minutes, and a big drive can take hours; or the phone
+  // slept) doesn't mean the Pi stopped: ask until it's done with the drive. -> how a list of changes ended (id), or what's
+  // known of the drives then; null: signed out
+  function noAnswer(d) { return d.status === 0 || d.status === 502 || d.status === 503 || d.status === 504; }
+  async function driveWait(name, id) {
+    var told = false, idle = 0;
+    for (;;) {
+      var d = await get('storage', { quiet: true, timeout: 60000 });
+      if (d.status === 401) return null;
+      if (d.status === 200) {
+        if (id && d.applied && d.applied[id]) return d.applied[id];
+        if (!(d.busy || {})[name]) { if (++idle > 1) return { status: 0, data: d }; }
+        else { idle = 0; if (!told) { told = true; flash('ok', 'The Pi is still working on ' + name + '. Don\u2019t unplug it. This page says so when it\u2019s finished.'); } }
+      }
+      await sleep(4000);
+    }
+  }
   async function driveDo(ep, body, okMsg) {
     var d = await api(ep, body);
     if (d.status !== 200) {
@@ -1723,7 +1740,16 @@
     if (!(await ask({ title: 'Safely remove ' + k.model + '?', input: false, ok: 'Remove',
       text: 'Every partition on ' + k.name + ' is unmounted, and the drive is switched off if it can be, so you can unplug it.' }))) return;
     if (!(await needAdmin())) return;
-    await driveDo('storage/eject', { dev: k.name, fp: k.fp }, function (d) { return k.model + (d.poweredOff ? ' is switched off. You can unplug it now.' : ' is unmounted. You can unplug it now.'); });
+    var d = await api('storage/eject', { dev: k.name, fp: k.fp });
+    if (noAnswer(d)) {
+      var w = await driveWait(k.name); if (!w) return;
+      var now = w.data && w.data.disks.filter(function (x) { return x.name === k.name; })[0];
+      d = !now ? { status: 200, poweredOff: true } : !mounted(now).length && !now.mounts.length ? { status: 200 } : { status: 500, error: k.model + ' is still mounted, so don\u2019t unplug it yet. Try again.' };
+    }
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); }
+    else if ((d.others || []).length) flash('ok', k.model + ' (' + k.name + ') is unmounted, so you can take the card or drive out. Don\u2019t unplug the whole reader or dock: ' + d.others.join(' and ') + ' in it ' + (d.others.length === 1 ? 'is' : 'are') + ' still in use.');
+    else flash('ok', k.model + (d.poweredOff ? ' is switched off. You can unplug it now.' : ' is unmounted. You can unplug it now.'));
+    if (d.status !== 401) { await driveLoad(); driveRender(); }
   }
   $('stRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
 
@@ -1823,7 +1849,7 @@
     var x = extOf(v), cut = x && x.extEnd ? Math.floor((x.extEnd + 1) / MIB) * MIB : 0;      // where the extended partition ends, free space does too
     v.free = v.free.reduce(function (a, f) {
       return a.concat(f.start < cut && cut <= f.end ? [{ start: f.start, end: cut - 1, size: cut - f.start }, { start: cut, end: f.end, size: f.end + 1 - cut }] : [f]);
-    }, []).filter(function (f) { return f.size >= MIB; });
+    }, []).filter(function (f) { return f.size >= (x && f.start > x.start && f.start < cut ? 2 : 1) * MIB; });
     return v;
   }
   function extOf(v) { return v.parts.filter(function (p) { return p.ext; })[0]; }         // MBR: the one that holds partitions 5 and up
@@ -2020,7 +2046,9 @@
   async function pmApply(k) {
     var ops = pmOps(k); if (!ops.length) return true;
     if (!k.protect && !(await needAdmin('Applying the changes'))) return false;
+    var was = (DV.qs[k.name] || {}).fp;
     k = diskByName(k.name) || k;
+    if (was && was !== k.fp) { delete DV.qs[k.name]; flash('error', 'The pending changes for ' + k.name + ' were dropped: the drive changed or went away.'); if (DV.view === 'parts') ptRender(); return false; }
     var erase = ops.some(function (o) { return /^(table|delete|format)$/.test(o.op); });
     var ol = el('ol', { cls: 'pm-qlist' }); ops.forEach(function (o) { ol.appendChild(changeLi(o.desc)); });
     var m = mounted(k).filter(function (x) { return !k.parts.some(function (p) { return p.inUse && p.mounts.indexOf(x) >= 0; }); });
@@ -2030,7 +2058,12 @@
         (m.length ? ' Mounted partitions are unmounted first (' + m.join(', ') + ').' : '') }))) return false;
     if (k.protect) { flash('error', k.name + ' is locked: ' + k.protect + '.'); return false; }      // (never offered: protected drives are read-only)
     flash('ok', 'Applying ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.name + '\u2026 this can take a while.');
-    var d = await api('disk/apply', { dev: k.name, fp: k.fp, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; return x; }) });
+    var id = Date.now().toString(16) + Math.floor(Math.random() * 0x100000000).toString(16);
+    var d = await api('disk/apply', { dev: k.name, fp: k.fp, id: id, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; return x; }) });
+    if (noAnswer(d)) {
+      d = await driveWait(k.name, id); if (!d) return false;
+      if (!d.status) d = { status: 0, error: 'The Pi\u2019s answer got lost, so it isn\u2019t known how far the changes on ' + k.name + ' got.' };
+    }
     if (d.status === 200 || d.done) delete DV.qs[k.name];
     DV.sel = { disk: k.name };
     await driveLoad(); driveRender();
@@ -2183,7 +2216,7 @@
     t.textContent = '';
     if (i.installed) {
       t.appendChild(el('b', { cls: 'ok', text: name + ' ' + i.installed + ' is ready.' }));
-      t.appendChild(document.createTextNode(i.remote ? ' Version ' + i.latest + ' is available.' : i.latest ? ' It\u2019s the newest.' : ''));
+      t.appendChild(document.createTextNode(i.remote ? ' Version ' + i.latest + ' is available.' : i.latest ? ' It ' + (verOld(i.checked) ? 'was the newest ' + ago(i.checked) + '.' : 'is the newest.') : ''));
     } else t.appendChild(el('b', { text: name + ' isn\u2019t installed yet.' }));
     var note = $(p + 'InstNote');
     note.textContent = !i.latest && i.latestErr ? i.latestErr : '';
@@ -2191,9 +2224,9 @@
     $(p + 'InstTxt').textContent = i.installed ? name + ' ' + i.installed + ' is in ' + i.path + ', from GitHub (' + i.repo + ').' +
       (i.remote ? ' Updating downloads ' + i.latest + ' and checks it against GitHub\u2019s checksums first.' : '')
       : i.latest ? 'Installing downloads ' + i.latest + ' from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.'
-      : 'Installing needs the Pi to be online: it comes from GitHub (' + i.repo + ').';
+      : 'Installing downloads the newest version from GitHub (' + i.repo + '), checks it against GitHub\u2019s checksums and puts it in ' + i.path + '.';
     btn.hidden = !!i.installed && !i.remote && !busy;
-    if (!busy) { btn.textContent = i.installed ? 'Update to ' + i.latest : 'Install ' + name; btn.disabled = !i.latest; }
+    if (!busy) { btn.textContent = i.installed ? 'Update to ' + i.latest : 'Install ' + name; btn.disabled = false; }
   }
   async function toolInstall(p, name, url, i, reload) {
     var btn = $(p + 'InstBtn');
@@ -3776,14 +3809,16 @@
       ['Failed services', d.failedUnits === null ? null : d.failedUnits.length ? d.failedUnits.join(', ') : 'none']]);
     VER.v = d.versions || {};
     verKvPaint();
-    if (!VER.asked) { VER.asked = true; verFirst(); }
+    // Opening the page checks nothing: it shows what the last check found. A scheduled one that ended meanwhile shows by itself.
+    if (!VER.asked || (d.checked && VER.seen !== d.checked && !VER.check)) { VER.asked = true; VER.seen = d.checked; verQuiet(true); }
   }
 
   // ---------------------------------------------------------------- versions and updates
   // The short view (verKv) is the normal one. "Check for updates" opens the full list (verList), which goes back to
-  // the short view 15 s later, unless an update is running or a dialog is open. Both views use the same check
-  // (apt's local package lists, and the last Ventoy release check, which the server repeats at most hourly).
-  var VER = { data: null, polling: false, v: null, view: 'kv', sig: '', back: null, asked: false };
+  // the short view 15 s later, unless an update is running or a dialog is open. Both views show what the last check
+  // found: the Pi checks at the times chosen under Settings, Updates, and when Check for updates is pressed.
+  // check: the check this page started, while it runs ({phase}); seen: the end of the last check the page has shown
+  var VER = { data: null, polling: false, v: null, view: 'kv', sig: '', back: null, asked: false, check: null, seen: null };
   $('verCheck').addEventListener('click', verCheck);
   $('verInfo').addEventListener('click', async function () {
     // what each item is for, from the last check: nothing is looked up again
@@ -3796,36 +3831,56 @@
     $('verCheck').textContent = VER.view === 'list' ? 'Check again' : 'Check for updates';
   }
   var verSeq = 0;
-  async function verFetch(fresh) {               // fresh: Check for updates / Check again ask GitHub now, not the hour-old answer
+  async function verFetch(how) {   // how: 'fresh' asks GitHub right here (only when the root helper can't do the check); 'auto': by itself, so it doesn't keep you signed in
     var n = ++verSeq;
-    var d = await api('versions/check' + (fresh ? '?fresh=1' : ''), undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
+    var d = await api('versions/check' + (how ? '?' + how + '=1' : ''), undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
     d.stale = n !== verSeq;                       // a newer check was asked for while this one ran: its answer wins
     if (d.status === 200 && !d.stale) VER.data = d;
     if (d.status === 200 && !(d.sizes && d.sizes.pending)) verSizeTries = 0;   // sizes known: a later change may ask again
     return d;
   }
-  async function verQuiet() {   // on load, and after an update: labels for the short view (or the list, if it's open), no flash on failure
-    var d = await verFetch(); if (d.stale) return;
+  async function verQuiet(auto) {   // on load, after an update or a scheduled check: labels for the short view (or the list, if it's open), no flash on failure
+    var d = await verFetch(auto ? 'auto' : ''); if (d.stale) return;
     if (VER.view === 'kv' || !VER.data) { VER.sig = ''; verKvPaint(); } else verPaint();
   }
-  async function verFirst() {     // when the dashboard first opens: what's known now, then the package lists are refreshed (the Pi does it at most every half hour)
-    await verQuiet();
-    var d = await api('versions/autorefresh', {}, { quiet: true }).catch(function () { return { status: 0 }; });
-    if (d.status === 200 && d.id && !VER.polling) verPoll(d);
-  }
-  async function verCheck() {
+  async function verCheck() {      // the Pi asks GitHub first, which is quick: the list opens then, and apt's part follows
+    if (VER.check) return;
     var b = $('verCheck'); b.disabled = true; b.textContent = 'Checking\u2026';
-    var d = await verFetch(true);
-    b.disabled = false;
-    if (d.status === 401) { verBtns(); return; }
-    if (d.status !== 200) { verBtns(); errorFlash(d); return; }
-    VER.view = 'list'; verPaint(); verKvPaint(); verBtns(); verBackLater();   // (the short view, hidden for now, gets the new answer too)
+    var c = await api('versions/checknow', {}, { timeout: 20000 });
+    if (c.status === 401) { b.disabled = false; verBtns(); return; }
+    VER.check = c.status === 200 && c.run ? c : null;
+    if (VER.check) await verCheckWait(true);
+    var d = await verFetch(c.status === 200 ? '' : 'fresh');
+    if (d.status !== 200) { VER.check = null; b.disabled = false; verBtns(); if (d.status !== 401) errorFlash(d); return; }
+    if (VER.view !== 'list') { VER.view = 'list'; }
+    verPaint(); verKvPaint();   // (the short view, hidden for now, gets the new answer too)
+    if (VER.check) {
+      await verCheckWait(false);
+      VER.check = null;
+      await verFetch();
+      if (VER.data) VER.seen = VER.data.check.done;
+      VER.sig = '';
+      if (VER.view === 'kv') verKvPaint(); else verPaint();
+    }
+    b.disabled = false; verBtns(); if (VER.view === 'list') verBackLater();
+  }
+  async function verCheckWait(github) {     // until the check has ended, or (github) until GitHub's part has
+    for (var miss = 0; VER.check && miss < 20;) {
+      if (github && VER.check.stage !== 'github') return;
+      await sleep(700);
+      var c = await api('versions/checknow', undefined, { timeout: 10000 }).catch(function () { return null; });
+      if (c && c.status === 401) { VER.check = null; return; }
+      if (!c || c.status !== 200) { miss++; continue; }
+      miss = 0; VER.check = c.run ? c : null;
+      var n = $('verRun'); if (n && c.run) n.textContent = c.phase;
+    }
+    VER.check = null;
   }
   function verBackLater() {
     clearTimeout(VER.back);
     VER.back = setTimeout(function () {
       if (VER.view !== 'list') return;
-      if (VER.polling || !$('modal').hidden) { verBackLater(); return; }
+      if (VER.polling || VER.check || !$('modal').hidden) { verBackLater(); return; }
       verShort();
     }, 15000);
   }
@@ -3897,15 +3952,27 @@
     }, 4000);
   }
   function verUpBtn(label, fn) { var x = el('button', { type: 'button', cls: 'btn small primary', text: label }); x.addEventListener('click', fn); return x; }
-  // "Up to date" goes by the package lists on the Pi: not said when they were never read or are over a week old
-  function verOldLists(d) {
-    return !d || !d.listsTime ? 'Not checked yet' : Date.now() / 1000 - d.listsTime > 7 * 86400 ? 'Last checked ' + ago(d.listsTime) : '';
+  // "Up to date" is only as good as the last check that got an answer (t): after two days it says how old that is
+  function verOld(t) { return !t || Date.now() / 1000 - t > 2 * 86400; }
+  function verOkTxt(t) { return !t ? 'Not checked yet' : verOld(t) ? 'Up to date ' + ago(t) : 'Up to date'; }
+  function verOkTag(t) { return el('span', { cls: 'ver-tag' + (verOld(t) ? '' : ' ok'), text: '(' + verOkTxt(t) + ')' }); }
+  // Under both views: when the Pi looks for updates, when it last did, and that it never installs them
+  function verSchedPaint() {
+    var c = VER.data && VER.data.check, box = $('verSched'); box.hidden = !c; box.textContent = ''; if (!c) return;
+    var man = c.sched.mode === 'manual', me = VER.data.self || {};
+    box.appendChild(el('span', { text: (man ? 'Checks for updates only when you press Check for updates.' : 'Checks for updates ' + c.words + '.') + ' ' +
+      (c.done ? 'Last checked ' + ago(c.done) + '.' : 'Not checked yet.') +
+      (man ? '' : c.next ? ' Next check: ' + c.next + '.' : ' These checks aren\u2019t running now, because the root helper (pi-manager-admin) isn\u2019t.') +
+      ' It only checks: nothing is installed until you press Update. ' }));
+    box.appendChild(el('a', { href: '#settings/updates', text: 'Change when' }));
+    [me.error, c.aptErr].forEach(function (e) { if (e) box.appendChild(el('span', { cls: 'ver-warn', text: e })); });
   }
   function verKvPaint() {
     var v = VER.v; if (!v) return;
-    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.isoimager, d && d.self, d && d.sizes, VER.polling, VER.view, VER.job]);
+    var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.isoimager, d && d.self, d && d.sizes, d && d.check, d && d.listsTime, d && Math.floor(Date.now() / 60000), VER.polling, VER.view, VER.job]);
     if (sig === VER.sig) return;      // the dashboard repaints every 2 s: rebuild only when something changed
     VER.sig = sig;
+    verSchedPaint();
     var dl = $('verKv');
     dl.textContent = '';
     if (d && d.sizes && d.sizes.pending) verSizesLater();
@@ -3920,20 +3987,19 @@
     function stOf(p, upd) {            // p: {installed, candidate, short}
       if (p.candidate && p.candidate !== p.installed)
         return el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + p.short + ' available)' }), busy ? null : verUpBtn('Update', upd)]);
-      var old = p.apt && verOldLists(d);
-      return el('span', { cls: 'ver-tag' + (old ? '' : ' ok'), text: old ? '(' + old + ')' : '(Up to date)' });
+      return verOkTag(p.t);
     }
     function aptSt(p) {   // a packaging-only update (same upstream version) shows apt's full version, so it doesn't read "8.5.0 available" next to 8.5.0
       var sh = verShortVer(p.candidate);
-      return stOf({ apt: true, installed: p.installed, candidate: p.candidate, short: sh === verShortVer(p.installed) ? p.candidate : sh }, function () { verApt([p.pkg]); });
+      return stOf({ t: d.listsTime, installed: p.installed, candidate: p.candidate, short: sh === verShortVer(p.installed) ? p.candidate : sh }, function () { verApt([p.pkg]); });
     }
-    var vt = d && d.ventoy, vtSt = null;
-    if (vt && vt.installed && vt.latest) vtSt = stOf({ installed: vt.installed, candidate: vt.newer ? vt.latest : vt.installed, short: vt.latest }, function () { verVentoy(vt.latest); });
+    var vt = d && d.ventoy, vtSt = vt && vt.installed && !vt.latest && !vt.error ? verOkTag(null) : null;
+    if (vt && vt.installed && vt.latest) vtSt = stOf({ t: vt.checked, installed: vt.installed, candidate: vt.newer ? vt.latest : vt.installed, short: vt.latest }, function () { verVentoy(vt.latest); });
     var me = d && d.self;
-    row('Pi-Manager', v.fileManager, !me || !me.latest ? null : me.newer
+    row('Pi-Manager', v.fileManager, !me ? null : !me.latest ? (me.error ? null : verOkTag(null)) : me.newer
       ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + me.latest + ' available)' }), el('span', { cls: 'ver-btns' }, [
         busy ? null : verUpBtn('Update', function () { verSelf(me); }), verChangesBtn('self', 'Pi-Manager')])])
-      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }), 'self');
+      : verOkTag(me.checked), 'self');
     if (me && me.last && me.last.state === 'error') row('Last update', 'to ' + me.last.version + ' failed', el('span', { cls: 'ver-tag bad', text: '(setup stopped with code ' + me.last.rc + ')' }));
     var vtv = (vt && vt.installed) || v.ventoy;
     row('Ventoy', vtv || (vt && !vt.supported ? 'Not available' : 'Not installed' + verSizeTxt('ventoy')), vtv ? vtSt : vt && vt.supported && !busy ? verVtBtn() : null, 'ventoy');
@@ -3942,7 +4008,7 @@
     row('ISOImager', isv || 'Not installed' + verSizeTxt('isoimager'), !isi ? null : !isv ? (ist && !busy ? verIsoBtn('Install') : null)
       : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
         busy ? null : verUpBtn('Update', verIsoInstall), verChangesBtn('isoimager', 'ISOImager')])])
-      : isi.latest ? el('span', { cls: 'ver-tag ok', text: '(Up to date)' }) : null, 'isoimager');
+      : isi.latest || !isi.latestErr ? verOkTag(isi.latest ? isi.checked : null) : null, 'isoimager');
     verMissPaint();
     if (!(d && d.packages)) {          // not checked yet, or no apt: what the file manager can see by itself
       row('lighttpd', v.lighttpd || 'not found');
@@ -3976,6 +4042,21 @@
   // The changelog is wrapped at 120 characters, with a bullet's next lines indented: join those back into one line,
   // so the box wraps them to its own width (on a phone too) instead of breaking each line twice.
   function verUnwrap(t) { return String(t || '').replace(/\n[ \t]{2,}(?![-*] )(?=\S)/g, ' '); }
+  // The changelog as it's laid out: a version, **Bug fixes** or **Changes**, a part of Pi-Manager ("- **Files**"), and what
+  // changed in it ("  - ..."). A line of any other kind (ISOImager's changelog has its own layout) is shown as it is.
+  function mdDoc(node, text) {
+    node.textContent = '';
+    text.split('\n').forEach(function (t) {
+      var m, c = 'cl-p', x = t;
+      if (!t.trim()) return;
+      if (/^\d{1,3}\.\d{1,3}\.\d{1,3}( \(|$)/.test(t)) c = 'cl-v';
+      else if ((m = /^\*\*([^*]+)\*\*$/.exec(t))) { c = 'cl-h'; x = m[1]; }
+      else if ((m = /^- \*\*([^*]+)\*\*$/.exec(t))) { c = 'cl-part'; x = m[1]; }
+      else if ((m = /^ +[-*] (.*)$/.exec(t))) { c = 'cl-li in'; x = m[1]; }
+      else if ((m = /^[-*] (.*)$/.exec(t))) { c = 'cl-li'; x = m[1]; }
+      var d = el('div', { cls: c }); mdPaint(d, x); node.appendChild(d);
+    });
+  }
   // the changelog's **bold** and `code`, everything else as plain text
   function mdPaint(node, text) {
     node.textContent = '';
@@ -4124,6 +4205,7 @@
     return String(x || '').replace(/^\d+:/, '').replace(/-[^-]*$/, '').replace(/[+~].*$/, '') || x;
   }
   function verPaint() {
+    verSchedPaint();
     var d = VER.data, list = $('verList'), foot = $('verFoot');
     $('verKv').hidden = true; list.hidden = false; list.textContent = ''; foot.hidden = false; foot.textContent = '';
     ['What', 'Installed', 'Latest'].forEach(function (h) { list.appendChild(el('div', { cls: 'vh', text: h })); });
@@ -4135,25 +4217,26 @@
       list.appendChild(st);
     }
     function status(cls, text, btn) { return el('div', { cls: 'ver-st ' + cls }, [el('span', { cls: 'pl', text: dotLines(text) }), btn || null]); }
+    function okSt(t) { return verOld(t) ? status('', verOkTxt(t)) : status('ok', '\u2713 Up to date'); }
     var upBtn = verUpBtn;
     var busy = verBusy();
     if (d.sizes && d.sizes.pending) verSizesLater();
     var me = d.self || {};
     var notes = verChangesBtn('self', 'Pi-Manager');
     var selfSt = me.newer ? status('up', me.latest + ' is out', busy ? notes : el('span', { cls: 'ver-btns' }, [upBtn('Update', function () { verSelf(me); }), notes]))
-      : me.latest ? status('ok', '\u2713 Up to date') : status('', me.error || 'Not checked yet.');
+      : me.latest ? okSt(me.checked) : status('', me.error || 'Not checked yet.');
     if (me.last && me.last.state === 'error') selfSt.appendChild(el('small', { cls: 'ver-fail', text: 'The last update, to ' + me.last.version + ', failed (setup stopped with code ' + me.last.rc + '). Pi-Manager ' + d.fileManager + ' is still running. Details: sudo cat /var/cache/pi-manager-update/update.log' }));
     row('Pi-Manager', 'this dashboard and file manager', d.fileManager, selfSt, 'self');
     var v = d.ventoy;
     if (!v.supported && !v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', 'Not available on this system.'));
     else if (!v.installed) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', null, status('', (v.latest ? 'Not installed (' + v.latest + ' is the newest). Add it on the Ventoy page.' : 'Not installed. Add it on the Ventoy page.') + verSizeTxt('ventoy', true).replace(' \u00b7 a', ' A') , busy ? null : verVtBtn()));
     else if (v.newer) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('up', v.latest + ' is out', busy ? null : upBtn('Update', function () { verVentoy(v.latest); })), 'ventoy');
-    else if (v.latest) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('ok', '\u2713 Up to date'));
-    else row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('', v.error || 'Couldn\u2019t check.'));
+    else if (v.latest) row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, okSt(v.checked));
+    else row('Ventoy', 'USB boot sticks (Drives \u2192 Ventoy)', v.installed, status('', v.error || 'Not checked yet.'));
     var isi = d.isoimager || {}, ist = ghTarget(isi), isNotes = isi.latest ? verChangesBtn('isoimager', 'ISOImager') : null, isSt;
     if (!isi.installed) isSt = status('', (ist ? 'Not installed (' + ist.ver + ' is on GitHub)' : 'Not installed') + verSizeTxt('isoimager', true) + '.', ist && !busy ? verIsoBtn('Install') : null);
     else if (ist) isSt = status('up', ist.ver + ' is out', busy ? isNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verIsoInstall), isNotes]));
-    else isSt = isi.latest ? status('ok', '\u2713 Up to date') : status('', isi.latestErr ? '' : 'Not checked yet.');
+    else isSt = isi.latest ? okSt(isi.checked) : status('', isi.latestErr ? '' : 'Not checked yet.');
     if (isi.latestErr) isSt.appendChild(el('small', { cls: 'ver-note muted', text: isi.latestErr }));   // its repo isn't public yet, or GitHub didn't answer
     row('ISOImager', 'write, verify, create and back up ISO files (isoimager)', isi.installed, isSt, 'isoimager');
     if (!d.packages) row('Packages', '', null, status('', 'apt isn\u2019t available here, so packages can\u2019t be checked.'));
@@ -4161,16 +4244,12 @@
       var st;
       if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' + verSizeTxt('apt:' + p.pkg, true) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
       else if (p.candidate && p.candidate !== p.installed) { st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
-      else st = verOldLists(d) ? status('', verOldLists(d)) : status('ok', '\u2713 Up to date');
+      else st = okSt(d.listsTime);
       row(p.label, p.role + (p.label !== p.pkg ? '\npackage ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
     });
-    foot.appendChild(el('span', { text: 'Packages come from apt (signed, made for this OS). ' + (d.listsTime ? 'Package lists last refreshed ' + ago(d.listsTime) + '.' : 'The package lists haven\u2019t been refreshed yet.') +
+    foot.appendChild(el('span', { text: 'Packages come from apt (signed, made for this OS). ' + (d.listsTime ? 'The package lists are from ' + ago(d.listsTime) + '.' : 'The package lists haven\u2019t been read yet.') +
       ' Zip and tar need no package: Pi-Manager does those itself.' }));
-    foot.appendChild(el('span', { cls: 'sp' }));
-    if (VER.job && VER.job.state === 'running' && VER.job.kind === 'refresh') foot.appendChild(el('span', { cls: 'ver-run', text: verStepText(VER.job) }));
-    if (!busy) {
-      var rf = el('button', { type: 'button', cls: 'btn small', text: 'Refresh package lists' }); rf.addEventListener('click', verRefresh); foot.appendChild(rf);
-    }
+    if (VER.check) { foot.appendChild(el('span', { cls: 'sp' })); foot.appendChild(el('span', { cls: 'ver-run', id: 'verRun', text: VER.check.phase })); }
     verMissPaint();
   }
   async function verStart(ep, body, what) {
@@ -4236,7 +4315,6 @@
     updFail(ver, j, err);
     await verQuiet();
   }
-  function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
   async function verPoll(j) {                        // its progress, result and apt's output show in Notifications
     VER.polling = true; clearTimeout(VER.back);
     var selfish = j.kind === 'self' || (j.items || []).indexOf('self') >= 0;   // Pi-Manager itself (alone, or last in Update all)
@@ -4267,7 +4345,7 @@
       if (j.state === 'running') continue;
       if (j.state === 'done' && selfish) { VER.polling = false; verSelfWait(j, 'done'); return; }
       if (j.state === 'done') {
-        if (!j.auto) flash('ok', j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'install' || j.kind === 'isoimager' ? 'Installed.' : 'Updated.');
+        flash('ok', j.kind === 'install' || j.kind === 'isoimager' ? 'Installed.' : 'Updated.');
         if (j.kind === 'install' || j.kind === 'all' || j.kind === 'upgrade') sdLoad();
         if (j.kind === 'install' || j.kind === 'isoimager' || (j.kind === 'all' && (j.items || []).indexOf('isoimager') >= 0)) isoLoad();
       } else flash('error', j.error || 'The update failed.');
@@ -4275,7 +4353,7 @@
     }
     VER.polling = false;
     if (selfish) { S.selfUpd = false; S.updTo = null; updMark(''); }
-    if (VER.view === 'list') await verCheck();   // shows the new state, then goes back to the short view 15 s later
+    if (VER.view === 'list') { await verFetch(); verPaint(); VER.sig = ''; verKvPaint(); verBackLater(); }   // the new state, then the short view 15 s later
     else if (VER.view === 'info') { await verFetch(); verPaint(); VER.sig = ''; }
     else {
       await verFetch(); VER.sig = ''; verKvPaint();
@@ -4324,13 +4402,13 @@
   }
 
   // ---------------------------------------------------------------- Settings
-  var ST = { sub: 'account', data: null, tabs: [['account', 'setAccount', 'setTabAccount'], ['users', 'setUsers', 'setTabUsers'], ['session', 'setSession', 'setTabSession']] };
+  var ST = { sub: 'account', data: null, tabs: [['account', 'setAccount', 'setTabAccount'], ['users', 'setUsers', 'setTabUsers'], ['updates', 'setUpdates', 'setTabUpdates'], ['session', 'setSession', 'setTabSession']] };
   async function setLoad() {
     var d = await api('settings').catch(function () { return { status: 0, error: 'The Pi did not answer.' }; });
     if (d.status === 401) return;
     $('setErr').textContent = '';
     if (d.status !== 200) { $('setErr').appendChild(el('div', { cls: 'flash error', text: d.error || 'Couldn\u2019t read the settings.' })); return; }
-    ST.data = d; setAccount(); setUsers(); setSession(); barPaint();
+    ST.data = d; setAccount(); setUsers(); setUpdates(); setSession(); barPaint();
   }
   function whoName(n) { return n || 'Main account'; }
   function setAccount() {
@@ -4543,23 +4621,30 @@
   function spanTxt(s) { return s >= 86400 && s % 86400 === 0 ? s / 86400 + (s === 86400 ? ' day' : ' days') : s >= 3600 && s % 3600 === 0 ? s / 3600 + (s === 3600 ? ' hour' : ' hours') : Math.round(s / 60) + ' minutes'; }
   // Session and Display: what you change waits in ST.form for Apply changes (This device's own switch works right away)
   ST.form = {};
-  ST.names = { idle: 'Sign out when nothing is done', hours: 'Sign out at the latest after', days: '\u201cKeep me signed in\u201d lasts', keep: 'New private SSH keys are kept for' };
-  function setWord(k, v) { return k === 'idle' ? (v ? 'After ' + spanTxt(v) : 'Never') : k === 'hours' ? spanTxt(v * 3600) : k === 'days' ? v + (v === 1 ? ' day' : ' days') : minSec(v); }
+  ST.names = { idle: 'Sign out when nothing is done', hours: 'Sign out at the latest after', days: '\u201cKeep me signed in\u201d lasts', keep: 'New private SSH keys are kept for', updates: 'Check for updates' };
+  function setWord(k, v) { return k === 'updates' ? updWords(v) : k === 'idle' ? (v ? 'After ' + spanTxt(v) : 'Never') : k === 'hours' ? spanTxt(v * 3600) : k === 'days' ? v + (v === 1 ? ' day' : ' days') : minSec(v); }
   function setKeep() {                   // the time typed in: {t: seconds} or {err: what's wrong with it}
     var m = ST.form.keep[0] || '0', s = ST.form.keep[1] || '0', t = +m * 60 + +s;
     if (!/^\d+$/.test(m) || !/^\d+$/.test(s)) return { err: 'Use whole numbers.' };
     if (+s > 59) return { err: 'Seconds go from 0 to 59.' };
     return t < 60 || t > 86400 ? { err: 'It can be from 1 minute to 1440 minutes (24 hours).' } : { t: t };
   }
+  var UPD_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  function hhmm(u) { return ('0' + u.hour).slice(-2) + ':' + ('0' + u.minute).slice(-2); }
+  function updWords(u) {
+    return u.mode === 'manual' ? 'Only when you press the button' : (u.mode === 'daily' ? 'Every day' : u.mode === 'weekly' ? 'Every ' + UPD_DAYS[u.wday] : 'Every month on day ' + u.mday + (u.mday > 28 ? ' (or the last day)' : '')) + ' at ' + hhmm(u);
+  }
   function setChanged() {
     var d = ST.data; if (!d || !d.me.admin) return [];
-    return ['idle', 'hours', 'days', 'keep'].filter(function (k) {
+    return ['idle', 'hours', 'days', 'keep', 'updates'].filter(function (k) {
       if (ST.form[k] === undefined) return false;
+      if (k === 'updates') return ST.form[k].noTime || updWords(ST.form[k]) !== updWords(d.updates.sched);
       return k === 'keep' ? !!d.sshKeep && setKeep().t !== d.sshKeep : ST.form[k] !== d.session[k];
     });
   }
   function setItems() {
     return setChanged().map(function (k) {
+      if (k === 'updates') return [ST.names[k], updWords(ST.data.updates.sched) + ' \u2192 ' + (ST.form[k].noTime ? W('no time chosen') : updWords(ST.form[k]))];
       if (k !== 'keep') return [ST.names[k], setWord(k, ST.data.session[k]) + ' \u2192 ' + setWord(k, ST.form[k])];
       var n = setKeep(); return [ST.names.keep, setWord(k, ST.data.sshKeep) + ' \u2192 ' + (n.err ? W('not a time that works') : setWord(k, n.t))];
     });
@@ -4568,18 +4653,48 @@
     var c = setChanged(), body = {}; if (!c.length) return true;
     var keep = c.indexOf('keep') >= 0 ? setKeep() : null;
     if (keep && keep.err) { if (ST.keepErr) ST.keepErr.textContent = keep.err; flash('error', ST.names.keep + ': ' + keep.err); return false; }
-    if (c.some(function (k) { return k !== 'keep'; })) ['idle', 'hours', 'days'].forEach(function (k) { body[k] = c.indexOf(k) >= 0 ? ST.form[k] : ST.data.session[k]; });
+    var up = c.indexOf('updates') >= 0 ? ST.form.updates : null;
+    if (up && up.noTime) { if (ST.updErr) ST.updErr.textContent = 'Choose a time.'; flash('error', ST.names.updates + ': choose a time.'); return false; }
+    if (up) body.updates = up;
+    if (c.some(function (k) { return k !== 'keep' && k !== 'updates'; })) ['idle', 'hours', 'days'].forEach(function (k) { body[k] = c.indexOf(k) >= 0 ? ST.form[k] : ST.data.session[k]; });
     if (keep) body.ssh_keep = keep.t;
     if (!(await needAdmin('Changing these settings'))) return false;
     var r = await api('settings/session', body);
     if (r.status !== 200) { userErr(r); return false; }
     if (body.days) S.days = body.days;
     ST.form = {};
-    flash('ok', 'Settings changed.' + (body.days ? ' The sign-out times count for everyone from now on.' : '') + (keep ? ' The Pi keeps the private half of keys you make from now on for ' + minSec(keep.t) + '.' : ''));
+    flash('ok', 'Settings changed.' + (body.days ? ' The sign-out times count for everyone from now on.' : '') + (keep ? ' The Pi keeps the private half of keys you make from now on for ' + minSec(keep.t) + '.' : '') +
+      (up ? up.mode === 'manual' ? ' The Pi checks for updates only when you press Check for updates.' : ' The Pi checks for updates ' + updWords(up).replace(/^E/, 'e') + '. You still install them yourself.' : ''));
+    if (up) verQuiet();
     await setLoad(); return true;
   }
   UNSAVED.push({ name: 'settings', count: function () { return setChanged().length; }, items: setItems, save: setApply,
-    discard: function () { ST.form = {}; if (ST.data) setSession(); }, keeps: function (h) { return h.indexOf('#settings') === 0; } });
+    discard: function () { ST.form = {}; if (ST.data) { setSession(); setUpdates(); } }, keeps: function (h) { return h.indexOf('#settings') === 0; } });
+  // Updates: when the Pi looks for them. It never installs one by itself.
+  function setUpdates() {
+    var d = ST.data, up = d.updates, box = $('setUpdates'); box.textContent = '';
+    var note = el('p', {}, [el('b', { text: 'This only checks. It never installs anything.' }), ' When there is an update, the Versions card on the ', el('a', { href: '#dash', text: 'dashboard' }), ' shows it, and you press Update there.']);
+    var last = kvList([['Now', d.me.admin ? null : updWords(up.sched)], ['Last checked', up.done ? ago(up.done) : 'Not yet'],
+      ['Next check', up.sched.mode === 'manual' ? 'When you press Check for updates' : up.next || 'Not known: the root helper (pi-manager-admin) isn\u2019t running'], ['Time on the Pi', up.clock]]);
+    var tip = 'The Pi asks GitHub for the newest version of Pi-Manager, ISOImager and Ventoy, and has apt read the lists of its package servers again. Opening the page doesn\u2019t check: it shows what the last check found.\nThe time is the Pi\u2019s own. If the Pi was off then, it checks a few minutes after it starts. If it couldn\u2019t reach the internet, it tries up to 3 more times, half an hour apart.\nCheck for updates on the Versions card works at any time. Installing or updating a package reads the lists again too, so you get the newest one.';
+    if (!d.me.admin) { box.appendChild(setCard('Checking for updates', [note, last], tip)); return; }
+    var f = Object.assign({}, up.sched, ST.form.updates), err = el('div', { cls: 'set-err', role: 'alert' }); ST.updErr = err;
+    var put = function (o, again) { ST.form.updates = Object.assign(f, o); if (f.mode === 'manual' || !f.noTime) delete f.noTime; err.textContent = ''; barPaint(); if (again) setUpdates(); };
+    var pick = function (opts, k, label, again) {
+      var w = setPick(opts, f[k], label); w.sel.disabled = !d.helper;
+      w.sel.addEventListener('change', function () { var o = {}; o[k] = k === 'mode' ? w.sel.value : +w.sel.value; put(o, again); }); return w;
+    };
+    var kids = [setField('How often', pick([['daily', 'Every day'], ['weekly', 'Every week'], ['monthly', 'Every month'], ['manual', 'Only when I press Check for updates']], 'mode', 'How often', true))];
+    if (f.mode === 'weekly') kids.push(setField('Day of the week', pick(UPD_DAYS.map(function (x, i) { return [i, x]; }), 'wday', 'Day of the week')));
+    if (f.mode === 'monthly') kids.push(setField('Day of the month', pick(Array.apply(null, Array(31)).map(function (x, i) { return [i + 1, String(i + 1)]; }), 'mday', 'Day of the month', true), f.mday > 28 ? 'In a month without that day, it checks on the last day.' : null));
+    if (f.mode !== 'manual') {
+      var t = el('input', { type: 'time', value: f.noTime ? '' : hhmm(f), step: 60, required: true }); t.disabled = !d.helper;
+      t.addEventListener('input', function () { var m = /^(\d\d):(\d\d)/.exec(t.value); put(m ? { hour: +m[1], minute: +m[2], noTime: undefined } : { noTime: true }); });
+      kids.push(setField('Time', t));
+    }
+    kids.push(err);
+    box.appendChild(setCard('Checking for updates', [note, el('div', { cls: 'set-form' }, kids), last], tip));
+  }
   function setSession() {
     var d = ST.data, se = d.session, box = $('setSession'); box.textContent = '';
     if (d.me.admin) {
@@ -6193,12 +6308,12 @@
   // status chip and output as they had on their pages. A finished one stays until dismissed, on every device.
   var ACT_ONE = { net: {}, ver: {} };
   function verDone(j) {
-    return j.kind === 'refresh' ? 'Package lists refreshed.' : j.kind === 'ventoy' ? 'Ventoy ' + j.version + ' is installed and checked.'
+    return j.kind === 'ventoy' ? 'Ventoy ' + j.version + ' is installed and checked.'
       : j.kind === 'self' ? 'Pi-Manager ' + j.version + ' is installed. Close this page and open it again.'
       : (j.kind === 'install' || j.kind === 'isoimager' ? 'Installed ' : 'Updated ') + verPkgs(j) + '.';
   }
   function verName(j) {
-    return j.kind === 'refresh' ? 'Refresh the package lists' : j.kind === 'ventoy' ? 'Update Ventoy to ' + j.version : j.kind === 'self' ? 'Update Pi-Manager to ' + j.version
+    return j.kind === 'ventoy' ? 'Update Ventoy to ' + j.version : j.kind === 'self' ? 'Update Pi-Manager to ' + j.version
       : (j.kind === 'install' || j.kind === 'isoimager' ? 'Install ' : 'Update ') + verPkgs(j);
   }
   // The GitHub tools go by their own names here; apt packages keep their package names.

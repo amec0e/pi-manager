@@ -53,11 +53,13 @@
 #    GET  settings   POST settings/password {current, new}   and with admin mode settings/session, settings/users/add,
 #                                       /approve, /decline, /delete, /password, /rights;  GET requests   accounts asked for
 #    GET  ssh        with admin mode: POST ssh/apply {set}, ssh/preview {set} (what apply would write), ssh/reset, ssh/key/add, /delete, /make, /get, /public, /done, /forget, ssh/backup/make, /restore, /delete
-#    GET  storage/power                 which hard disks sleep;  POST versions/autorefresh   refresh apt's lists if they're old
+#    GET  storage/power                 which hard disks sleep
+#    GET  versions/check                what's installed and what the last check for updates found (asks nobody by itself)
+#    POST versions/checknow {}          look for updates now;  GET versions/checknow   how far that is
 #    POST net/fix {id, sig}   GET net/job   run one fix (admin; refused if its commands changed); POST net/job {dismiss: id}
 #  Writes need the X-PFM-CSRF header (returned at login and by /state).
 # =============================================================================
-import base64, collections, ctypes, errno, fcntl, fnmatch, grp, html, hashlib, hmac, http.client, io, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
+import base64, calendar, collections, ctypes, datetime, errno, fcntl, fnmatch, grp, html, hashlib, hmac, http.client, io, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
 import urllib.parse
 import tarfile
 import tempfile
@@ -66,13 +68,13 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.29.3"
+VERSION = "2.29.4"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
 # a one-change unlock ends as soon as one of these has started its job (the job carries on to the end)
 ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "isoimager/start", "disk/apply", "versions/isoimager",
-             "versions/install", "versions/update", "versions/ventoy", "versions/self", "versions/refresh")
+             "versions/install", "versions/update", "versions/ventoy", "versions/self")
 ONCE_SECONDS = 300      # a pop-up's one-change unlock: the page locks it as soon as the change is done; this is the backstop
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -244,6 +246,101 @@ def sess_cfg():
         return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else dflt
     idle = 0 if d.get("idle") == 0 else pick("idle", CFG["idle_timeout"], 60, 7 * 86400)
     return idle, pick("hours", CFG["session_hours"], 1, 24 * 30), pick("days", CFG["remember_days"], 1, 365)
+
+
+# When the Pi looks for updates by itself (Settings > Updates): once a day, a week or a month at a time of the Pi's own
+# clock, or never. It only looks: installing an update is always someone pressing Update. The root helper does it
+# (upd_check_run) and leaves what it found in update-check.json, which is all the Versions card goes by.
+UPDCHK_FILE = os.path.join(CONF_DIR, "update-check.json")
+SCHED_MODES = ("daily", "weekly", "monthly", "manual")
+SCHED_LIMITS = (("hour", 0, 23, 3), ("minute", 0, 59, 0), ("wday", 0, 6, 0), ("mday", 1, 31, 1))     # name, from, to, unless changed
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+CHECK_RETRY, CHECK_RETRIES = 1800, 3                 # a check that couldn't reach anything: again after this long, this often
+
+
+def _sched(d):
+    """A schedule with every value known to be possible: what isn't there or isn't possible becomes the usual (daily, 03:00)."""
+    d = d if isinstance(d, dict) else {}
+    out = {"mode": d["mode"] if d.get("mode") in SCHED_MODES else "daily"}
+    for k, lo, hi, dflt in SCHED_LIMITS:
+        v = d.get(k)
+        out[k] = v if type(v) is int and lo <= v <= hi else dflt
+    return out
+
+
+def upd_sched():
+    d = _conf_json(SETTINGS_FILE).get("updates")
+    since = d.get("since") if isinstance(d, dict) else 0
+    return dict(_sched(d), since=since if type(since) is int else 0)     # since: when it was last changed
+
+
+def _sched_words(d):
+    s = _sched(d)
+    if s["mode"] == "manual":
+        return "only when someone presses Check for updates"
+    return "%s at %02d:%02d" % ({"daily": "every day", "weekly": "every " + WEEKDAYS[s["wday"]],
+                                 "monthly": "every month on day %d" % s["mday"] + (" (or the last day)" if s["mday"] > 28 else "")}[s["mode"]], s["hour"], s["minute"])
+
+
+def sched_slots(s, now):
+    """-> (the latest time this schedule names that has passed, the next one), or (None, None) for manual. In months that
+    are too short for the chosen day, it's their last day. By the Pi's own clock and time zone, summer time included."""
+    if s["mode"] == "manual":
+        return None, None
+    time.tzset()                                     # (the time zone may have been changed since this started)
+    today, prev = datetime.date.fromtimestamp(now), None
+    for k in range(-32, 33):
+        d = today + datetime.timedelta(days=k)
+        if s["mode"] == "weekly" and d.weekday() != s["wday"] or \
+           s["mode"] == "monthly" and d.day != min(s["mday"], calendar.monthrange(d.year, d.month)[1]):
+            continue
+        t = time.mktime((d.year, d.month, d.day, s["hour"], s["minute"], 0, 0, 0, -1))
+        if t > now:
+            return prev, t
+        prev = t
+    return prev, None
+
+
+def check_next(s, st, now):
+    """When the next check is due (a time that has passed: now), None for manual. s: upd_sched(), st: chk_state()"""
+    prev, nxt = sched_slots(s, now)
+    if nxt is None:
+        return None
+    last = _num(st.get("try"))
+    if last > now + 300:                             # the clock was ahead then
+        last = 0
+    if prev and prev > max(last, s["since"] if s["since"] <= now + 300 else 0):
+        return prev                                  # its time has come, or came while the Pi was off
+    if 0 < _num(st.get("fails")) <= CHECK_RETRIES:
+        return min(nxt, last + CHECK_RETRY)
+    return nxt
+
+
+def _num(x):
+    return x if type(x) in (int, float) else 0
+
+
+def chk_state():
+    """What the last check found: {"try", "done", "fails", "apt", "aptErr", "gh": {"self" / "isoimager" / "ventoy": {...}}}"""
+    return _conf_json(UPDCHK_FILE)
+
+
+def local_when(t):
+    """A time in words by the Pi's own clock: "today at 03:00", "tomorrow at ..." or "Sat 3 Jan at ..." """
+    d = datetime.datetime.fromtimestamp(t)
+    n = (d.date() - datetime.date.today()).days
+    day = {-1: "yesterday", 0: "today", 1: "tomorrow"}.get(n) or "%s %d %s" % (
+        WEEKDAYS[d.weekday()][:3], d.day, ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[d.month - 1])
+    return "%s at %02d:%02d" % (day, d.hour, d.minute)
+
+
+def check_info():
+    """For the page: the schedule, the last check and the next one."""
+    s, st, now = upd_sched(), chk_state(), time.time()
+    n = check_next(s, st, now) if os.path.exists(CFG["admin_socket"]) else None
+    return {"sched": {k: s[k] for k in s if k != "since"}, "words": _sched_words(s), "done": _num(st.get("done")) or None,
+            "next": n and ("in a few minutes" if n <= now + 60 else local_when(n)), "aptErr": st.get("aptErr"),
+            "clock": "%s, %s" % (time.strftime("%H:%M"), time.tzname[time.localtime().tm_isdst > 0])}
 
 
 def new_hash(pw):
@@ -558,7 +655,7 @@ ACT_MAX = 10000                                  # entries kept (the oldest go f
 ACT_BYTES = 4 << 20                              # and at most this much on the Pi (trimmed to 3/4 of it)
 act_lock = threading.Lock()
 ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick", "net/rule/preview",
-            "admin/lock", "term/write", "term/resize", "activity/clear", "versions/autorefresh", "zip/cancel", "unzip/info"}
+            "admin/lock", "term/write", "term/resize", "activity/clear", "versions/checknow", "zip/cancel", "unzip/info"}
 ACT_GET = {"download", "read", "ssh/backup/get", "ssh/key/get", "ssh/key/public"}                   # looked at rather than changed: logged too
 ACT_CATS = (("files", "File Changes"), ("transfers", "Uploads and Downloads"), ("terminal", "Terminal"), ("signin", "Sign-ins and Admin"),
             ("services", "Services and Processes"), ("network", "Network"), ("ssh", "SSH"), ("drives", "Drives and Images"),
@@ -583,7 +680,7 @@ ACT_KIND = {
     "disk/apply": ("drives", "Partitions Changed", "Applied partition changes to"), "image/cancel": ("drives", "Job Stopped", "Stopped a drive job"),
     "ventoy/download": ("versions", "Ventoy Downloaded", "Downloaded Ventoy"), "ventoy/start": ("drives", "Ventoy", "Set up a Ventoy USB on"),
     "sdimg/start": ("drives", "SD Imager", "SD Imager"), "isoimager/start": ("drives", "ISOImager", "ISOImager"),
-    "versions/refresh": ("versions", "Package Lists Refreshed", "Refreshed the package lists"), "versions/update": ("versions", "Updated", "Updated"),
+    "versions/update": ("versions", "Updated", "Updated"),
     "versions/install": ("versions", "Installed", "Installed"), "versions/isoimager": ("versions", "Installed", "Installed ISOImager"),
     "versions/ventoy": ("versions", "Updated", "Updated Ventoy to"), "versions/self": ("versions", "Updated", "Updated Pi-Manager to"),
     "net/fix": ("network", "Network Changed", "Network change"), "net/rule": ("network", "Firewall Changed", "Firewall change"),
@@ -638,6 +735,8 @@ def act_describe(ep, d, resp, note=None):
         return (verb + " " + " ".join(b for b in bits if b)).strip()[:300]
     if ep == "settings/session" and isinstance(d.get("signup"), bool) and "idle" not in d:
         return "Asking for access on the sharing page: turned " + ("on" if d["signup"] else "off")
+    if ep == "settings/session" and isinstance(d.get("updates"), dict):
+        return "Changed when to look for updates" + (" (and other settings)" if len(d) > 1 else ": " + _sched_words(d["updates"]))
     if ep == "settings/session" and "ssh_keep" in d and "idle" in d:
         return "Changed the automatic sign-out and how long the Pi keeps a new private SSH key"
     if ep == "settings/session" and "ssh_keep" in d:
@@ -850,6 +949,8 @@ def act_facts(ep, d, resp, note=None):
             add("People can ask for access", "Yes" if d["signup"] else "No")
         if type(d.get("ssh_keep")) is int:
             add("New private SSH keys are kept for", _minsec(d["ssh_keep"]))
+        if isinstance(d.get("updates"), dict):
+            add("Looks for updates", _sched_words(d["updates"]))
         for k, n in (("idle", "Signed out when idle for"), ("hours", "Signed out at the latest after"), ("days", "Remembered devices stay signed in")):
             if d.get(k) is not None:
                 add(n, _span(d[k] * {"idle": 1, "hours": 3600, "days": 86400}[k]) if isinstance(d[k], int) and d[k] else "Never")
@@ -866,7 +967,7 @@ def act_facts(ep, d, resp, note=None):
 
 
 ACT_JOBS = {"sdimg/start", "isoimager/start", "ventoy/start", "ventoy/download", "versions/update", "versions/install", "versions/self",
-            "versions/ventoy", "versions/isoimager", "versions/refresh", "zip/start", "unzip/start", "net/fix", "net/rule"}
+            "versions/ventoy", "versions/isoimager", "zip/start", "unzip/start", "net/fix", "net/rule"}
 
 
 def _took(s):
@@ -3949,9 +4050,9 @@ VENTOY_SRC = {"latest_api": "https://api.github.com/repos/ventoy/Ventoy/releases
               "sums": ["https://github.com/ventoy/Ventoy/releases/download/v{v}/sha256.txt",
                        "https://sourceforge.net/projects/ventoy/files/v{v}/sha256.txt/download"]}
 VENTOY_SRC.update(CFG.get("ventoy_sources") or {})          # (tests point these at a local copy)
-_vt_latest = {"t": 0, "v": None, "err": None}
+_vt_latest = {"key": "ventoy", "t": 0, "v": None, "err": None}
 UPDATE_REPO = str(CFG.get("update_repo") or "amec0e/pi-manager")    # new versions of Pi-Manager: the main branch of this repo
-_pm_latest = {"t": 0, "v": None, "url": None, "err": None}
+_pm_latest = {"key": "self", "t": 0, "v": None, "url": None, "err": None}
 UPDATE_RAW = str(CFG.get("update_raw") or "https://raw.githubusercontent.com").rstrip("/")   # (tests point these
 UPDATE_API = str(CFG.get("update_api") or "https://api.github.com").rstrip("/")              #  three at a local copy)
 UPDATE_ZIP = str(CFG.get("update_zip") or "https://codeload.github.com").rstrip("/")
@@ -4038,23 +4139,81 @@ def _vtuple(v):
         return (0,)
 
 
+GH_KEEP = ("t", "ok", "v", "url", "err", "net")      # of what GitHub answered: t when it was asked, ok when it last said a version
+
+
+def _gh_known(cache, fresh):
+    """Bring cache up to what the last check left in update-check.json, if that's newer. -> True when that's the answer:
+    always, unless fresh (then only if it was asked less than 15 s ago)."""
+    c = (chk_state().get("gh") or {}).get(cache["key"])
+    if isinstance(c, dict) and _num(c.get("t")) not in (0, cache["t"], cache.get("seen")):      # (not "later than": clocks jump)
+        cache.update({k: c.get(k) for k in GH_KEEP}, seen=c["t"])
+        if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", str(cache["v"])):
+            cache["v"] = None
+    return not fresh or 0 <= time.time() - cache["t"] < 15
+
+
+def gh_from_helper(*keys):
+    """The root helper has no network of its own (its service file), so there a short job outside it asks GitHub
+    ("--ask-github" of this file), as the user Pi-Manager runs as. -> False when this isn't the helper: ask right here."""
+    if not ADMIN:
+        return False
+    err = "the job that asks GitHub didn't work"
+    try:
+        out = run_root([sys.executable, "-I", os.path.abspath(__file__), "--ask-github", ",".join(keys)], timeout=240,
+                       env=dict(_proxy_env(), PFM_CONFIG=CONFIG_FILE))[1]
+        got = json.loads([x for x in out.splitlines() if x.startswith("{")][-1])
+    except Fail as e:
+        got, err = {}, e.msg
+    except (IndexError, ValueError):
+        got = {}
+    for k in keys:
+        c = gh_cache(k)
+        c.update(got.get(k) or {"t": time.time(), "err": "Couldn't check GitHub: %s." % err.rstrip("."), "net": True})
+    return True
+
+
+def gh_cache(key):
+    return {"self": _pm_latest, "ventoy": _vt_latest}.get(key) or GH_TOOLS[key]["cache"]
+
+
+def ask_github_main(keys):
+    """The process of gh_from_helper: asks, prints what GitHub said as one line of JSON."""
+    uid = int(CFG["svc_uid"])
+    if uid > 0 and os.geteuid() == 0:
+        os.setgroups([])
+        os.setgid(pwd.getpwuid(uid).pw_gid)
+        os.setuid(uid)
+    out = {}
+    for k in keys:
+        if k == "self":
+            pm_latest(True)
+        elif k == "ventoy":
+            ventoy_latest(True)
+        elif k in GH_TOOLS:
+            tool_info(k, True, True)
+        else:
+            continue
+        out[k] = {x: gh_cache(k).get(x) for x in GH_KEEP}
+    print(json.dumps(out), flush=True)
+    return 0
+
+
 def gh_version(repo, cache, fresh=False, what="a new version"):
     """The VERSION file on the main branch of a GitHub repo -> (version, page with the changes, error).
-    Only that public file is read: nothing about this Pi is sent. The page's own checks are cached for an hour.
-    fresh (Check for updates / Check again) asks GitHub now: through its API, which answers with what's on main
-    this second (raw.githubusercontent.com keeps a copy for up to 5 minutes after a push, whatever the request
-    says), and the raw file if the API doesn't answer. A repo or VERSION file that isn't there yet says so."""
+    Without fresh nobody is asked: it's what the last check found. fresh (a check, or just before installing) asks
+    GitHub now: through its API, which answers with what's on main this second (raw.githubusercontent.com keeps a copy
+    for up to 5 minutes after a push, whatever the request says), and the raw file if the API doesn't answer. Only that
+    public file is read: nothing about this Pi is sent. A repo or VERSION file that isn't there yet says so. When GitHub
+    can't be reached, the version it said before stays, next to the error."""
+    if _gh_known(cache, fresh) or gh_from_helper(cache["key"]):
+        return cache["v"], cache.get("url"), cache["err"]
     now = time.time()
-    age = now - cache["t"]
-    keep = 3600 if cache["v"] else 120          # a failed check is asked again after 2 minutes, not an hour
-    if (age < keep and not fresh or age < 15 and cache.get("fresh")) and (cache["v"] or cache["err"]):
-        return cache["v"], cache["url"], cache["err"]
     import urllib.request
     import urllib.error
     v, err, missing, kind = None, None, 0, None
-    urls = [("%s/%s/main/VERSION" % (UPDATE_RAW, repo), {})]
-    if fresh:
-        urls.insert(0, ("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, repo), {"Accept": "application/vnd.github.raw"}))
+    urls = [("%s/repos/%s/contents/VERSION?ref=main" % (UPDATE_API, repo), {"Accept": "application/vnd.github.raw"}),
+            ("%s/%s/main/VERSION" % (UPDATE_RAW, repo), {})]
     for url, hdr in urls:
         try:
             h = {"User-Agent": "pi-manager", "Cache-Control": "no-cache"}
@@ -4079,7 +4238,8 @@ def gh_version(repo, cache, fresh=False, what="a new version"):
         msg = "Couldn't reach GitHub to check for %s: %s. %s" % (what, err, NET_CHECK)
     else:
         msg = "Couldn't check GitHub for %s: %s." % (what, err)
-    cache.update(t=now, v=v, fresh=fresh, url="https://github.com/%s/commits/main" % repo, err=msg, net=kind == "net" and not v)
+    cache.update(t=now, v=v if v or missing == len(urls) else cache["v"], ok=now if v else cache.get("ok"),
+                 url="https://github.com/%s/commits/main" % repo, err=msg, net=kind == "net" and not v)
     return cache["v"], cache["url"], cache["err"]
 
 
@@ -4088,12 +4248,12 @@ def pm_latest(fresh=False):
     return gh_version(UPDATE_REPO, _pm_latest, fresh)
 
 
-def ventoy_latest():
-    """The newest Ventoy release on GitHub (cached for an hour). -> (version or None, error or None)
+def ventoy_latest(fresh=False):
+    """The newest Ventoy release on GitHub, as gh_version: only asked with fresh. -> (version or None, error or None)
     The releases page's redirect first: it isn't counted against the API's 60 questions an hour. The API if not."""
-    now = time.time()
-    if now - _vt_latest["t"] < 3600 and (_vt_latest["v"] or _vt_latest["err"]):
+    if _gh_known(_vt_latest, fresh) or gh_from_helper("ventoy"):
         return _vt_latest["v"], _vt_latest["err"]
+    now = time.time()
     import urllib.request
     v, err = None, None
     try:
@@ -4113,7 +4273,7 @@ def ventoy_latest():
             v = m.group(1) if m else None
         except Exception as e:  # noqa
             err, kind = net_why(e)
-    _vt_latest.update(t=now if v else now - 3600 + 120, v=v,     # a failed check is asked again after 2 minutes
+    _vt_latest.update(t=now, v=v or _vt_latest["v"], ok=now if v else _vt_latest.get("ok"), net=kind == "net" and not v,
                       err=None if v else ("Couldn't reach GitHub to check for a new Ventoy: %s.%s" % (err, " " + NET_CHECK if kind == "net" else "")))
     return _vt_latest["v"], _vt_latest["err"]
 
@@ -4236,6 +4396,12 @@ def packages_state_now():
     return out
 
 
+def apt_checked():
+    """When apt's package lists were last read, as far as is known: Pi-Manager's own check, or the newest list there is
+    (its time is when the server made it, so someone's own "apt update" counts for no more than that)."""
+    return int(max(_num(chk_state().get("apt")), apt_lists_time() or 0)) or None
+
+
 def apt_lists_time():
     t = 0
     try:
@@ -4251,7 +4417,7 @@ def apt_lists_time():
 #    what it would add, dependencies included, in a simulated install (apt-get -s: no root needed, nothing changes):
 #    one for everything missing, so a dependency two add-ons share counts once in the total, and each add-on's own
 #    share is what it needs out of that. Sizes are apt's Installed-Size (approximate, as apt says) and download Size.
-#    ISOImager: the size of its script on GitHub (one plain-file question an hour, not the API).
+#    ISOImager: the size of its script on GitHub (a plain-file question, not the API, once for each version).
 #    Worked out in the background and kept until dpkg or apt's package lists change.
 _size_state = {"key": None, "v": None, "busy": False, "tools": {}}
 
@@ -4371,6 +4537,12 @@ def _tool_size(key):
         return None, "Couldn't ask GitHub (%s)" % str(e)[:100]
 
 
+def _tool_size_known(k):
+    """Its size is asked once for each version a check found (after an hour again when GitHub didn't answer)."""
+    c = _size_state["tools"].get(k)
+    return bool(c) and (c["v"] == GH_TOOLS[k]["cache"]["v"] if c["size"] else 0 <= time.time() - c["t"] <= 3600)
+
+
 def _sizes_bg(key, missing, tools_need):
     try:
         if _size_state["key"] != key:
@@ -4380,10 +4552,9 @@ def _sizes_bg(key, missing, tools_need):
                 v = {"pkgs": {}, "all": None, "err": "Couldn't work out the sizes (%s)." % e.__class__.__name__}
             _size_state.update(key=key, v=v)
         for k in tools_need:
-            c = _size_state["tools"].get(k)
-            if not c or time.time() - c["t"] > 3600:
+            if not _tool_size_known(k):
                 n, err = _tool_size(k)
-                _size_state["tools"][k] = {"t": time.time(), "size": n, "err": err}
+                _size_state["tools"][k] = {"t": time.time(), "size": n, "err": err, "v": GH_TOOLS[k]["cache"]["v"]}
     finally:
         _size_state["busy"] = False
 
@@ -4396,7 +4567,7 @@ def install_sizes(pk, vt_missing):
     key = (tuple(missing), _pkg_cache.get("key"))
     now = time.time()
     st = _size_state
-    fresh = st["key"] == key and all(k in st["tools"] and now - st["tools"][k]["t"] <= 3600 for k in tools_need)
+    fresh = st["key"] == key and all(_tool_size_known(k) for k in tools_need)
     if not fresh and not st["busy"]:
         st["busy"] = True
         threading.Thread(target=_sizes_bg, args=(key, missing, tools_need), daemon=True).start()
@@ -4452,6 +4623,10 @@ def _upd_each(j, steps):
 
 def _upd_run(j, fn):
     try:
+        if chk["run"]:                                   # apt can only do one thing at a time
+            _upd_step(j, "check", "Waiting for the check for updates to finish\u2026")
+            while chk["run"]:
+                time.sleep(0.3)
         fn(j)
         bad = j.get("fails") or []
         if bad:
@@ -4501,6 +4676,8 @@ def _apt(j, argv, what, timeout, verb=None):
             if not m:
                 if line.strip():
                     lines.append(line)
+                    if verb is None and re.match(r"(Hit|Get):\d+ ", line):
+                        j["got"] = True                  # at least one source answered
                     if len(lines) > 400:
                         del lines[:200]
                     j["log"] = "\n".join(lines)[-6000:]
@@ -4528,6 +4705,8 @@ def _apt(j, argv, what, timeout, verb=None):
         timer.cancel()
     out = "\n".join(lines)
     j["log"] = out[-6000:]
+    if verb is None:
+        j["out"] = out
     if late:
         raise Fail(504, "%s took too long (over %d minutes), so it was stopped." % (what, timeout // 60))
     if p.returncode != 0:
@@ -4539,10 +4718,28 @@ def _apt(j, argv, what, timeout, verb=None):
 apt_fresh = {"t": 0}                     # when this helper last refreshed the package lists
 
 
-def apt_refresh_run(j):
-    j["items"] = []
-    _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
+def apt_update(j, timeout=600):
+    """apt-get update. It ends with code 0 also when no server answered, so its messages say how it went. One source of
+    several that fails is noted (aptErr); when none could be read, that's an error."""
+    err = None
+    j["got"] = False
+    try:
+        _apt(j, ["apt-get", "update", "-q"], "apt update", timeout)
+    except Fail as e:
+        if e.code != 500:                                # busy, not there, or stopped
+            raise
+        err = e.msg
+    out = j.pop("out", "")
+    bad = []
+    for m in re.finditer(r"(?m)^[WE]: .*?(?:Failed to fetch |The repository '|GPG error: )(\S+)", out):
+        h = urllib.parse.urlsplit(m.group(1)).hostname or m.group(1)
+        if h not in bad:
+            bad.append(h)
+    if not j["got"]:
+        raise Fail(502, "The package lists couldn't be refreshed: " + (("no answer from " + ", ".join(bad[:5]) + ". " + NET_CHECK) if bad and not err
+                                                                       else err or "apt read no package source."))
     apt_fresh["t"] = time.time()
+    chk_save(apt=apt_fresh["t"], aptErr=("Not every package source could be read (%s), so updates from there may be missing here." % ", ".join(bad[:5])) if bad else err)
 
 
 def _apt_lists(j):
@@ -4553,8 +4750,7 @@ def _apt_lists(j):
         return
     try:
         _upd_step(j, "check", "Refreshing the package lists\u2026", item="apt")
-        _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
-        apt_fresh["t"] = time.time()
+        apt_update(j)
     except Fail as e:
         if e.code in (409, 501):
             raise
@@ -4574,6 +4770,90 @@ def apt_install_run(j, pkgs=None):
     _apt_lists(j)
     _apt(j, ["apt-get", "install", "-y", "-q", "--no-install-recommends",
              "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Installing")
+
+
+# -- looking for updates (Settings > Updates, and Check for updates on the Versions card): GitHub is asked for the newest
+#    Pi-Manager, ISOImager and Ventoy, and apt reads its package lists again. Nothing is installed. It runs in the root
+#    helper, as a job of its own next to upd_job: an update started meanwhile waits for it, and it never starts during one.
+chk = {"run": False, "stage": None, "phase": ""}
+chk_wlock = threading.Lock()
+
+
+def chk_save(**kw):
+    if not ADMIN:
+        return
+    with chk_wlock:
+        d = dict(chk_state())
+        d.update(kw)
+        try:
+            conf_write(UPDCHK_FILE, d)
+        except OSError as e:
+            log("couldn't save what the check for updates found:", os_msg(e))
+
+
+def upd_check_start(by):
+    """by: "schedule" or "button". -> False when it can't start now (one is running, or an update is)"""
+    with lock:
+        j = upd_job.get("job")
+        if chk["run"] or (j and j["state"] == "running") or ventoy_dl.get("job", {}).get("state") == "running" or self_update_finishing():
+            return False
+        chk.update(run=True, stage="github", phase="Asking GitHub\u2026")
+    threading.Thread(target=upd_check_run, args=(by,), name="update-check", daemon=True).start()
+    return True
+
+
+def upd_check_run(by):
+    try:
+        now, st = time.time(), chk_state()
+        prev = sched_slots(upd_sched(), now)[0]
+        # a new turn of the schedule starts counting again; the button's failures aren't followed by more tries
+        fails = 0 if prev and prev > _num(st.get("try")) else int(_num(st.get("fails")))
+        chk_save(**{"try": now, "fails": fails})
+        keys = ["self"] + sorted(GH_TOOLS) + (["ventoy"] if ventoy_installed() or ventoy_support()[0] else [])
+        caches = [gh_cache(k) for k in keys]
+        ask = [k for k in keys if not _gh_known(gh_cache(k), True)]
+        if ask:
+            gh_from_helper(*ask)
+        chk_save(gh={c["key"]: {k: c.get(k) for k in GH_KEEP} for c in caches if c["t"]})
+        chk.update(stage="apt", phase="Refreshing the package lists\u2026")
+        bad = any(c.get("net") for c in caches)
+        if tool("apt-get") and (chk_state().get("aptErr") or not 0 <= time.time() - apt_fresh["t"] < 300):
+            j = chk["job"] = {"itemsDone": []}
+            try:
+                apt_update(j, 300)
+            except Fail as e:
+                bad = True
+                chk_save(aptErr=e.msg)
+        chk_save(done=time.time(), fails=0 if not bad else fails + 1 if by == "schedule" else fails)
+        log("looked for updates (%s)%s" % (by, ": not everything answered" if bad else ""))
+    except Exception as e:  # noqa
+        log("the check for updates failed:", repr(e))
+        if by == "schedule":
+            chk_save(fails=int(_num(chk_state().get("fails"))) + 1)
+    finally:
+        chk.update(run=False, stage=None, phase="", job=None)
+
+
+def upd_check_loop():
+    """Starts the scheduled checks (root helper). Shortly after the Pi starts its clock and network may not be right yet."""
+    try:
+        with open("/proc/uptime") as fh:
+            up = float(fh.read().split()[0])
+    except (OSError, ValueError):
+        up = 0
+    time.sleep(max(5, 180 - up))
+    while True:
+        wait = 20
+        try:
+            now = time.time()
+            n = check_next(upd_sched(), chk_state(), now)
+            if n is not None and n <= now:
+                upd_check_start("schedule")
+            elif n is not None:
+                wait = max(0.5, min(wait, n - now))
+        except Exception as e:  # noqa
+            log("the update schedule:", repr(e))
+        time.sleep(wait)
 
 
 def _curl_small(curl, url, dst, limit, why=False):
@@ -5227,6 +5507,7 @@ def sysinfo(io_from=0.0):
     d["kernel"] = os.uname().release
     d["arch"] = os_arch()
     d["versions"] = versions()
+    d["checked"] = _num(chk_state().get("done")) or None          # an open dashboard shows what a scheduled check found
     try:
         d["uptime"] = int(float(_read("/proc/uptime", "0").split()[0]))
     except (ValueError, IndexError):
@@ -5434,6 +5715,9 @@ def mounts():
         if len(l) < 5 or len(r) < 2:
             continue
         kn = os.path.basename(os.path.realpath("/sys/dev/block/" + l[2])) if os.path.exists("/sys/dev/block/" + l[2]) else ""
+        if not kn and _unesc(r[1]).startswith("/dev/"):      # btrfs: the device number is made up, the source is the drive
+            k = os.path.basename(os.path.realpath(_unesc(r[1])))
+            kn = k if os.path.exists("/sys/class/block/" + k) else ""
         res.append((kn, _unesc(l[4]), r[0], _unesc(r[1])))
     return res
 
@@ -5698,7 +5982,7 @@ def boot_move(b):
     """Mount b["mp"] from the drive the Pi runs from (b["to"]) instead of the copy (b["now"]): with dpkg's locks
     held, unmount it (refused while anything has a file open there) and mount the twin with the same options; if
     that fails, mount the copy again. -> what happened, in words"""
-    if upd_job.get("state") == "running":
+    if (upd_job.get("job") or {}).get("state") == "running":
         raise Fail(409, "An update is running, so the boot files weren't moved. Try again when it's finished.")
     with _dpkg_hold():
         opts = _mount_opts(b["mp"])
@@ -5762,8 +6046,17 @@ def _kind(d):
     return "usb" if t == "usb" else ("sata" if t in ("sata", "ata") else ("virtual" if n.startswith(("vd", "xvd")) else "disk"))
 
 
+def disk_seq(name):
+    """The kernel's own number for this drive: every drive that's plugged in, and every card put in a reader, gets a new
+    one (Linux 5.15 and up; "" before that). The name sdb goes to whatever comes next, and cheap sticks share a serial."""
+    return _sys("/sys/class/block/%s/diskseq" % name)
+
+
 def fingerprint(d):
-    raw = "|".join(str(d.get(k) or "") for k in ("name", "size", "model", "serial", "ptuuid"))
+    """What the page was shown, in short: the drive itself and where its partitions are. Every change sends it back, so
+    one made for another drive, or for partitions that have been changed since, is refused."""
+    raw = "|".join([str(d.get(k) or "") for k in ("name", "size", "model", "serial", "ptuuid")] + [disk_seq(d.get("name"))] +
+                   ["%s:%s:%s" % (p["partn"], p["start"], p["size"]) for p in d.get("parts") or []])
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
@@ -5810,6 +6103,34 @@ def _fill(rec, path, keys):
 
 PM_OPS = {"table": "new partition table", "create": "new partition", "delete": "delete", "format": "format",
           "resize": "resize", "flag": "flag"}
+
+
+applied = {}         # how the last few lists of changes ended (the page's id -> result), for a page whose answer got lost
+
+
+def _applied(rid, **r):
+    """Big drives can take hours, and browsers stop waiting for an answer after a few minutes: the page then asks here."""
+    if rid:
+        with lock:
+            applied[rid] = r
+            for k in list(applied)[:-20]:
+                del applied[k]
+
+
+def _same_device(name):
+    """The other drives in the same USB device (a card reader's other slots, a dock's other bay)"""
+    def usb(n):
+        p = os.path.realpath("/sys/class/block/%s/device" % n)
+        while len(p) > 5:
+            if os.path.exists(p + "/idVendor") and os.path.exists(p + "/bDeviceClass"):
+                return p
+            p = os.path.dirname(p)
+        return None
+    me = usb(name)
+    try:
+        return [n for n in os.listdir("/sys/class/block") if me and n != name and DISK_RE.match(n) and usb(n) == me]
+    except OSError:
+        return []
 
 
 def pm_part(disk, d):
@@ -5863,12 +6184,15 @@ def pm_op(disk, d):
                 if any(p["end"] < s and s - p["end"] <= MIB for p in info["parts"]) or s - ext["start"] < MIB:
                     s += MIB
                 after = next((f["end"] for f in info["free"] if f["start"] <= s <= f["end"]), e)
-                if after < e <= after + MIB:
+                if after < e <= after + 8 * MIB:           # (parted keeps up to 8 MB before the next one for its entry)
                     e = (after + 1) // MIB * MIB - 1
                 if e - s + 1 < MIB:
                     raise Fail(400, "That space is too small for a partition.")
             elif sum(1 for p in info["parts"] if p["partn"] <= 4) >= 4:
                 raise Fail(400, "MBR drives can hold only 4 partitions. Use a GPT table for more.")
+        if kind == "logical" and not any(f["start"] <= s and e <= f["end"] for f in info["free"]) and \
+                not any(s <= p["end"] and p["start"] <= e for p in info["parts"] if p["partn"] > 4):
+            raise Fail(400, "There isn't enough room there: inside an extended partition, up to 8 MB before the next partition is kept free for the table.")
         if not any(f["start"] <= s and e <= f["end"] for f in info["free"]):
             raise Fail(400, "That space isn't free (it overlaps a partition or runs past the end of the drive).")
         before = {p["start"] for p in info["parts"]}
@@ -5884,6 +6208,7 @@ def pm_op(disk, d):
         _wait_parts(disk["name"], len(before) + 1)
         dev = part_path(disk["name"], n)
         if fs:
+            _sure(disk, n, new[0]["start"], new[0]["size"], 500)
             make_fs(dev, fs, d.get("label"))
             set_part_type(disk, n, fs)                         # (after it: older parteds go by the file system they find)
         return {"partn": n, "path": dev, "start": new[0]["start"]}
@@ -5895,6 +6220,10 @@ def pm_op(disk, d):
             raise Fail(409, "%s is an extended partition, and deleting it would delete the ones inside it too (%s). Delete those first."
                        % (p["path"], ", ".join(x["path"] for x in disk["parts"] if x["partn"] > 4)))
         _free_to_change(disk, p, "deleted")
+        if not p["ext"]:
+            _sure(disk, p["partn"], p["start"])
+        if [x for x in parted_info(disk["path"])["parts"] if x["partn"] == p["partn"] and x["start"] == p["start"]] == []:
+            raise Fail(409, "The partition table of %s changed. Look at it again." % disk["name"], refresh=True)
         run_root(["wipefs", "-a", p["path"]], ok=None)
         parted_run(disk["path"], ["rm", p["partn"]])
         _reread(disk)
@@ -5905,6 +6234,7 @@ def pm_op(disk, d):
         if fs not in FS_TOOLS:
             raise Fail(400, "Choose a file system.")
         _free_to_change(disk, p, "formatted")
+        _sure(disk, p["partn"], p["start"])
         make_fs(p["path"], fs, d.get("label"))
         set_part_type(disk, p["partn"], fs)
         return {}
@@ -5933,7 +6263,10 @@ def pm_resize(disk, p, want):
         raise Fail(400, "Resizing works for ext4 and NTFS partitions%s." %
                    (" (this one is %s)" % fs if fs else " (this one has no file system)"))
     info = parted_info(disk["path"])
-    cur = [x for x in info["parts"] if x["partn"] == p["partn"]][0]
+    cur = next((x for x in info["parts"] if x["partn"] == p["partn"] and x["start"] == p["start"]), None)
+    if not cur:
+        raise Fail(409, "The partition table of %s changed. Look at it again." % disk["name"], refresh=True)
+    _sure(disk, p["partn"], cur["start"], cur["size"])
     new_end = (cur["start"] + want) // MIB * MIB - 1
     new_size = new_end - cur["start"] + 1
     if new_size < 8 * MIB:
@@ -5952,7 +6285,7 @@ def pm_resize(disk, p, want):
         if new_end > limit:
             raise Fail(400, "That's past the end of the drive.")
     if fs.startswith("ext"):
-        run_root(["e2fsck", "-f", "-y", p["path"]], ok=(0, 1), timeout=7200)
+        run_root(["e2fsck", "-f", "-y", p["path"]], ok=(0, 1), timeout=None)
         if not grow:
             code, out = run_root(["resize2fs", "-P", p["path"]], ok=None)
             m = re.search(r"minimum size of the filesystem:\s*(\d+)", out, re.I)
@@ -5960,13 +6293,14 @@ def pm_resize(disk, p, want):
             b = re.search(r"Block size:\s*(\d+)", bs)
             if m and b and int(m.group(1)) * int(b.group(1)) > new_size:
                 raise Fail(400, "The files on it need at least %s. Choose a bigger size." % _hsize(-(-int(m.group(1)) * int(b.group(1)) // MIB) * MIB))
-            run_root(["resize2fs", p["path"], "%dK" % (new_size // 1024)], timeout=7200)
-        parted_resize(disk["path"], p["partn"], new_end, info)
+            run_root(["resize2fs", p["path"], "%dK" % (new_size // 1024)], timeout=None)
+        parted_resize(disk["path"], p["partn"], new_end, info, keep_box=True)
         _reread(disk)
         _wait_parts(disk["name"])
+        _sure(disk, p["partn"], cur["start"], new_size, 500)
         if grow:
-            run_root(["resize2fs", p["path"]], timeout=7200)
-        run_root(["e2fsck", "-f", "-y", p["path"]], ok=(0, 1), timeout=7200)
+            run_root(["resize2fs", p["path"]], timeout=None)
+        run_root(["e2fsck", "-f", "-y", p["path"]], ok=(0, 1), timeout=None)
     else:
         if not tool("ntfsresize"):
             raise Fail(501, "ntfsresize isn't installed (it comes with ntfs-3g). Re-run setup to add the disk tools.")
@@ -5976,12 +6310,13 @@ def pm_resize(disk, p, want):
                 m = re.search(r"resize at (\d+) bytes", out)
                 raise Fail(400, "The files on it need at least %s. Choose a bigger size." % _hsize(int(m.group(1))) if m
                            else "NTFS can't be shrunk to that size: " + out.strip()[-200:])
-            run_root(["ntfsresize", "-f", "-f", "-P", "-s", str(new_size), p["path"]], timeout=7200, input=b"y\n")
-        parted_resize(disk["path"], p["partn"], new_end, info)
+            run_root(["ntfsresize", "-f", "-f", "-P", "-s", str(new_size), p["path"]], timeout=None, input=b"y\n")
+        parted_resize(disk["path"], p["partn"], new_end, info, keep_box=True)
         _reread(disk)
         _wait_parts(disk["name"])
+        _sure(disk, p["partn"], cur["start"], new_size, 500)
         if grow:
-            run_root(["ntfsresize", "-f", "-f", "-P", p["path"]], timeout=7200, input=b"y\n")
+            run_root(["ntfsresize", "-f", "-f", "-P", p["path"]], timeout=None, input=b"y\n")
     return {"size": new_size}
 
 
@@ -6082,7 +6417,6 @@ def disks():
         # they're shown read-only. SD Imager doesn't back them up either: a copy of a system that's running can come
         # out inconsistent (files change while it's read), so a card is backed up from a USB reader instead.
         disk["sysEdit"] = False
-        disk["fp"] = fingerprint(disk)
         disk["mounts"] = mnt.get(n, [])
         parts = []
         for c in d.get("children") or []:
@@ -6112,6 +6446,7 @@ def disks():
         if ext:
             ext["extEnd"] = _ext_end(disk["path"] or "/dev/" + n, ext["start"], logsec)      # (the kernel gives it a size of 1 KB)
         disk["parts"] = parts
+        disk["fp"] = fingerprint(disk)
         disk["ventoy"] = any(p["partn"] == 2 and p.get("label") == "VTOYEFI" for p in parts)
         # free space (1 MiB aligned) between partitions
         lo = MIB
@@ -6129,6 +6464,7 @@ def disks():
             free = [g for f in free for g in ([{"start": f["start"], "end": cut - 1, "size": cut - f["start"]},
                                                {"start": cut, "end": f["end"], "size": f["end"] + 1 - cut}]
                                               if f["start"] < cut <= f["end"] else [f]) if g["size"] >= MIB]
+            free = [f for f in free if f["size"] >= 2 * MIB or not ext["start"] < f["start"] < cut]     # (1 MB inside it is only room for an entry)
         disk["free"] = free
         out.append(disk)
     out.sort(key=lambda x: ({"sd": 0, "nvme": 1, "usb": 2, "sata": 3}.get(x["kind"], 5), x["name"]))
@@ -6186,12 +6522,229 @@ def _claim(name, what):
     with lock:
         if name in disk_busy:
             raise Fail(409, "%s is busy: %s. Wait for it to finish." % (name, disk_busy[name]))
+        up = upd_job.get("job") or {}
+        if up.get("state") == "running" and "self" in (up.get("items") or []):
+            raise Fail(409, "Pi-Manager is being updated and restarts at the end. Try again when that's done.")
         disk_busy[name] = what
 
 
 def _release(name):
     with lock:
-        disk_busy.pop(name, None)
+        held = disk_held.pop(name, None)
+    try:
+        if held:
+            held.close()
+    finally:
+        with lock:
+            disk_busy.pop(name, None)                # last: until then nothing else starts on this drive
+
+
+def _drives_idle():
+    """Updating Pi-Manager restarts it, which would cut off whatever is being written to a drive."""
+    with lock:
+        busy = sorted(disk_busy.items())
+    if busy:
+        raise Fail(409, "%s is busy (%s), and updating Pi-Manager would cut that off. Update when it's finished." % busy[0], noAdmin=True)
+
+
+SWAPPED = "%s was unplugged or swapped for another drive, so this was stopped."
+
+
+class _Held:
+    """A drive while something works on it. Keeping it open means its name (sdb) can't go to a drive that's plugged in
+    meanwhile, and same() tells whether the name still means this drive (a card reader's name can move on all the same).
+    Desktops and udisks are kept from mounting what appears on it while it's being changed."""
+
+    def __init__(self, name, quiet=False):
+        self.name, self.seq, self.rule, self.fd = name, disk_seq(name), None, -1
+        try:
+            self.fd = os.open("/dev/" + name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            self.rdev = os.fstat(self.fd).st_rdev
+        except OSError as e:
+            raise Fail(409, "%s can't be opened (%s). It may have been unplugged." % (name, os_msg(e)), refresh=True)
+        if quiet:
+            self.hush()
+
+    def same(self):
+        try:
+            return disk_seq(self.name) == self.seq and os.stat("/dev/" + self.name).st_rdev == self.rdev \
+                and int(_sys("/sys/class/block/%s/size" % self.name, "0") or 0) > 0
+        except (OSError, ValueError):
+            return False
+
+    def hush(self):
+        if not (tool("udevadm") and os.path.isdir("/run/udev")):
+            return
+        rule = "%s%s.rules" % (HUSH_RULE, self.name)
+        try:
+            os.makedirs(os.path.dirname(rule), 0o755, exist_ok=True)
+            with open(rule, "w") as fh:
+                fh.write('SUBSYSTEM=="block", KERNEL=="%s|%s[0-9]*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"\n'
+                         % (self.name, self.name + ("p" if self.name[-1].isdigit() else "")))
+            self.rule = rule
+            self._udev()
+        except (OSError, Fail):
+            pass                                  # (only a convenience: whatever gets mounted is unmounted again)
+
+    def _udev(self):
+        run_root(["udevadm", "control", "--reload"], ok=None, timeout=30)
+        devs = ["/dev/" + self.name] + ["/dev/" + x for x in sorted(_kernel_parts(self.name))]
+        run_root(["udevadm", "trigger", "--action=change"] + ["--name-match=" + x for x in devs], ok=None, timeout=30)
+        run_root(["udevadm", "settle", "--timeout=10"], ok=None, timeout=30)
+
+    def close(self):
+        if self.rule:
+            try:
+                os.unlink(self.rule)
+                self._udev()
+            except (OSError, Fail):
+                pass
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+HUSH_RULE = "/run/udev/rules.d/99-pi-manager-"
+disk_held = {}       # disk name -> _Held, while it's claimed by something that changes it
+
+
+def hush_tidy():
+    """At start: rules a helper that was cut off left behind (they'd hide the drive from the desktop until a restart)."""
+    try:
+        old = [n for n in os.listdir(os.path.dirname(HUSH_RULE)) if n.startswith(os.path.basename(HUSH_RULE))]
+        for n in old:
+            os.unlink(os.path.join(os.path.dirname(HUSH_RULE), n))
+        if old:
+            run_root(["udevadm", "control", "--reload"], ok=None, timeout=30)
+            run_root(["udevadm", "trigger", "--action=change", "--subsystem-match=block"], ok=None, timeout=30)
+    except (OSError, Fail):
+        pass
+
+
+def _kernel_parts(name):
+    """{partition's kernel name: (number, first byte, bytes)} as the running kernel has them, which is what /dev uses"""
+    out = {}
+    try:
+        for x in os.listdir("/sys/class/block/" + name):
+            b = "/sys/class/block/%s/%s/" % (name, x)
+            if x.startswith(name) and os.path.exists(b + "partition"):
+                out[x] = (int(_sys(b + "partition", "0") or 0), int(_sys(b + "start", "0") or 0) * 512, int(_sys(b + "size", "0") or 0) * 512)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _users_of(disk):
+    """What keeps a drive in use, in words: mounts, LVM / RAID / encryption on top, swap. "" if nothing is known."""
+    out, kns = [], [disk["name"]] + sorted(_kernel_parts(disk["name"]))
+    ms, swaps = mounts(), swap_devs()
+
+    def above(kn, seen):
+        try:
+            hs = os.listdir("/sys/class/block/%s/holders" % kn)
+        except OSError:
+            hs = []
+        for h in hs:
+            if h not in seen:
+                seen.append(h)
+                above(h, seen)
+        return seen
+    for kn in kns:
+        for m in ms:
+            if m[0] == kn:
+                out.append("/dev/%s is mounted at %s" % (kn, m[1]))
+        if kn in swaps:
+            out.append("/dev/%s holds active swap" % kn)
+        for h in above(kn, []):
+            at = [m[1] for m in ms if m[0] == h]
+            out.append("/dev/%s is part of %s (LVM, RAID or encryption)%s" % (
+                kn, _sys("/sys/class/block/%s/dm/name" % h) or h, ", mounted at " + ", ".join(at) if at else ""))
+    return "; ".join(out)
+
+
+def _not_in_use(disk, what="changed"):
+    """After unmounting: does anything still have the drive? The kernel is asked (an exclusive open fails if so), since
+    not everything that uses a drive is a mount of one of its partitions."""
+    end = time.time() + 3
+    while True:
+        try:
+            os.close(os.open(disk["path"], os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK | os.O_CLOEXEC))
+            return
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise Fail(409, "%s can't be opened (%s). It may have been unplugged." % (disk["name"], os_msg(e)), refresh=True)
+        if time.time() > end:
+            why = _users_of(disk)
+            raise Fail(409, "%s can't be %s: it's still in use%s. Stop that first, then try again."
+                       % (disk["name"], what, " (%s)" % why if why else " by a program"))
+        time.sleep(0.3)
+
+
+def _take(disk, what, quiet=True, unmount=True, use="changed"):
+    """Claim a drive that was just checked, keep hold of it, make sure it's still the drive (and the partitions) the page
+    was shown, and unmount it. -> the drive as it is now. Anything wrong: it's let go again, and nothing was changed."""
+    _claim(disk["name"], what)
+    try:
+        held = _Held(disk["name"])
+        with lock:
+            disk_held[disk["name"]] = held
+        cur = find_disk(disk["name"])
+        if not cur or cur["fp"] != disk["fp"] or not held.same():
+            raise Fail(409, "This drive changed just now (it may have been swapped). Check it and try again.", refresh=True)
+        if cur["protect"]:
+            raise Fail(403, "%s can't be used here: %s." % (cur["name"], cur["protect"]), noAdmin=True)
+        if unmount:
+            _unmount_all(cur)
+            _not_in_use(cur, use)
+        if quiet:
+            held.hush()
+        return cur
+    except BaseException:
+        _release(disk["name"])
+        raise
+
+
+def _still(name):
+    held = disk_held.get(name)
+    if held and not held.same():
+        raise Fail(409, SWAPPED % name, refresh=True)
+
+
+def _watch_drive(j):
+    """While a job works on a drive: if the drive is pulled out or swapped, stop the job, so it can't go on with another."""
+    held = [h for h in (disk_held.get(j.get(k)) for k in ("dev", "dev2") if j.get(k)) if h]
+
+    def run():
+        while held and j["state"] == "running":
+            for h in held:
+                if not h.same():
+                    j["gone"] = h.name
+                    try:
+                        sdimg_stop(j)
+                    except Fail:
+                        pass
+                    return
+            time.sleep(0.5)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _gone_msg(j):
+    """The end of a job whose drive was pulled out or swapped, in words"""
+    if j["kind"] == "ventoy":
+        wrote = j["phase"] not in ("starting", "checking")
+    else:
+        wrote = j.get("op") in ("restore", "write") and re.search(r"(?m)^== (?:Writing |Partitioning )", j.get("log") or "")
+    return SWAPPED % j["gone"] + (" The one that was pulled out is incomplete now: write it again before you use it." if wrote
+                                  else " Nothing was written to it.")
+
+
+def _on_disk(path, disk):
+    """Is this file or folder on that drive?"""
+    path, best, kn = os.path.realpath(path), "", ""
+    for k, mp, fst, src in mounts():
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best):
+            best, kn = mp, k
+    return bool(kn) and disk["name"] in parent_disks(kn)
 
 
 def _unmount_all(disk):
@@ -6204,18 +6757,6 @@ def _unmount_all(disk):
             if code:
                 raise Fail(409, "Couldn't unmount %s: %s. Close anything using it (a terminal in that folder, "
                                 "a program) and try again." % (mp, out.strip()[-200:].rstrip(".") or "busy"))
-            _rm_mountdir(mp)
-
-
-def _unmount_user(disk):
-    """A system drive: unmount only its partitions in /media, /mnt, ...; the ones the system uses stay as they are."""
-    for p in disk["parts"]:
-        if p.get("inUse"):
-            continue
-        for mp in sorted(p["mounts"], key=len, reverse=True):
-            code, out = run_root(["umount", mp], ok=None)
-            if code:
-                raise Fail(409, "Couldn't unmount %s: %s. Close anything using it and try again." % (mp, out.strip()[-200:].rstrip(".") or "busy"))
             _rm_mountdir(mp)
 
 
@@ -6245,6 +6786,20 @@ def _wait_parts(disk_name, want=None, timeout=8):
             return names
         time.sleep(0.2)
     return None
+
+
+def _sure(disk, n, start, size=None, code=409):
+    """Right before something is written to partition n: does the kernel's partition n start where it should? After a
+    change to the table the kernel can still have the old partitions, and then /dev/sdb2 is somewhere else."""
+    end = time.time() + 8
+    while True:
+        at = next((v for v in _kernel_parts(disk["name"]).values() if v[0] == n), None)
+        if at and at[1] == start and (size is None or at[2] == size) and os.path.exists(part_path(disk["name"], n)):
+            return
+        if time.time() > end:
+            raise Fail(code, "The Pi doesn't see partition %d of %s where the partition table has it, so it was left alone. Unplug the "
+                            "drive, plug it in again and look at it." % (n, disk["name"]), refresh=True)
+        time.sleep(0.2)
 
 
 def _reread(disk):
@@ -6305,13 +6860,13 @@ def make_fs(dev, fs, label):
         args = ["mkfs.ext4", "-F", "-q"] + (["-L", label] if label else [])
         if uid > 0:
             args += ["-E", "root_owner=%d:%d" % (uid, gid)]          # your user owns the new drive's top folder
-        run_root(args + [dev], timeout=3600)
+        run_root(args + [dev], timeout=None)
     elif fs == "fat32":
-        run_root(["mkfs.vfat", "-F", "32"] + (["-n", label] if label else []) + [dev], timeout=3600)
+        run_root(["mkfs.vfat", "-F", "32"] + (["-n", label] if label else []) + [dev], timeout=None)
     elif fs == "exfat":
-        run_root(["mkfs.exfat"] + (["-L", label] if label else []) + [dev], timeout=3600)
+        run_root(["mkfs.exfat"] + (["-L", label] if label else []) + [dev], timeout=None)
     elif fs == "ntfs":
-        run_root(["mkfs.ntfs", "-f", "-Q"] + (["-L", label] if label else []) + [dev], timeout=3600)
+        run_root(["mkfs.ntfs", "-f", "-Q"] + (["-L", label] if label else []) + [dev], timeout=None)
 
 
 def set_part_type(disk, partn, fs):
@@ -6643,7 +7198,9 @@ def ventoy_run(j):
             args = ["-I", "-s" if j["secure"] else "-S", "-L", j["label"]] + (["-g"] if j["gpt"] else []) \
                 + (["-r", str(j["reserve"])] if j["reserve"] else [])
         j["phase"] = "writing" if j["mode"] == "update" else "partitioning"
-        p = popen_root(["/bin/sh", vdir + "/Ventoy2Disk.sh"] + args + [j["path"]], cwd=vdir, stdin=True)
+        _still(j["dev"])                             # (looking at it took a moment: still the same drive?)
+        p = popen_root(["/bin/sh", vdir + "/Ventoy2Disk.sh"] + args + [j["path"]], cwd=vdir, stdin=True, unit=j["unit"], session=True)
+        j["pid"] = p.pid
         p.stdin.write(b"y\ny\ny\n")
         p.stdin.close()
         buf, t0 = [], time.time()
@@ -6678,7 +7235,7 @@ def ventoy_run(j):
         end = "done"
         log("admin: Ventoy", j["mode"], j["version"], "on", j["path"])
     except Fail as e:
-        j["error"] = e.msg
+        j["error"] = _gone_msg(j) if j.get("gone") else e.msg
     except OSError as e:
         j["error"] = "Ventoy failed: %s" % os_msg(e)
     finally:
@@ -6962,9 +7519,9 @@ def _parted_talk(path, args, direct):
     return out
 
 
-def parted_resize(path, partn, end, info=None, direct=False):
+def parted_resize(path, partn, end, info=None, direct=False, keep_box=False):
     """Move the end of a partition with parted (last byte: end), then check that parted really did it. A logical
-    partition's extended partition is made to fit too (bigger first, smaller after)."""
+    partition's extended partition is made to fit too (bigger first, smaller after; keep_box: it's never made smaller)."""
     info = info or parted_info(path, direct)
     cur = next((x for x in info["parts"] if x["partn"] == partn), None)
     if not cur:
@@ -6978,7 +7535,7 @@ def parted_resize(path, partn, end, info=None, direct=False):
         parted_change(path, ["unit", "B", "resizepart", partn, "%dB" % end], direct)
     last = max(x["end"] for x in info["parts"] if x["partn"] > 4 and x["partn"] != partn) if box and any(
         x["partn"] > 4 and x["partn"] != partn for x in info["parts"]) else 0
-    if box and max(end, last) < box["end"]:
+    if box and max(end, last) < box["end"] and not keep_box:
         parted_change(path, ["unit", "B", "resizepart", box["partn"], "%dB" % max(end, last)], direct)
     now = next((x for x in parted_info(path, direct)["parts"] if x["partn"] == partn), None)
     if not now or now["start"] != cur["start"] or now["end"] != end:
@@ -7041,6 +7598,7 @@ class SdJob:
         self.loops, self.mnts, self.fds = [], [], []
         self.work = tempfile.mkdtemp(prefix="pi-manager-sd-", dir="/run" if os.access("/run", os.W_OK) else None)
         self.part = None                              # (folder fd, name) of a half-made file to remove
+        self.wrote = None                             # the drive, while an image is being written to it
         self.warned = []
 
     def warn(self, msg):
@@ -7105,6 +7663,12 @@ class SdJob:
             try:
                 os.close(fd)
             except OSError:
+                pass
+        if self.wrote:                                # stopped half-way: at least the Pi shows what's really on it now
+            try:
+                self.same(self.wrote)
+                self.tell_kernel(self.wrote)
+            except Exception:  # noqa
                 pass
         for d in os.listdir(self.work):
             try:
@@ -7468,8 +8032,25 @@ class SdJob:
             raise Fail(403, "%s can't be used here: %s." % (d["name"], d["protect"]))
         return d
 
+    def grab(self, flags):
+        """The drive, open, and still the one that was chosen. What's opened here stays that drive, whatever is plugged in later."""
+        d = self.disk()
+        try:
+            fd = os.open(d["path"], flags | os.O_CLOEXEC)
+        except OSError as e:
+            raise Fail(409, "%s is in use or was unplugged (%s)." % (d["name"], os_msg(e)))
+        self.fds.append(fd)
+        self.disk()
+        return d, fd
+
+    def same(self, d):
+        """Before the drive is opened by its name again: does the name still mean it?"""
+        if disk_seq(d["name"]) != self.s.get("seq", ""):
+            raise Fail(409, SWAPPED % d["name"])
+
     def backup(self):
-        s, disk = self.s, self.disk()
+        s = self.s
+        disk, src = self.grab(os.O_RDONLY)
         d = self.folder(s["out"][:-1])
         name = s["out"][-1]
         comp = SD_COMP.get(s.get("compress") or "")
@@ -7516,8 +8097,6 @@ class SdJob:
         fd = self.new_part(d, name)
         full = whole + (MIB if info["table"] == "gpt" else 0)
         os.ftruncate(fd, full)
-        src = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC)
-        self.fds.append(src)
         _sd_step("Copying the boot files")
         self.copy(src, fd, 0, p["start"])
         if smart:
@@ -7676,7 +8255,8 @@ class SdJob:
         return max(ends) * 512
 
     def restore(self):
-        s, disk = self.s, self.disk()
+        s = self.s
+        disk, dst = self.grab(os.O_RDWR | os.O_EXCL)      # held from the start: checking the image first can take minutes
         d, fd = self.open_img(s["img"])
         name = s["img"][-1]
         _sd_step("Reading the image")
@@ -7692,12 +8272,8 @@ class SdJob:
         want = self.sidecar(d, name) if s.get("verify", True) else None
         if want and self.hash(fd, "Checking the image against its checksum") != want:
             raise Fail(400, "The image doesn't match its checksum file (%s.sha256), so it's damaged. Nothing was changed." % name)
-        try:
-            dst = os.open(disk["path"], os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
-        except OSError as e:
-            raise Fail(409, "%s is in use (%s)." % (disk["name"], os_msg(e)))
-        self.fds.append(dst)
         _sd_step("Writing the image to the card")
+        self.wrote = disk
         f, p = self.reader(fd, name)
         h, pos, synced = hashlib.sha256(), 0, 0
         try:
@@ -7713,12 +8289,15 @@ class SdJob:
                         break
                 h.update(b)
                 o = 0
-                while o < len(b):
-                    o += os.pwrite(dst, b[o:], pos + o)
-                pos += len(b)
-                if pos - synced >= 64 << 20:          # write it through as it goes, so the progress is real
-                    os.fdatasync(dst)
-                    synced = pos
+                try:
+                    while o < len(b):
+                        o += os.pwrite(dst, b[o:], pos + o)
+                    pos += len(b)
+                    if pos - synced >= 64 << 20:      # write it through as it goes, so the progress is real
+                        os.fdatasync(dst)
+                        synced = pos
+                except OSError as e:                  # (a drive that was pulled out can answer "no space left")
+                    raise self.dead(e, pos)
                 at = os.lseek(fd, 0, os.SEEK_CUR) if p else pos
                 _sd_prog(min(at, fsize - 1), fsize)
             if p:
@@ -7732,7 +8311,10 @@ class SdJob:
                 p.wait()
                 p.stderr.close()
         _sd_step("Finishing the writing")
-        os.fsync(dst)
+        try:
+            os.fsync(dst)
+        except OSError as e:
+            raise self.dead(e, pos)
         if s.get("verify", True):
             _sd_step("Checking the card against the image")
             try:
@@ -7742,7 +8324,10 @@ class SdJob:
             os.posix_fadvise(dst, 0, 0, os.POSIX_FADV_DONTNEED)
             h2, at = hashlib.sha256(), 0
             while at < pos:
-                b = os.pread(dst, min(4 << 20, pos - at), at)
+                try:
+                    b = os.pread(dst, min(4 << 20, pos - at), at)
+                except OSError as e:
+                    raise self.dead(e, at)
                 if not b:
                     break
                 h2.update(b)
@@ -7754,11 +8339,18 @@ class SdJob:
         gpt = gpt_fit(dst, disk["size"])
         os.close(dst)
         self.fds.remove(dst)
+        self.same(disk)
         self.tell_kernel(disk)
+        self.wrote = None
         if s.get("expand", True):
             self.grow(disk, gpt)
         _sd_run(["sync"], ok=None, quiet=True)
         _sd_say("Restored %s to %s" % (name, disk["name"]))
+
+    def dead(self, e, at):
+        why = "" if e.errno == errno.ENOSPC else " (%s)" % os_msg(e)       # (what Linux says for a drive that's gone)
+        return Fail(500, "The card stopped answering at about %s%s. It was unplugged, or the card, its reader or the cable is failing. "
+                         "The card is incomplete now: restore the image to it again before you use it." % (_hsize(at), why))
 
     def tell_kernel(self, disk):
         _sd_run(["blockdev", "--rereadpt", disk["path"]], ok=None, quiet=True)
@@ -7783,16 +8375,14 @@ class SdJob:
             time.sleep(0.3)
         if end <= p["end"] + 1:
             return _sd_say("  it already fills the card")
+        self.same(disk)
+        _sure(disk, p["partn"], p["start"], p["size"], 500)       # (never the old layout's partition of that number)
         if not self.fsck(node, True):
             raise Fail(500, "The image was written, but its file system has errors, so it wasn't grown.")
         parted_resize(disk["path"], p["partn"], end - 1, info, True)
         self.tell_kernel(disk)
-        t = time.time() + 15
-        kn = "/sys/class/block/%s/size" % os.path.basename(node)
-        while int(_sys(kn, "0") or 0) * 512 != end - p["start"] and time.time() < t:
-            time.sleep(0.3)
-        while not os.path.exists(node) and time.time() < t:
-            time.sleep(0.3)
+        self.same(disk)
+        _sure(disk, p["partn"], p["start"], end - p["start"], 500)
         _sd_run(["resize2fs", node])
         self.fsck(node, True)
 
@@ -7867,9 +8457,7 @@ class SdJob:
             self.check_parts(fd)
             checked.append("file systems")
         if s.get("dev"):
-            disk = self.disk()
-            src = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC)
-            self.fds.append(src)
+            disk, src = self.grab(os.O_RDONLY)
             _sd_step("Comparing the image with the card")
         else:
             src = None
@@ -8006,7 +8594,7 @@ ISOIMG_BIN = CFG.get("isoimager_bin") or "/usr/local/sbin/isoimager"
 ISOIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "isoimager.sha256")  # SHA-256 of the copy Pi-Manager installed (root-only)
 ISOIMG_REPO = str(CFG.get("isoimager_repo") or "amec0e/ISOImager")  # new versions of ISOImager: the main branch of this repo
 ISOIMG_REPO_PATH = "linux/isoimager"
-_iso_latest = {"t": 0, "v": None, "url": None, "err": None}
+_iso_latest = {"key": "isoimager", "t": 0, "v": None, "url": None, "err": None}
 
 # The tools Pi-Manager installs from their own GitHub repos: what the page calls them, where they go and come from.
 GH_TOOLS = {
@@ -8028,7 +8616,7 @@ def tool_info(key, remote=False, fresh=False):
     out = {"installed": inst, "path": t["bin"], "repo": t["repo"], "repoPath": t["path"]}
     if remote:
         lv, url, err = gh_version(t["repo"], t["cache"], fresh, "a new " + t["name"])
-        out.update(latest=lv, url=url, latestErr=err, remote=bool(lv and (not inst or _vtuple(lv) > _vtuple(inst))))
+        out.update(latest=lv, url=url, latestErr=err, checked=t["cache"].get("ok"), remote=bool(lv and (not inst or _vtuple(lv) > _vtuple(inst))))
     return out
 
 
@@ -8168,6 +8756,9 @@ def sdimg_line(j, line, buf, warns):
         j["error"] = line[6:].strip()[:600]
 
 
+SD_WRITING = "== Writing the image to the card"
+
+
 def sdimg_run(j):
     """Start a job's process and follow what it prints."""
     end = "error"
@@ -8188,9 +8779,11 @@ def sdimg_run(j):
             end = "done"
             j["error"] = None
             log("admin: SD Imager", j["op"], "finished:", j["src"])
+        elif j.get("gone"):
+            j["error"] = _gone_msg(j)
         elif j["cancel"] or p.returncode in (143, -15):
             end = "cancelled"
-            j["error"] = ("Stopped. The card is incomplete now: restore an image to it again before you use it." if j["op"] == "restore" and j["steps"] > 1
+            j["error"] = ("Stopped. The card is incomplete now: restore an image to it again before you use it." if j["op"] == "restore" and SD_WRITING in "\n".join(buf)
                           else "Stopped. The image can still be used, but it may already have been changed." if j["op"] in ("shrink", "expand")
                           else "Stopped. Nothing was left behind.")
         elif not j.get("error"):
@@ -8433,9 +9026,12 @@ def isoimg_run(j):
             end = "done"
             j["error"] = None
             log("admin: isoimager", j["op"], "finished:", j["src"])
+        elif j.get("gone"):
+            j["error"] = _gone_msg(j)
         elif j["cancel"] or p.returncode in (129, 130, 143):
             end = "cancelled"
-            j["error"] = "Stopped. ISOImager cleaned up after itself."
+            j["error"] = "Stopped. " + ("The stick is incomplete now: write it again before you use it." if j["op"] == "write" and re.search(
+                r"(?m)^== (?:Writing |Partitioning )", "\n".join(buf)) else "ISOImager cleaned up after itself.")
         else:
             if not j.get("error"):
                 # its own closing lines say only that it failed: the line before them says why (a check that
@@ -11649,7 +12245,8 @@ class H(BaseHTTPRequestHandler):
         if ADMIN:
             return self._admin_api(ep)
         tok = self._token()
-        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job", "storage", "storage/power", "versions/autorefresh", "requests"))   # polling doesn't keep you signed in
+        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job", "storage", "storage/power", "requests")
+                           and not (ep == "versions/check" and self._q("auto")) and not (ep == "versions/checknow" and not write))   # polling doesn't keep you signed in
         # admin mode as the request came in, for the activity log: a one-change unlock has ended by the time it's logged
         self._act_admin = (("system" if sess.get("elev_sys") else "once" if sess.get("elev_once") else "timed")
                            if sess and elev_left(sess) else None)
@@ -11765,7 +12362,7 @@ class H(BaseHTTPRequestHandler):
             if d.get("once") is not True or sess.get("elev_once") or sess.get("elev_sys"):
                 self._admin_lock(sess)                   # once: the page ending a one-change unlock; admin mode
             return self._json(200, {"ok": True, "admin": elev_left(sess)})   # unlocked for 10 minutes stays
-        if ep in ("versions/job", "versions/autorefresh", "storage/power") and os.path.exists(CFG["admin_socket"]):
+        if ep in ("versions/job", "versions/checknow", "storage/power") and os.path.exists(CFG["admin_socket"]):
             return self._to_admin(sess, elev=False)      # updates run in the root helper
         if ep == "settings" and m in ("GET", "HEAD"):
             return self._settings(sess)
@@ -11859,6 +12456,8 @@ class H(BaseHTTPRequestHandler):
                 c.putheader(k, v)
             c.putheader("Content-Length", str(length))
             c.endheaders()
+            if re.match(re.escape(CFG["prefix"]) + r"/api/(disk|storage)/", path):
+                c.sock.settimeout(None)              # resizing or emptying a big, slow drive can take hours
         except OSError:
             c.close()
             raise Fail(503, "Admin mode isn't available right now (the pi-manager-admin service isn't running).")
@@ -12027,7 +12626,7 @@ class H(BaseHTTPRequestHandler):
     def _settings(self, sess):
         idle, hours, days = sess_cfg()
         d = {"me": {"name": sess.get("user") or "", "admin": may(sess, "admin"), "terminal": may(sess, "terminal")},
-             "session": {"idle": idle, "hours": hours, "days": days}, "sshKeep": ssh_keep(), "pwMin": PW_MIN, "helper": os.path.exists(CFG["admin_socket"]),
+             "session": {"idle": idle, "hours": hours, "days": days}, "sshKeep": ssh_keep(), "pwMin": PW_MIN, "helper": os.path.exists(CFG["admin_socket"]), "updates": check_info(),
              "linux": user_name(os.getuid()), "remembered": bool(sess.get("remember"))}
         if may(sess, "admin"):
             now = time.time()
@@ -12207,7 +12806,7 @@ class H(BaseHTTPRequestHandler):
             return self._term_spawn_root()          # (checks admin mode for root shells itself)
         if ep == "settings/password" and m == "POST":
             return self._set_password()             # (checks the current password itself)
-        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "versions/autorefresh", "storage/power", "net/state", "net/job", "ssh", "ssh/key/public", "ssh/preview") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
+        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "versions/checknow", "storage/power", "net/state", "net/job", "ssh", "ssh/key/public", "ssh/preview") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
             return self._dispatch(ep)                  # listing drives and layouts, checking/stopping a write: no admin needed
         if ep in ("zip/status", "zip/cancel", "zip/jobs", "zip/dismiss"):   # only the signed-in file manager can reach this socket,
             return self._dispatch(ep)                  # and the job id is a random 64-bit value it was given
@@ -12361,6 +12960,11 @@ class H(BaseHTTPRequestHandler):
             new[k] = v
         if isinstance(d.get("signup"), bool):
             new["signup"] = d["signup"]
+        if "updates" in d:
+            u = d["updates"]
+            if not isinstance(u, dict) or _sched(u) != u:
+                raise Fail(400, "That time for looking for updates isn't possible.")
+            new["updates"] = dict(u, since=int(time.time()))
         conf_write(SETTINGS_FILE, new)
         return self._json(200, {"ok": True})
 
@@ -12377,7 +12981,7 @@ class H(BaseHTTPRequestHandler):
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
                   "image/status": self.api_image_status,
                   "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "isoimager/info": self.api_isoimg_info,
-                  "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
+                  "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/checknow": self.api_versions_checknow, "versions/changes": self.api_versions_changes,
                   "net/state": self.api_net_state, "net/job": self.api_net_job, "storage/power": self.api_disk_power, "ssh": self.api_ssh, "ssh/backup/get": self.api_ssh_backup_get,
                   "ssh/key/get": self.api_ssh_key_get, "ssh/key/public": self.api_ssh_key_public}.get(ep)
             if fn:
@@ -12397,7 +13001,7 @@ class H(BaseHTTPRequestHandler):
                   "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
                   "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start, "isoimager/start": self.api_isoimg_start,
                   "isoimager/pick": self.api_isoimg_pick,
-                  "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/autorefresh": self.api_versions_autorefresh, "versions/isoimager": self.api_versions_isoimager,
+                  "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/checknow": self.api_versions_checknow, "versions/isoimager": self.api_versions_isoimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
                   "settings/users/add": self.api_user_add, "settings/users/approve": self.api_user_approve, "settings/users/delete": self.api_user_delete, "settings/users/password": self.api_user_password,
                   "ssh/apply": self.api_ssh_apply, "ssh/preview": self.api_ssh_preview, "ssh/reset": self.api_ssh_reset, "ssh/key/add": self.api_ssh_key_add, "ssh/key/delete": self.api_ssh_key_delete,
@@ -12777,7 +13381,7 @@ class H(BaseHTTPRequestHandler):
 
     def api_storage(self):
         return self._json(200, {"disks": disks(), "tools": fs_tools(), "fsNames": FS_NAMES, "labelMax": LABEL_MAX,
-                                "flags": FLAGS, "root": ADMIN, "busy": dict(disk_busy), "bootCopy": boot_from_copy(),
+                                "flags": FLAGS, "root": ADMIN, "busy": dict(disk_busy), "applied": dict(applied), "bootCopy": boot_from_copy(),
                                 "bootGuard": dict(boot_guard_note) or None})
 
     def api_storage_bootfix(self, d):
@@ -12800,6 +13404,13 @@ class H(BaseHTTPRequestHandler):
 
     def api_storage_mount(self, d):
         disk = disk_for_change(d, destructive=False, sys=True)
+        _claim(disk["name"], "a partition is being mounted")     # (never while something else works on the drive)
+        try:
+            return self._mount(disk, d)
+        finally:
+            _release(disk["name"])
+
+    def _mount(self, disk, d):
         p = self._part_of(disk, d)
         if p["mounts"]:
             return self._json(200, {"ok": True, "mountpoint": p["mounts"][0], "already": True})
@@ -12824,18 +13435,28 @@ class H(BaseHTTPRequestHandler):
         p = self._part_of(disk, d)
         if not p["mounts"]:
             return self._json(200, {"ok": True, "already": True})
-        _unmount_all({"name": disk["name"], "mounts": [], "parts": [p]})
+        _claim(disk["name"], "a partition is being unmounted")
+        try:
+            _unmount_all({"name": disk["name"], "mounts": [], "parts": [p]})
+        finally:
+            _release(disk["name"])
         log("admin: unmounted", p["path"], "from", self._ip())
         return self._json(200, {"ok": True})
 
     def api_storage_eject(self, d):
         disk = disk_for_change(d, destructive=False)
-        _claim(disk["name"], "being removed")
+        near = [n for n in _same_device(disk["name"]) if n in disk_busy]
+        if near:
+            raise Fail(409, "%s is in the same device (a card reader or dock), and it's busy: %s. Switching %s off would cut that off, so "
+                            "wait for it to finish." % (near[0], disk_busy[near[0]], disk["name"]))
+        disk = _take(disk, "being removed", quiet=False, use="removed")
         try:
-            _unmount_all(disk)
-            run_root(["sync"], ok=None)
+            run_root(["sync"], ok=None, timeout=None)
+            _not_in_use(disk, "removed")
+            _still(disk["name"])
             powered = False
-            if disk["kind"] in ("usb", "sata", "disk"):
+            others = [n for n in _same_device(disk["name"]) if _users_of({"name": n})]
+            if disk["kind"] in ("usb", "sata", "disk") and not others:
                 if tool("udisksctl"):
                     powered = run_root(["udisksctl", "power-off", "-b", disk["path"], "--no-user-interaction"], ok=None)[0] == 0
                 if not powered and os.path.exists("/sys/block/%s/device/delete" % disk["name"]):
@@ -12843,7 +13464,7 @@ class H(BaseHTTPRequestHandler):
         finally:
             _release(disk["name"])
         log("admin: safely removed", disk["path"], "from", self._ip())
-        return self._json(200, {"ok": True, "poweredOff": powered})
+        return self._json(200, {"ok": True, "poweredOff": powered, "others": others})
 
     # -- partition manager
     def api_disk_layout(self):
@@ -12851,10 +13472,8 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, dict(parted_info(disk["path"]), flagNames=FLAGS))
 
     def _change(self, d, what, fn):
-        disk = disk_for_change(d, sys=True)
-        _claim(disk["name"], what)
+        disk = _take(disk_for_change(d), what)
         try:
-            (_unmount_user if disk["protect"] else _unmount_all)(disk)
             res = fn(disk) or {}
         finally:
             _release(disk["name"])
@@ -12878,8 +13497,7 @@ class H(BaseHTTPRequestHandler):
         return self._change(d, "resized a partition on", lambda disk: pm_op(disk, dict(d, op="resize")))
 
     def api_disk_flag(self, d):
-        disk = disk_for_change(d, destructive=False, sys=True)
-        _claim(disk["name"], "changing a flag")
+        disk = _take(disk_for_change(d, destructive=False), "changing a flag", quiet=False, unmount=False)
         try:
             pm_op(disk, dict(d, op="flag"))
         finally:
@@ -12893,19 +13511,22 @@ class H(BaseHTTPRequestHandler):
         ops = d.get("ops")
         if not isinstance(ops, list) or not 1 <= len(ops) <= 40 or any(not isinstance(o, dict) or o.get("op") not in PM_OPS for o in ops):
             raise Fail(400, "Bad request.")
-        disk = disk_for_change(d, sys=True)
-        _claim(disk["name"], "applying %d change%s" % (len(ops), "" if len(ops) == 1 else "s"))
+        rid = str(d.get("id") or "") if re.match(r"^[0-9a-f]{8,32}\Z", str(d.get("id") or "")) else None
+        disk = _take(disk_for_change(d), "applying %d change%s" % (len(ops), "" if len(ops) == 1 else "s"))
         # Which partition each number on the page means, by where it starts: on an MBR drive, deleting partition 5 makes
         # 6 into 5, so a number alone would point at the wrong one after that.
         done, where, results = 0, {p["partn"]: p["start"] for p in disk["parts"]}, []
         try:
-            (_unmount_user if disk["protect"] else _unmount_all)(disk)
             for o in ops:
                 o = dict(o)
-                cur = find_disk(disk["name"])
-                if not cur:
-                    raise Fail(404, "The drive went away.")
                 try:
+                    cur = find_disk(disk["name"])
+                    if not cur:
+                        raise Fail(404, "the drive went away.")
+                    _still(disk["name"])                 # (never on with the next change on another drive)
+                    if cur["protect"]:
+                        raise Fail(403, "%s can't be changed any more: %s." % (cur["name"], cur["protect"]))
+                    _unmount_all(cur)                    # something may have mounted a new partition meanwhile
                     if "partn" in o:
                         try:
                             n = int(o["partn"])
@@ -12931,6 +13552,13 @@ class H(BaseHTTPRequestHandler):
                 results.append(r)
                 done += 1
                 log("admin: partition queue", "%d/%d" % (done, len(ops)), PM_OPS[o["op"]], disk["path"], "from", self._ip())
+            _applied(rid, status=200, done=done)
+        except Fail as f:
+            _applied(rid, status=f.code, error=f.msg, done=done)
+            raise
+        except BaseException:
+            _applied(rid, status=500, error="It stopped before it was finished.", done=done)
+            raise
         finally:
             _release(disk["name"])
         return self._json(200, {"ok": True, "done": done, "results": results})
@@ -12995,6 +13623,8 @@ class H(BaseHTTPRequestHandler):
             iso, parts = _iso_file(d.get("iso"), "an ISO", (".iso",))
             chk = _iso_check_arg(d, "check", "the checksum file")
             disk = _sdimg_disk(d, write=True)            # never a protected drive; type its name; not read-only
+            if _on_disk(iso, disk):
+                raise Fail(400, "The ISO is on %s itself, which would be erased. Copy it to another drive first." % disk["name"], noAdmin=True)
             opts.append("--yes")
             if chk:
                 opts += ["--check", chk]
@@ -13026,6 +13656,8 @@ class H(BaseHTTPRequestHandler):
                 disk2 = _sdimg_disk(d, write=False)
                 if disk2["protect"]:
                     raise Fail(403, "%s can't be used here: %s." % (disk2["name"], disk2["protect"]), noAdmin=True)
+                if _on_disk(iso, disk2):
+                    raise Fail(400, "The ISO is on %s itself. Choose the drive it was written to." % disk2["name"], noAdmin=True)
                 pos.append(disk2["path"])
             src = "/" + "/".join(parts)
             extra["isoSize"] = os.path.getsize(iso)
@@ -13063,9 +13695,10 @@ class H(BaseHTTPRequestHandler):
             src, dest = drv["name"], "/" + "/".join(oparts)
             extra["discSize"] = drv["size"]
             extra["env"] = _iso_owner_env(oparts)
-        for dk in (disk, disk2):
-            if dk:
-                _claim(dk["name"], "ISOImager is using it")
+        if op == "backup":
+            _claim(disk["name"], "ISOImager is using it")          # a CD or DVD drive: only read
+        elif disk or disk2:                              # (it keeps desktops from mounting the stick itself)
+            _take(disk or disk2, "ISOImager is using it", quiet=False, use="used")
         argv = [op] + opts + ["--"] + pos
         jid = secrets.token_hex(8)
         j = dict({"id": jid, "kind": "isoimager", "op": op, "dev": disk and disk["name"], "dev2": disk2 and disk2["name"], "src": src,
@@ -13075,6 +13708,7 @@ class H(BaseHTTPRequestHandler):
         with lock:
             image_prune(time.time())
             images[jid] = j
+        _watch_drive(j)
         log("admin: isoimager", op, src, "from", self._ip())
         threading.Thread(target=isoimg_run, args=(j,), daemon=True).start()
         return self._json(200, image_job_public(j))
@@ -13103,6 +13737,8 @@ class H(BaseHTTPRequestHandler):
             fd = open_dir(folder)
             st = os.fstat(fd)
             os.close(fd)
+            if _on_disk(os.path.join(ROOT, *folder), disk):
+                raise Fail(400, "That folder is on the card itself, and a card can't be backed up onto itself. Choose a folder on another drive.", noAdmin=True)
             comp = str(d.get("compress") or "")
             if comp and comp not in SD_COMP:
                 raise Fail(400, "Compression should be none, gz, xz or zstd.")
@@ -13116,6 +13752,8 @@ class H(BaseHTTPRequestHandler):
         elif op == "restore":
             _img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
             disk = _sdimg_disk(d, write=True)
+            if _on_disk(_img, disk):
+                raise Fail(400, "The image is on %s itself, which would be erased. Copy it to another drive first." % disk["name"], noAdmin=True)
             spec.update(img=parts, expand=bool(d.get("expand", True)), verify=bool(d.get("verify", True)))
             src, dest = "/" + "/".join(parts), disk["name"]
         elif op in ("shrink", "expand"):
@@ -13133,21 +13771,14 @@ class H(BaseHTTPRequestHandler):
             spec["img"] = parts
             if d.get("dev"):
                 disk2 = _sdimg_disk(d, write=False)
+                if _on_disk(_img, disk2):
+                    raise Fail(400, "The image is on %s itself. Choose the card it was written to or made from." % disk2["name"], noAdmin=True)
                 spec["dev"] = disk2["name"]
             src = "/" + "/".join(parts)
-        for dk in (disk, disk2):
-            if dk:
-                _claim(dk["name"], "SD Imager is using it")
-                spec.update(dev=dk["name"], fp=dk["fp"])
-        try:
-            for dk in (disk, disk2):
-                if dk:
-                    _unmount_all(dk)                    # read or written as a whole, so nothing may change on it meanwhile
-        except BaseException:
-            for dk in (disk, disk2):
-                if dk:
-                    _release(dk["name"])
-            raise
+        dk = disk or disk2
+        if dk:                                           # read or written as a whole, so nothing may change on it meanwhile
+            _take(dk, "SD Imager is using it", use="used")
+            spec.update(dev=dk["name"], fp=dk["fp"], seq=disk_seq(dk["name"]))
         jid = secrets.token_hex(8)
         j = {"id": jid, "kind": "sdimg", "op": op, "dev": disk and disk["name"], "dev2": disk2 and disk2["name"], "src": src, "dest": dest,
              "state": "running", "phase": "Starting\u2026", "done": 0, "total": 0, "written": 0, "speed": 0, "steps": 0, "warnings": [],
@@ -13156,6 +13787,7 @@ class H(BaseHTTPRequestHandler):
         with lock:
             image_prune(time.time())
             images[jid] = j
+        _watch_drive(j)
         log("admin: SD Imager", op, src, "from", self._ip())
         threading.Thread(target=sdimg_run, args=(j,), daemon=True).start()
         return self._json(200, image_job_public(j))
@@ -13198,20 +13830,20 @@ class H(BaseHTTPRequestHandler):
     def api_versions_check(self):
         pk = packages_state()
         vt = ventoy_installed()
-        latest, err = ventoy_latest()
+        fresh = self._q("fresh") == "1"                  # (only when the root helper isn't there to do the checking)
+        latest, err = ventoy_latest(fresh)
         sup, why = ventoy_support()
-        fresh = self._q("fresh") == "1"
         pv, purl, perr = pm_latest(fresh)
         su = self_update_status()
         if su and su.get("state") == "done" and _vtuple(str(su.get("version") or "0.0.0")) <= _vtuple(VERSION):   # it worked: nothing to say
             su = None
-        return self._json(200, {"fileManager": VERSION, "self": {"latest": pv, "url": purl, "error": perr, "repo": UPDATE_REPO,
+        return self._json(200, {"fileManager": VERSION, "check": check_info(), "self": {"latest": pv, "url": purl, "error": perr, "checked": _pm_latest.get("ok"), "repo": UPDATE_REPO,
                                                                  "newer": bool(pv and _vtuple(pv) > _vtuple(VERSION)),
                                                                  "last": su and {k: su.get(k) for k in ("version", "state", "rc", "started", "ended", "log")}},
-                                "packages": pk, "listsTime": apt_lists_time(),
+                                "packages": pk, "listsTime": apt_checked(),
                                 "isoimager": isoimg_info(True, fresh),
                                 "sizes": install_sizes(pk, bool(sup and not vt)),
-                                "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "supported": sup,
+                                "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "checked": _vt_latest.get("ok"), "supported": sup,
                                            "newer": bool(vt and latest and _vtuple(latest) > _vtuple(vt["version"]))}})
 
     def _upd_start(self, kind, fn, **extra):
@@ -13232,25 +13864,16 @@ class H(BaseHTTPRequestHandler):
 
     def _upd_public(self, j):
         return {k: j.get(k) for k in ("id", "kind", "state", "phase", "error", "log", "pkgs", "version", "started", "ended", "dismissed",
-                                      "step", "item", "pct", "done", "total", "items", "itemsDone", "fails", "auto")}
+                                      "step", "item", "pct", "done", "total", "items", "itemsDone", "fails")}
 
-    def api_versions_refresh(self, d):
-        return self._upd_start("refresh", apt_refresh_run, items=[])
-
-    def api_versions_autorefresh(self, d):
-        """The dashboard's own refresh when it's first opened. It needs no admin password, since all it can do is
-        "apt-get update" (reading the lists again), at most twice an hour, and not while anything else is running."""
+    def api_versions_checknow(self, d=None):
+        """Check for updates on the Versions card (POST), and how far that is (GET). It needs no admin password: all it can do
+        is ask GitHub for version numbers and have apt read its lists again, and not while anything else is running."""
         if not ADMIN:
             raise Fail(503, "The admin helper isn't running.")
-        with lock:
-            j = upd_job.get("job")
-            busy = bool(j and j["state"] == "running") or ventoy_dl.get("job", {}).get("state") == "running"
-            due = time.time() - max(apt_fresh["t"], apt_fresh.get("try", 0)) > 1800
-            if due and not busy:
-                apt_fresh["try"] = time.time()
-        if busy or not due or not tool("apt-get"):
-            return self._json(200, {"started": False, "busy": busy})
-        self._upd_start("refresh", apt_refresh_run, items=[], auto=True)
+        started = d is not None and upd_check_start("button")
+        j = chk.get("job")
+        return self._json(200, {"started": started, "run": chk["run"], "stage": chk["stage"], "phase": (j or {}).get("phase") or chk["phase"]})
 
     def api_versions_update(self, d):
         """Update packages; with Update all (since 2.27.7) also Ventoy, ISOImager and Pi-Manager, each given as the
@@ -13288,6 +13911,8 @@ class H(BaseHTTPRequestHandler):
                 raise Fail(400, "ISOImager %s is already installed." % (inst or "\u2014"), noAdmin=True, refresh=True)
         if "self" in want and _vtuple(want["self"]) <= _vtuple(VERSION):
             raise Fail(400, "Pi-Manager %s is already the one in use." % VERSION, noAdmin=True, refresh=True)
+        if "self" in want:
+            _drives_idle()
         gh = [k for k in ("ventoy", "isoimager") if k in want]
         order = gh + (["apt"] if pk else []) + (["self"] if "self" in want else [])
 
@@ -13315,8 +13940,9 @@ class H(BaseHTTPRequestHandler):
             raise Fail(400, "Those are already installed.", noAdmin=True)
 
         def get_iso(j):                                  # the newest on its main branch
-            v = isoimg_info(True, True).get("latest")
-            if not v:
+            i = isoimg_info(True, True)
+            v = i.get("latest")
+            if not v or i.get("latestErr"):
                 raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
             j["isoVersion"] = v
             isoimg_github_run(j)
@@ -13327,8 +13953,9 @@ class H(BaseHTTPRequestHandler):
         """Install or update ISOImager from its own GitHub repo: the version the page showed, or the newest."""
         v = str(d.get("version") or "")
         if not v:
-            v = isoimg_info(True, True).get("latest") or ""
-            if not v:
+            i = isoimg_info(True, True)
+            v = i.get("latest") or ""
+            if not v or i.get("latestErr"):
                 raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
         if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
             raise Fail(400, "Bad version.")
@@ -13343,6 +13970,7 @@ class H(BaseHTTPRequestHandler):
             raise Fail(400, "Bad version.")
         if _vtuple(v) <= _vtuple(VERSION):
             raise Fail(400, "Pi-Manager %s is already the one in use." % VERSION, noAdmin=True)
+        _drives_idle()
         return self._upd_start("self", self_update_run, version=v, items=["self"])
 
     def api_versions_ventoy(self, d):
@@ -13536,21 +14164,17 @@ class H(BaseHTTPRequestHandler):
                 raise Fail(501, "GPT needs parted (sudo apt install parted).")
             if not tool("parted") and not tool("fdisk"):
                 raise Fail(501, "Ventoy needs parted or fdisk (sudo apt install parted).")
-        _claim(disk["name"], "Ventoy is being set up")
-        try:
-            _unmount_all(disk)
-        except Exception:
-            _release(disk["name"])
-            raise
+        _take(disk, "Ventoy is being set up")
         jid = secrets.token_hex(8)
         j = {"id": jid, "kind": "ventoy", "dev": disk["name"], "path": disk["path"], "src": "Ventoy " + inst["version"],
              "mode": mode, "version": inst["version"], "gpt": gpt, "secure": bool(d.get("secure", True)), "label": label,
              "reserve": reserve, "state": "running", "phase": "starting", "done": 0, "total": 0, "written": 0, "speed": 0,
              "error": None, "verify": False, "sha256": None, "cancel": False, "log": "", "before": None,
-             "started": time.time(), "ended": None, "vdir": inst["dir"]}
+             "started": time.time(), "ended": None, "vdir": inst["dir"], "unit": "pfm-ventoy-" + jid}
         with lock:
             image_prune(time.time())
             images[jid] = j
+        _watch_drive(j)
         log("admin: Ventoy", mode, "on", disk["path"], "from", self._ip())
         threading.Thread(target=ventoy_run, args=(j,), daemon=True).start()
         return self._json(200, image_job_public(j))
@@ -14736,6 +15360,8 @@ if __name__ == "__main__":
     os.umask(0o022)
     if len(sys.argv) == 3 and sys.argv[1] == "--sdimg-job":
         sys.exit(sdimg_job_main(json.loads(sys.argv[2])))
+    if len(sys.argv) == 3 and sys.argv[1] == "--ask-github":
+        sys.exit(ask_github_main(sys.argv[2].split(",")))
     if ADMIN:
         if os.geteuid() != 0:
             sys.exit("pi-manager: --admin must run as root")
@@ -14754,6 +15380,8 @@ if __name__ == "__main__":
         threading.Thread(target=self_update_tidy, name="update-tidy", daemon=True).start()
         log("version", VERSION, "admin helper ready on", path, "(nothing is unlocked)")
         threading.Thread(target=boot_guard, name="boot-guard", daemon=True).start()
+        threading.Thread(target=hush_tidy, name="hush-tidy", daemon=True).start()
+        threading.Thread(target=upd_check_loop, name="update-schedule", daemon=True).start()
         srv.serve_forever()
     load_sessions()
     if not os.path.exists(FLOG_FILE):

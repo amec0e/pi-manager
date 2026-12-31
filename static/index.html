@@ -151,6 +151,7 @@ Hard disks are asked about once a minute whether they sleep, in a way that doesn
           <div id="verUpAll" class="ver-missing" hidden><span id="verUpTxt"></span><button type="button" class="btn small primary" id="verUpAllBtn">Update all</button></div>
           <div id="verMissing" class="ver-missing" hidden><span id="verMissTxt"></span><button type="button" class="btn small primary" id="verInstAll">Install all</button></div>
           <div id="verFoot" class="ver-foot" hidden></div>
+          <p id="verSched" class="ver-sched" hidden></p>
         </article>
       </div>
     </section>
@@ -333,10 +334,11 @@ Every change is checked by the SSH server itself before it counts. If the server
 
     <section id="settings" hidden>
       <div class="sec-head"><div><h2>Settings</h2></div></div>
-      <nav class="net-tabs" aria-label="Settings"><a href="#settings" id="setTabAccount">Account</a><a href="#settings/users" id="setTabUsers">Users</a><a href="#settings/session" id="setTabSession">Session and Display</a></nav>
+      <nav class="net-tabs" aria-label="Settings"><a href="#settings" id="setTabAccount">Account</a><a href="#settings/users" id="setTabUsers">Users</a><a href="#settings/updates" id="setTabUpdates">Updates</a><a href="#settings/session" id="setTabSession">Session and Display</a></nav>
       <div id="setErr"></div>
       <div id="setAccount" hidden></div>
       <div id="setUsers" hidden></div>
+      <div id="setUpdates" hidden></div>
       <div id="setSession" hidden></div>
     </section>
 
