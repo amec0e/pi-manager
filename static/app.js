@@ -4244,6 +4244,7 @@
     api('requests').then(function (d) {
       if (d.status !== 200 || !Array.isArray(d.requests)) return;
       cleanedNote(d.cleaned);
+      if (d.finishing) { clearTimeout(REQ.timer); REQ.timer = setTimeout(reqPoll, 3000); }   // an update's setup is still cleaning up
       var b = $('reqCount'), n = d.requests.length; b.textContent = n || ''; b.hidden = !n; b.setAttribute('aria-label', n + (n === 1 ? ' request' : ' requests') + ' waiting');
       try { REQ.seen = JSON.parse(localStorage.getItem('pfm.reqs') || '{}') || {}; } catch (e) { /* private mode: only for this page */ }
       var keep = {}, news = d.requests.filter(function (r) { keep[r.id] = 1; return !REQ.seen[r.id]; });

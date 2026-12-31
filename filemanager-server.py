@@ -65,7 +65,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.28.0"
+VERSION = "2.28.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -286,8 +286,8 @@ def cleaned():
                     fh.write(str(t))
             except OSError:
                 return d
-            act_add("Setup %s removed what older versions left behind" % d["version"] if d["removed"] else "Setup %s found things it doesn't use any more" % d["version"],
-                    kind="", cat="versions", title="Cleaned Up", facts=[["Removed", x] for x in d["removed"]] + [["Still there", x] for x in d["notes"]], sys="root", net="local")
+            act_add("Setup %s removed what older versions left behind" % d["version"] if d["removed"] else "Setup %s checked for what older versions left" % d["version"],
+                    kind="", cat="versions", title="Cleaned Up", facts=[["Removed", x] for x in d["removed"]] + [["Note", x] for x in d["notes"]], sys="root", net="local")
     return d if time.time() - t < 14 * 86400 else None
 
 
@@ -3743,6 +3743,11 @@ COMPONENTS = [  # (package, label, what it's for)
     ("exfatprogs", "exfatprogs", "exFAT"),
     ("ntfs-3g", "ntfs-3g", "NTFS"),
     ("udisks2", "udisks2", "safely removing drives (optional)"),
+    ("mount", "mount", "mounting drives and images"),
+    ("openssh-server", "OpenSSH server", "signing in over SSH, and the SSH page"),
+    ("iproute2", "iproute2", "network addresses and connections"),
+    ("iw", "iw", "the name of the Wi-Fi network"),
+    ("nftables", "nftables", "reading the firewall's rules"),
     ("ufw", "ufw", "the firewall (Network \u2192 Firewall and Rules)"),
     ("miniupnpc", "miniupnpc (upnpc)", "the router check (Network \u2192 Firewall \u2192 Router (UPnP))"),
     ("zstd", "zstd", "zstd-compressed backups in SD Imager"),
@@ -3757,6 +3762,10 @@ COMPONENTS = [  # (package, label, what it's for)
 ]
 OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "zstd", "xz-utils",
             "wimtools", "xorriso", "mtools", "isolinux", "genisoimage", "gnupg", "gddrescue"}
+ONLY_IF_HERE = {"mount", "openssh-server", "iproute2", "iw", "nftables"}    # used when they're there, never offered for installing
+# Not used by Pi-Manager itself, but removing one takes a package above with it on some systems (on Debian 12 gdisk takes
+# udisks2). Listed on the Versions card while that's so; each may lean on the ones before it.
+HELD_UP = ("libblockdev-part2", "libblockdev-part3", "gdisk")
 VENTOY_SRC = {"latest_api": "https://api.github.com/repos/ventoy/Ventoy/releases/latest",
               "latest_page": "https://github.com/ventoy/Ventoy/releases/latest",
               "tgz": ["https://github.com/ventoy/Ventoy/releases/download/v{v}/ventoy-{v}-linux.tar.gz",
@@ -3976,7 +3985,19 @@ def gh_changes(repo, installed, fresh=False, only=None):
 
 
 def _pkg_names():
-    return [c[0] for c in COMPONENTS]
+    return [c[0] for c in COMPONENTS] + list(HELD_UP)
+
+
+def _held_up(inst, deps):
+    """The HELD_UP packages that a listed, installed package can't do without -> [(package, who needs it)]"""
+    need = {p: {re.split(r"[\s:(]", x.strip())[0] for x in re.split(r"[,|]", deps.get(p, ""))} for p in inst}
+    shown, out = [c[0] for c in COMPONENTS if c[0] in inst], []
+    for h in HELD_UP:
+        who = [p for p in shown if h in need[p]] if h in inst else []
+        if who:
+            shown.append(h)
+            out.append((h, who))
+    return out
 
 
 _pkg_cache = {"key": None, "v": None}
@@ -3998,14 +4019,15 @@ def packages_state():
 def packages_state_now():
     """Installed and candidate (what apt would install) versions, from dpkg and apt's local package lists."""
     names = _pkg_names()
-    inst = {}
+    inst, deps = {}, {}
     try:
-        r = subprocess.run(["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${db:Status-Status}\n"] + names,
+        r = subprocess.run(["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${db:Status-Status}\t${Pre-Depends}, ${Depends}\n"] + names,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, env={"PATH": TOOL_PATH, "LC_ALL": "C"})
         for line in r.stdout.decode("utf-8", "replace").splitlines():
             f = line.split("\t")
-            if len(f) == 3 and f[2] == "installed":
+            if len(f) == 4 and f[2] == "installed":
                 inst[f[0].split(":")[0]] = f[1]
+                deps[f[0].split(":")[0]] = f[3]
     except (OSError, subprocess.SubprocessError):
         return None
     cand = {}
@@ -4026,12 +4048,15 @@ def packages_state_now():
     for pkg, label, role in COMPONENTS:
         if pkg not in inst and (pkg in ("p7zip-full",) and have7 or pkg == "7zip" and "p7zip-full" in inst):
             continue                                   # one 7-Zip is enough
-        if pkg not in inst and pkg not in cand:
+        if pkg not in inst and (pkg not in cand or pkg in ONLY_IF_HERE):
             continue                                   # not in this OS's package lists at all
         if pkg not in inst and pkg == "p7zip-full" and cand.get("7zip"):
             continue
         out.append({"pkg": pkg, "label": label, "role": role, "installed": inst.get(pkg), "candidate": cand.get(pkg),
                     "optional": pkg in OPTIONAL})
+    for pkg, who in _held_up(inst, deps):
+        out.append({"pkg": pkg, "label": pkg, "role": "%s can't do without it: keep it, removing it would remove %s too" % (
+                    " and ".join(who), "them" if len(who) > 1 else "that"), "installed": inst[pkg], "candidate": cand.get(pkg), "optional": True})
     return out
 
 
@@ -4480,6 +4505,15 @@ def self_update_status():
         return st if isinstance(st, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def self_update_finishing():
+    """This version already answers, but the setup that installed it is still at its last steps."""
+    st = self_update_status() or {}
+    try:
+        return st.get("state") == "running" and 0 <= time.time() - float(st.get("started") or 0) < 900
+    except (TypeError, ValueError):
+        return False
 
 
 def _dir_in_use(d):
@@ -11075,7 +11109,8 @@ class H(BaseHTTPRequestHandler):
             return self._settings(sess)
         if ep == "requests" and m in ("GET", "HEAD"):
             return self._json(200, {"requests": [{"id": r["id"], "name": r["name"]} for r in req_load()] if may(sess, "admin") else [],
-                                    "cleaned": cleaned() if may(sess, "admin") else None})
+                                    "cleaned": cleaned() if may(sess, "admin") else None,
+                                    "finishing": self_update_finishing()})
         if ep == "settings/users/folder" and m == "POST":
             return self._share_folder(self._body_json(), sess)
         if ep == "settings/users/decline" and m == "POST":

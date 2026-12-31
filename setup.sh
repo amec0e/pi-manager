@@ -1724,15 +1724,115 @@ done
 if [ -z "$PHP_PKGS" ] && [ "$OTHER_PHP" = 0 ]; then
     for k_ in php-cgi php-cli; do dpkg -s "$k_" >/dev/null 2>&1 && PHP_PKGS="$PHP_PKGS $k_"; done
 fi
-# gdisk was only for the separate sdimager. Whether anything or anyone else uses it can't be known, so it's never removed here.
-if dpkg -s gdisk 2>/dev/null | grep '^Status: install ok installed' >/dev/null; then
-    echo "    The package gdisk is installed. Older versions offered it for SD Imager; Pi-Manager doesn't use it any more."
-    echo "    If you don't use it yourself:  sudo apt remove gdisk"
-    CLEAN_NOTES+=("The package gdisk was only for the old SD Imager. If you don't use it yourself: sudo apt remove gdisk")
+# -- Removing packages. Nothing else in Pi-Manager removes a package or suggests it: every removal and every hint goes
+#    through pkg_ok, which says no when Pi-Manager uses the package itself or apt would take or change anything else.
+#    (tests/test_packages.py checks that it stays that way.)
+pkg_extra() {          # what apt would remove, install or change besides these packages; fails when apt can't say
+    local out_ p_
+    out_="$(LC_ALL=C apt-get -s -q remove "$@" 2>/dev/null)" || return 1
+    out_="$(awk '$1 == "Remv" || $1 == "Purg" || $1 == "Inst" {print $2}' <<<"$out_")"
+    for p_ in "$@"; do out_="$(grep -vxF "$p_" <<<"$out_" || true)"; done
+    echo $out_
+}
+pkg_ok() {
+    local x_ p_
+    [ -n "${PM_PKGS:-}" ] || return 1                       # without the list of what Pi-Manager uses, never
+    for p_ in "$@"; do if grep -xF "$p_" <<<"$PM_PKGS" >/dev/null; then return 1; fi; done
+    x_="$(pkg_extra "$@")" || return 1
+    [ -z "$x_" ]
+}
+pkg_remove() { pkg_ok "$@" && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=30 remove -y -q "$@" </dev/null >/dev/null 2>&1; }
+pkg_hint() { pkg_ok "$@" && echo "sudo apt remove $*"; }
+# what Pi-Manager uses: the list behind the Versions card
+PM_PKGS="$(python3 -I - "$OPT_DIR/filemanager-server.py" <<'PY' || true
+import ast, sys
+for n in ast.parse(open(sys.argv[1], encoding="utf-8").read()).body:
+    if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "COMPONENTS":
+        print("\n".join(c[0] for c in ast.literal_eval(n.value)))
+PY
+)"
+# gdisk was only for the separate sdimager. It goes only if apt's own history shows that the Versions card added it, it isn't
+# part of the system as it came, and nothing else installed uses it. In every other case it stays.
+gdisk_by_us() {        # apt's newest entry that added or removed gdisk is the Versions card's own install command
+    python3 -I - <<'PY'
+import glob, gzip, re, sys
+OURS = re.compile(r"^Commandline: (\S*/)?apt-get (-o APT::Status-Fd=1 )?install -y -q --no-install-recommends "
+                  r"-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold (\S+ )*gdisk( \S+)*$", re.M)
+def age(f):
+    m = re.search(r"\.log\.(\d+)", f)
+    return int(m.group(1)) if m else 0
+for f in sorted(glob.glob("/var/log/apt/history.log*"), key=age):              # newest first
+    try:
+        with (gzip.open if f.endswith(".gz") else open)(f, "rt", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except (OSError, EOFError):
+        sys.exit(1)                                                             # can't be sure then
+    for e in reversed(re.split(r"\n\s*\n", text)):
+        m = re.search(r"^(Install|Remove|Purge): (?:.*\), )?gdisk(?::\w+)? \(([^)]*)\)", e, re.M)
+        if m:
+            sys.exit(0 if m.group(1) == "Install" and "automatic" not in m.group(2) and OURS.search(e) else 1)
+sys.exit(1)
+PY
+}
+gdisk_default() {      # it came with the system (every Raspberry Pi OS image has it, some Debian and Ubuntu ones too)
+    [ -f /etc/rpi-issue ] && return 0
+    [ -f /var/log/installer/initial-status.gz ] && zcat /var/log/installer/initial-status.gz 2>/dev/null | grep -x 'Package: gdisk' >/dev/null
+}
+if [ "$UPGRADE" = 1 ] && dpkg -s gdisk 2>/dev/null | grep '^Status: install ok installed' >/dev/null; then
+    # shellcheck disable=SC2016
+    USES_="$(dpkg-query -W -f '${db:Status-Status}|${Package}|${Pre-Depends}, ${Depends}, ${Recommends}\n' 2>/dev/null |
+             grep -E '^installed\|[^|]*\|.*(^|[ ,|])gdisk([ ,:(|]|$)' | cut -d'|' -f2 | sort -u | awk 'NR <= 5' | paste -sd' ' -)" || USES_=""
+    N_=""
+    OLD_HINT_=0                                             # 2.28.0 suggested removing it
+    if grep 'apt remove gdisk' "$ETC_DIR/cleaned.json" >/dev/null 2>&1; then OLD_HINT_=1; fi
+    if gdisk_default && [ "$OLD_HINT_" = 1 ]; then
+        N_="Please don't remove the package gdisk, as 2.28.0 suggested: it's part of your system, and udisks2, which Pi-Manager uses to switch drives off safely, may go with it."
+    elif gdisk_default; then
+        echo "    The package gdisk stays: it's part of your system."
+    elif [ -n "$USES_" ] && [ "$OLD_HINT_" = 1 ]; then
+        N_="Please don't remove the package gdisk, as 2.28.0 suggested: other packages use it ($USES_)."
+    elif [ -n "$USES_" ]; then
+        N_="The package gdisk stays: other packages use it ($USES_)."
+    elif [ -e /usr/local/sbin/sdimager ]; then
+        N_="The package gdisk stays, because /usr/local/sbin/sdimager is still there and uses it."
+    elif ! pkg_ok gdisk; then
+        N_="The package gdisk stays: removing it would change other packages too."
+    elif ! gdisk_by_us; then
+        N_="The package gdisk stays: nothing shows that Pi-Manager installed it. Pi-Manager doesn't use it any more, and nothing else installed needs it. If you don't use it yourself: $(pkg_hint gdisk || true)"
+    elif pkg_remove gdisk; then
+        gone "the package gdisk (Pi-Manager installed it for the old SD Imager)"
+    else
+        N_="The package gdisk was only for the old SD Imager and couldn't be removed just now. To remove it: $(pkg_hint gdisk || true)"
+    fi
+    if [ -n "$N_" ]; then echo "    $N_"; CLEAN_NOTES+=("$N_"); fi
 fi
-if [ -n "$PHP_PKGS" ]; then
+# whoever followed 2.28.0's suggestion may have lost udisks2 with it
+if ! dpkg -s gdisk 2>/dev/null | grep '^Status: install ok installed' >/dev/null &&
+   ! dpkg -s udisks2 2>/dev/null | grep '^Status: install ok installed' >/dev/null &&
+   grep 'apt remove gdisk' "$ETC_DIR/cleaned.json" >/dev/null 2>&1; then
+    N_="The package udisks2 isn't installed. It may have gone together with gdisk, which 2.28.0 suggested removing. Pi-Manager uses it to switch drives off safely: install it from the Versions card."
+    echo "    $N_"; CLEAN_NOTES+=("$N_")
+fi
+# Packages Pi-Manager uses that only came along with something else would go with the next "apt autoremove" once that
+# something is removed. Marked as manually installed, they stay.
+MARK_=""
+AUTO_="$(apt-mark showauto 2>/dev/null)" || AUTO_=""
+for p_ in $PM_PKGS; do
+    if grep -xF "$p_" <<<"$AUTO_" >/dev/null; then MARK_="$MARK_ $p_"; fi
+done
+if [ -n "$MARK_" ]; then
+    # shellcheck disable=SC2086
+    if apt-mark manual $MARK_ >/dev/null 2>&1; then
+        ok "marked the packages Pi-Manager uses as manually installed, so \"apt autoremove\" leaves them:$MARK_"
+        PFM_MARKED="$(printf '%s\n' ${PFM_MARKED:-} $MARK_ | sort -u | paste -sd' ' -)"
+    else
+        warn "Couldn't mark these packages as manually installed:$MARK_"
+    fi
+fi
+# shellcheck disable=SC2086
+if [ -n "$PHP_PKGS" ] && H_="$(pkg_hint $PHP_PKGS)"; then
     echo "    PHP packages are installed (the old PHP version may have added them):$PHP_PKGS"
-    echo "    If none of your sites use PHP:  sudo apt remove$PHP_PKGS && sudo apt autoremove"
+    echo "    If none of your sites use PHP:  $H_"
 fi
 # keep only the 5 newest setup backups (they hold old password hashes, so root-only)
 if [ -d /var/backups/pi-manager ]; then
@@ -1785,6 +1885,7 @@ PFM_ENABLED_PROXY=$(q "$ENABLED_PROXY")
 PFM_CREATED_USER=$(q "${PFM_CREATED_USER:-0}")
 PFM_CREATED_DATA_DIR=$(q "$CREATED_DATA_DIR")
 PFM_INSTALLED_PKGS=$(q "$(echo $INSTALLED_PKGS | tr ' ' '\n' | { grep -v php || true; } | tr '\n' ' ')")
+PFM_MARKED=$(q "${PFM_MARKED:-}")
 PFM_BACKUP_DIR=$(q "$BACKUP_DIR")
 PFM_OLD_URL=$(q "$OLD_URL")
 EOF

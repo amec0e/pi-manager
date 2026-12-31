@@ -50,7 +50,7 @@ restart_lighttpd() {
 
 [ "$(id -u)" -eq 0 ] || die "Please run with sudo."
 
-PFM_DATA_DIR=""; PFM_ENABLED_PROXY=0; PFM_CREATED_DATA_DIR=0; PFM_INSTALLED_PKGS=""
+PFM_DATA_DIR=""; PFM_ENABLED_PROXY=0; PFM_CREATED_DATA_DIR=0; PFM_INSTALLED_PKGS=""; PFM_MARKED=""
 # shellcheck disable=SC1091
 if [ -f "$ETC_DIR/install.env" ]; then . "$ETC_DIR/install.env"
 elif [ -f "$PREV_APP_DIR/conf/install.env" ]; then . "$PREV_APP_DIR/conf/install.env"; APP_DIR="$PREV_APP_DIR"
@@ -169,9 +169,24 @@ fi
 if [ -d /var/backups/pi-manager-ssh ]; then
     echo "Backups of your SSH settings are still in /var/backups/pi-manager-ssh. To delete them: sudo rm -r /var/backups/pi-manager-ssh"
 fi
+pkg_extra() {          # what apt would remove, install or change besides these packages; fails when apt can't say
+    local out_ p_
+    out_="$(LC_ALL=C apt-get -s -q remove "$@" 2>/dev/null)" || return 1
+    out_="$(awk '$1 == "Remv" || $1 == "Purg" || $1 == "Inst" {print $2}' <<<"$out_")"
+    for p_ in "$@"; do out_="$(grep -vxF "$p_" <<<"$out_" || true)"; done
+    echo $out_
+}
 if [ -n "$(echo $PFM_INSTALLED_PKGS)" ]; then
-    echo "Setup installed these packages; remove them yourself if nothing else needs them:"
-    echo "    sudo apt remove $PFM_INSTALLED_PKGS"
+    echo "Setup installed these packages: $PFM_INSTALLED_PKGS"
+    # shellcheck disable=SC2086
+    if X_="$(pkg_extra $PFM_INSTALLED_PKGS)"; then
+        [ -z "$X_" ] || echo "Other things on this system use them. apt would also remove: $X_"
+        [ -n "$X_" ] || echo "Nothing else installed needs them. To remove them: sudo apt remove $(echo $PFM_INSTALLED_PKGS)"
+    fi
+fi
+if [ -n "$(echo $PFM_MARKED)" ]; then
+    echo "Setup marked these packages as manually installed, so \"apt autoremove\" leaves them. To undo that:"
+    echo "    sudo apt-mark auto $PFM_MARKED"
 fi
 for f in /etc/sudoers.d/zz-pi-manager-sudo-password /etc/sudoers.d/zz-pi-filemanager-sudo-password; do
     if [ -f "$f" ]; then

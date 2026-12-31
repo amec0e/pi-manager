@@ -4,6 +4,21 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.28.1 (please keep gdisk: 2.28.0 was wrong to suggest removing it)
+
+- Please don't remove the package gdisk. 2.28.0 suggested it, but on many systems, Raspberry Pi OS among them, removing
+  it takes udisks2 along, which Pi-Manager uses to switch drives off safely. The notice is corrected. If you already
+  removed it, this puts everything back: `sudo apt install gdisk udisks2 exfatprogs`
+- Setup removes gdisk itself only when Pi-Manager installed it, it isn't part of the system as it came, and nothing
+  else goes with it.
+- No package is removed or suggested for removing any more unless Pi-Manager doesn't use it and apt would take nothing
+  else along. A test (`tests/test_packages.py`) fails if that check is ever left out.
+- The packages Pi-Manager uses are marked as manually installed, so `apt autoremove` leaves them alone.
+- **Versions** lists every package Pi-Manager relies on, with what it's for. New there: the SSH server, mount, iproute2,
+  iw and nftables, and gdisk and libblockdev-part wherever udisks2 can't do without them.
+- The note about what an update cleaned up shows as soon as setup is done, not up to a minute later.
+- **Dashboard**: Storage Activity is directly under Processor.
+
 ## 2.28.0 (SD Imager built in, sharing with guests, SSH, Settings, a fuller Activity log)
 
 **SD Imager and Partition Manager**

@@ -120,6 +120,12 @@
           <div id="cores" class="cores"></div>
           <dl class="kv" id="cpuKv"></dl>
         </article>
+        <article class="card wide">
+          <h2>Storage Activity<span class="tip">What each drive is doing right now, and over the last 3 minutes this page was open.
+Active: something is being read or written. Idle: awake with nothing to do. Sleeping: the drive has spun down or switched itself to low power; it wakes up when something needs it.
+Hard disks are asked about once a minute whether they sleep, in a way that doesn't wake them. SD cards and most USB sticks don't say when they rest, so those show as Idle. The graph's height follows the drive's own busiest moment.</span></h2>
+          <div id="ioList" class="iolist"></div>
+        </article>
         <article class="card">
           <h2>Power</h2>
           <dl class="kv" id="powerKv"></dl>
@@ -133,12 +139,6 @@
         <article class="card">
           <h2>Disks</h2>
           <div id="diskList" class="disklist"></div>
-        </article>
-        <article class="card wide">
-          <h2>Storage Activity<span class="tip">What each drive is doing right now, and over the last 3 minutes this page was open.
-Active: something is being read or written. Idle: awake with nothing to do. Sleeping: the drive has spun down or switched itself to low power; it wakes up when something needs it.
-Hard disks are asked about once a minute whether they sleep, in a way that doesn't wake them. SD cards and most USB sticks don't say when they rest, so those show as Idle. The graph's height follows the drive's own busiest moment.</span></h2>
-          <div id="ioList" class="iolist"></div>
         </article>
         <article class="card wide">
           <h2>System</h2>
