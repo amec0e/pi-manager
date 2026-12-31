@@ -40,7 +40,8 @@
 #    POST upload/start {p, name, size, overwrite} -> {id, received, chunk}  (resumes a match)
 #    PUT  upload/chunk?id=&offset=     body = next bytes; 409 {received} if not the next byte
 #    POST upload/finish {id}   upload/cancel {id}
-#    POST admin/unlock {password, once, system}   admin/lock     (once: for one change, the page locks it right after;
+#    POST admin/unlock {password, once, system, ask}   admin/lock     (once: for one change, the page locks it right after;
+#                                       ask: for one of ASK_ALWAYS, which take the password every time;
 #                                         system: the system drives, for one backup or one Apply, ended as it starts)
 #    GET  sysinfo                       dashboard: CPU, temperature, voltage, memory, disks, network
 #    GET  term                          your terminals;  POST term/open {root, p, cols, rows}
@@ -51,12 +52,12 @@
 #    GET  activity?page=&limit=&cat=&q= the activity log (without the right to admin mode: only your own part)
 #    GET  settings   POST settings/password {current, new}   and with admin mode settings/session, settings/users/add,
 #                                       /approve, /decline, /delete, /password, /rights;  GET requests   accounts asked for
-#    GET  ssh        with admin mode: POST ssh/apply {set}, ssh/reset, ssh/key/add, /delete, ssh/backup/make, /restore, /delete
+#    GET  ssh        with admin mode: POST ssh/apply {set}, ssh/preview {set} (what apply would write), ssh/reset, ssh/key/add, /delete, /make, /get, /public, /done, /forget, ssh/backup/make, /restore, /delete
 #    GET  storage/power                 which hard disks sleep;  POST versions/autorefresh   refresh apt's lists if they're old
 #    POST net/fix {id, sig}   GET net/job   run one fix (admin; refused if its commands changed); POST net/job {dismiss: id}
 #  Writes need the X-PFM-CSRF header (returned at login and by /state).
 # =============================================================================
-import base64, ctypes, errno, fcntl, fnmatch, grp, html, hashlib, hmac, http.client, io, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
+import base64, collections, ctypes, errno, fcntl, fnmatch, grp, html, hashlib, hmac, http.client, io, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
 import urllib.parse
 import tarfile
 import tempfile
@@ -65,7 +66,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.28.1"
+VERSION = "2.29.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -169,6 +170,7 @@ def auth_rec():
 CONF_DIR = os.path.dirname(CONFIG_FILE)
 USERS_FILE = os.path.join(CONF_DIR, "users.json")
 SETTINGS_FILE = os.path.join(CONF_DIR, "settings.json")
+SSH_SAVED_FILE = os.path.join(CONF_DIR, "ssh-keys.json")          # public halves of the keys made on the SSH page
 USER_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}\Z")
 USER_TAKEN = ("pi-manager", "main", "admin", "root", "administrator")
 USERS_MAX = 50
@@ -551,7 +553,7 @@ ACT_BYTES = 4 << 20                              # and at most this much on the 
 act_lock = threading.Lock()
 ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick", "net/rule/preview",
             "admin/lock", "term/write", "term/resize", "activity/clear", "versions/autorefresh", "zip/cancel", "unzip/info"}
-ACT_GET = {"download", "read", "ssh/backup/get"}                   # looked at rather than changed: logged too
+ACT_GET = {"download", "read", "ssh/backup/get", "ssh/key/get", "ssh/key/public"}                   # looked at rather than changed: logged too
 ACT_CATS = (("files", "File Changes"), ("transfers", "Uploads and Downloads"), ("terminal", "Terminal"), ("signin", "Sign-ins and Admin"),
             ("services", "Services and Processes"), ("network", "Network"), ("ssh", "SSH"), ("drives", "Drives and Images"),
             ("versions", "Installs and Updates"), ("settings", "Settings"))
@@ -592,6 +594,10 @@ ACT_KIND = {
     "settings/session": ("settings", "Settings Changed", "Changed the automatic sign-out"),
     "ssh/apply": ("ssh", "SSH Hardening", "Changed the SSH settings"), "ssh/reset": ("ssh", "SSH Hardening", "Removed Pi-Manager's SSH settings"),
     "ssh/key/add": ("ssh", "SSH Key Added", "Added an SSH key for"), "ssh/key/delete": ("ssh", "SSH Key Removed", "Removed an SSH key from"),
+    "ssh/key/make": ("ssh", "SSH Key Made", "Made an SSH key for"), "ssh/key/get": ("ssh", "SSH Key Downloaded", "Downloaded the private SSH key of"),
+    "ssh/key/done": ("ssh", "SSH Private Key Deleted", "Deleted a private SSH key from the Pi's memory"),
+    "ssh/key/public": ("ssh", "SSH Public Key Downloaded", "Downloaded the public half of an SSH key"),
+    "ssh/key/forget": ("ssh", "Saved SSH Key Removed", "Removed a public key from the saved SSH keys"),
     "ssh/backup/make": ("ssh", "SSH Backup Made", "Backed up the SSH settings"), "ssh/backup/restore": ("ssh", "SSH Backup Restored", "Restored the SSH settings from"),
     "ssh/backup/delete": ("ssh", "SSH Backup Deleted", "Deleted the SSH backup"), "ssh/backup/get": ("ssh", "SSH Backup Downloaded", "Downloaded the SSH backup"),
 }
@@ -626,7 +632,9 @@ def act_describe(ep, d, resp, note=None):
         return (verb + " " + " ".join(b for b in bits if b)).strip()[:300]
     if ep == "settings/session" and isinstance(d.get("signup"), bool) and "idle" not in d:
         return "Asking for access on the sharing page: turned " + ("on" if d["signup"] else "off")
-    if ep.startswith("settings/users/") or ep == "signup" or ep == "ssh/key/add" or ep == "ssh/key/delete":
+    if ep == "settings/session" and "ssh_keep" in d and "idle" not in d:
+        return "Changed how long the Pi keeps a new private SSH key" + (": " + _minsec(d["ssh_keep"]) if type(d["ssh_keep"]) is int else "")
+    if ep.startswith("settings/users/") or ep == "signup" or ep in ("ssh/key/add", "ssh/key/delete", "ssh/key/make", "ssh/key/get"):
         return ("%s %s" % (verb, str(d.get("name") or d.get("user") or "")[:40])).strip()
     if ep.startswith("ssh/backup/") and d.get("name"):
         return ("%s %s" % (verb, str(d.get("name"))[:80])).strip()
@@ -832,6 +840,8 @@ def act_facts(ep, d, resp, note=None):
     elif ep == "settings/session":
         if isinstance(d.get("signup"), bool):
             add("People can ask for access", "Yes" if d["signup"] else "No")
+        if type(d.get("ssh_keep")) is int:
+            add("New private SSH keys are kept for", _minsec(d["ssh_keep"]))
         for k, n in (("idle", "Signed out when idle for"), ("hours", "Signed out at the latest after"), ("days", "Remembered devices stay signed in")):
             if d.get(k) is not None:
                 add(n, _span(d[k] * {"idle": 1, "hours": 3600, "days": 86400}[k]) if isinstance(d[k], int) and d[k] else "Never")
@@ -839,7 +849,7 @@ def act_facts(ep, d, resp, note=None):
         for k, v in list(d["set"].items())[:16]:
             add(SSH_NAMES.get(k, k), ", ".join(str(x) for x in v) or "Everyone" if isinstance(v, list) else v)
     elif ep.startswith("ssh/key"):
-        add("Account", d.get("user"))
+        add("Account", d.get("user") or resp.get("user"))
         add("Key", resp.get("fp") or d.get("fp"))
         add("Name", resp.get("comment"))
     elif ep.startswith("ssh/backup"):
@@ -854,6 +864,11 @@ ACT_JOBS = {"sdimg/start", "isoimager/start", "ventoy/start", "ventoy/download",
 def _took(s):
     s = int(round(s))
     return "%d s" % s if s < 60 else "%d min %d s" % (s // 60, s % 60) if s < 3600 else "%d h %d min" % (s // 3600, s % 3600 // 60)
+
+
+def _minsec(s):
+    m, s = divmod(int(s), 60)
+    return " ".join("%d %s%s" % (n, w, "" if n == 1 else "s") for n, w in ((m, "minute"), (s, "second")) if n) or "0 seconds"
 
 
 def _span(s):
@@ -1268,6 +1283,36 @@ def elev_ok(t):
         for k in [k for k, e in elev_tokens.items() if e <= now]:
             elev_tokens.pop(k, None)
         return _th(t) in elev_tokens
+
+
+# What decides who gets in over SSH, or hands out a private key, takes the admin password each time, also while admin mode is on:
+# the page asks for it (admin/unlock with ask), and the token it gets is good for one of these.
+ASK_ALWAYS = {"ssh/key/make", "ssh/key/add", "ssh/key/delete", "ssh/key/get", "ssh/apply", "ssh/reset", "ssh/backup/restore"}
+ask_tokens = {}         # token hash -> what it was used for ("": nothing yet)
+
+
+def ask_take(t, what):
+    """Use up an unlock for one of ASK_ALWAYS. A download may come in twice (some browsers ask again after their own question)."""
+    h = _th(t)
+    with lock:
+        for k in [k for k in ask_tokens if k not in elev_tokens]:
+            ask_tokens.pop(k)
+        if h not in ask_tokens or ask_tokens[h] not in ("", what) or (ask_tokens[h] and not what.startswith("ssh/key/get")):
+            raise Fail(403, "This needs the admin password each time, also while admin mode is on.", needPw=True)
+        ask_tokens[h] = what
+
+
+def ask_once(t, what, fn):
+    """fn() with that unlock. When it fails nothing was done: the same password covers another try, like after a question
+    the page asks first."""
+    ask_take(t, what)
+    try:
+        return fn()
+    except Fail:
+        with lock:
+            if _th(t) in ask_tokens:
+                ask_tokens[_th(t)] = ""
+        raise
 
 
 def sys_ok(t):
@@ -3745,6 +3790,7 @@ COMPONENTS = [  # (package, label, what it's for)
     ("udisks2", "udisks2", "safely removing drives (optional)"),
     ("mount", "mount", "mounting drives and images"),
     ("openssh-server", "OpenSSH server", "signing in over SSH, and the SSH page"),
+    ("openssh-client", "OpenSSH client", "making SSH keys"),
     ("iproute2", "iproute2", "network addresses and connections"),
     ("iw", "iw", "the name of the Wi-Fi network"),
     ("nftables", "nftables", "reading the firewall's rules"),
@@ -3762,7 +3808,7 @@ COMPONENTS = [  # (package, label, what it's for)
 ]
 OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "zstd", "xz-utils",
             "wimtools", "xorriso", "mtools", "isolinux", "genisoimage", "gnupg", "gddrescue"}
-ONLY_IF_HERE = {"mount", "openssh-server", "iproute2", "iw", "nftables"}    # used when they're there, never offered for installing
+ONLY_IF_HERE = {"mount", "openssh-server", "openssh-client", "iproute2", "iw", "nftables"}    # used when they're there, never offered for installing
 # Not used by Pi-Manager itself, but removing one takes a package above with it on some systems (on Debian 12 gdisk takes
 # udisks2). Listed on the Versions card while that's so; each may lean on the ones before it.
 HELD_UP = ("libblockdev-part2", "libblockdev-part3", "gdisk")
@@ -4894,6 +4940,55 @@ def ipv4_addrs():
     return res
 
 
+# What every drive read and wrote a second, over the last 3 minutes: measured here every 2 s, so the dashboard's graph is
+# whole whichever page was open. Kept in memory only.
+IO_EVERY, IO_KEEP = 2.0, 184.0
+_io = {"t": 0.0, "last": {}, "h": {}}
+io_lock = threading.Lock()
+
+
+def io_totals(text=None):
+    """drive -> (bytes read, bytes written, ms busy, requests under way) since the Pi started"""
+    res = {}
+    for line in (_read("/proc/diskstats") if text is None else text).splitlines():
+        f = line.split()
+        if len(f) >= 14 and DISK_RE.match(f[2]) and not f[2].startswith("loop"):
+            res[f[2]] = (int(f[5]) * 512, int(f[9]) * 512, int(f[12]), int(f[11]))
+    return res
+
+
+def io_sample(now=None, cur=None):
+    now, cur = time.monotonic() if now is None else now, io_totals() if cur is None else cur
+    with io_lock:
+        dt, last = now - _io["t"], _io["last"]
+        _io["t"], _io["last"] = now, cur
+        for n in [n for n in _io["h"] if n not in cur]:              # unplugged
+            del _io["h"][n]
+        for n, c in cur.items():
+            h, o = _io["h"].setdefault(n, collections.deque()), last.get(n)
+            if o and dt > 0 and c[0] >= o[0] and c[1] >= o[1]:
+                h.append((round(now, 2), int((c[0] - o[0]) / dt), int((c[1] - o[1]) / dt), int(c[2] != o[2] or c[3] > 0)))
+            while h and now - h[0][0] > IO_KEEP:
+                h.popleft()
+
+
+def io_loop():
+    while True:
+        try:
+            io_sample()
+        except (OSError, ValueError, IndexError):                    # try again in a moment
+            pass
+        time.sleep(IO_EVERY)
+
+
+def io_since(t):
+    """drive -> its measurements after t (the Pi's clock), all of them when t is from before a restart of the Pi"""
+    if not 0 < t <= time.monotonic():
+        t = 0
+    with io_lock:
+        return {n: [x for x in h if x[0] > t] for n, h in _io["h"].items()}
+
+
 def disk_io():
     """Every drive with what it has read and written since the Pi started, for the dashboard's Storage Activity."""
     res = []
@@ -4986,7 +5081,7 @@ def disk_power():
     return v
 
 
-def sysinfo():
+def sysinfo(io_from=0.0):
     now = time.time()
     d = {"time": int(now), "hostname": socket.gethostname()}
     d["model"] = _read("/proc/device-tree/model") or _read("/sys/firmware/devicetree/base/model") or os.uname().machine
@@ -5110,7 +5205,11 @@ def sysinfo():
             e["txRate"] = max(0, (tx - pnet[name][1]) / (now - pt))
         ifs.append(e)
     d["net"] = ifs
-    d["io"], d["ioT"] = disk_io(), time.monotonic()
+    d["io"] = disk_io()
+    hist = io_since(io_from)
+    for x in d["io"]:
+        x["hist"] = hist.get(x["name"], [])
+    d["ioT"] = time.monotonic()
 
     failed = _cmd(["systemctl", "--failed", "--no-legend", "--plain"], 30)
     d["failedUnits"] = [l.split()[0] for l in failed.splitlines() if l.strip()] if failed is not None else None
@@ -9605,7 +9704,8 @@ def net_fix_run(j, argvs, slow):
 #  The settings chosen on the SSH page go into a file of their own, SSH_DROP, which sshd reads before every other file
 #  (the first value of a setting is the one that counts). Before each change the whole configuration is backed up; the
 #  new one is checked by sshd itself (sshd -t, and sshd -T for what really applies) and put back if anything is wrong,
-#  or if nobody could sign in any more. Host keys and private keys are never read, shown or put in a backup.
+#  or if nobody could sign in any more. Host keys are never read, shown or put in a backup. A private key made on this
+#  page is only ever kept in memory, until you say it's saved.
 SSH_DIR = "/etc/ssh"
 SSH_MAIN = SSH_DIR + "/sshd_config"
 SSH_D = SSH_DIR + "/sshd_config.d"
@@ -9675,11 +9775,11 @@ def _ssh_accounts():
 
 
 SSH_KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
-                 "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
+                 "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com")
 
 
 def ssh_key_parse(line):
-    """One authorized_keys line -> {type, fp, comment, bits, opts} or None (a comment, or not a key)."""
+    """One authorized_keys line -> {type, fp, comment, bits, opts, pub} or None (a comment, or not a key). pub: the line without options."""
     line = line.strip()
     m = None if line.startswith("#") else re.search(r"(?:^|\s)((?:sk-)?(?:ssh|ecdsa)-[a-z0-9@.-]+)\s+([A-Za-z0-9+/]+=*)(?:\s+(.*))?$", line)
     if not m:
@@ -9703,7 +9803,8 @@ def ssh_key_parse(line):
     except (ValueError, struct.error, IndexError):
         return None
     return {"type": m.group(1), "bits": bits, "comment": (m.group(3) or "").strip()[:200], "opts": bool(line[:m.start(1)].strip()),
-            "fp": "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")}
+            "fp": "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("="),
+            "pub": " ".join(x for x in (m.group(1), m.group(2), (m.group(3) or "").strip()[:200]) if x)}
 
 
 def _ssh_keys(pw, files=(".ssh/authorized_keys",)):
@@ -9859,6 +9960,200 @@ def ssh_backups():
     return sorted(res, key=lambda b: b["name"][:26], reverse=True)
 
 
+# -- making a key pair here. The private half is only ever in memory: ssh-keygen writes it to a folder in /run (memory
+#    too) that only root can open, it's read and deleted there at once, and this service holds it until you say it's saved
+#    or its time is over (ssh_keep(), Settings > Session and Display). What each kind needs from the Pi's own ssh is asked, not guessed from a version number.
+SSH_KINDS = (  # (id, ssh-keygen's options, its name in "ssh -Q key", what sshd must accept)
+    ("p384", ("-t", "ecdsa", "-b", "384"), "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384"),
+    ("pq", ("-t", "mldsa44-ed25519"), "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519"),       # post-quantum and Ed25519 in one
+    ("ed25519", ("-t", "ed25519"), "ssh-ed25519", "ssh-ed25519"),
+    ("rsa", ("-t", "rsa", "-b", "4096"), "ssh-rsa", "rsa-sha2-512"))
+SSH_KEEP, SSH_KEEP_MIN, SSH_KEEP_MAX = 1800, 60, 86400       # seconds; long enough to download it, and never for good
+_ssh_fresh = {}                                  # id -> {user, fp, comment, type, file, key, t, got}
+_ssh_q = {}
+
+
+def _ssh_query(what):
+    p = tool("ssh") or "ssh"
+    try:
+        st = os.stat(p)
+        key = (what, st.st_ino, st.st_mtime_ns)          # asked again after an update of OpenSSH: it may know more kinds then
+    except OSError:
+        key = (what, 0, 0)
+    if key not in _ssh_q:
+        r = subprocess.run([p, "-Q", what], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=10,
+                           env={"PATH": TOOL_PATH, "LC_ALL": "C"})
+        got = [x.strip().split("@")[0] for x in r.stdout.decode("ascii", "replace").splitlines() if x.strip()]
+        if not got:
+            return []
+        _ssh_q[key] = got
+    return _ssh_q[key]
+
+
+def ssh_crypto(eff):
+    """-> what this ssh can do: post-quantum key exchange ("on", "off" by the configuration, "none") and the kinds of keys."""
+    def names(k):
+        return [x.split("@")[0] for x in str(eff.get(k) or "").split(",") if x]
+    pq = re.compile(r"mlkem|sntrup")
+    try:
+        can, keys = [x for x in _ssh_query("kex") if pq.search(x)], _ssh_query("key")
+    except (OSError, subprocess.SubprocessError):
+        return {"kex": "none", "with": "", "kinds": []}
+    on = [x for x in names("kexalgorithms") if pq.search(x)]
+    ok = names("pubkeyacceptedalgorithms") or names("pubkeyacceptedkeytypes")
+    return {"kex": "on" if on else "off" if can else "none", "with": (on or [""])[0],
+            "kinds": [k[0] for k in SSH_KINDS if k[2] in keys and k[3] in ok] if tool("ssh-keygen") else []}
+
+
+SSH_USED_RE = re.compile(r"Accepted publickey for (\S+) from (\S+) port \d+ ssh2: \S+ (SHA256:[A-Za-z0-9+/]+)\Z")
+
+
+def ssh_used_parse(text):
+    """journalctl's JSON lines, newest first -> {(account, fingerprint): {t, ip}}: the last time each key got someone in."""
+    res = {}
+    for line in text.splitlines():
+        try:
+            d = json.loads(line)
+            m = SSH_USED_RE.match(d["MESSAGE"].strip()) if isinstance(d.get("MESSAGE"), str) else None
+            if m:
+                res.setdefault((m.group(1), m.group(3)), {"t": int(d["__REALTIME_TIMESTAMP"]) // 1000000, "ip": m.group(2)[:60]})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return res
+
+
+def ssh_used():
+    try:                                         # (_UID=0: only what sshd itself wrote, any account can write to the log under its name)
+        r = subprocess.run(["journalctl", "-q", "--no-pager", "-r", "-n", "4000", "-o", "json", "--output-fields=MESSAGE", "_UID=0",
+                            "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=20, env={"PATH": TOOL_PATH, "LC_ALL": "C.UTF-8"})
+        return ssh_used_parse(r.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+
+def ssh_keep():
+    """How long the Pi keeps the private half of a new key, in seconds."""
+    v = _conf_json(SETTINGS_FILE).get("ssh_keep")
+    return v if isinstance(v, int) and not isinstance(v, bool) and SSH_KEEP_MIN <= v <= SSH_KEEP_MAX else SSH_KEEP
+
+
+def ssh_fresh():
+    """The keys made here whose private half is still in memory, without it."""
+    now = time.monotonic()
+    for i, f in list(_ssh_fresh.items()):
+        if now - f["t"] > f["keep"]:
+            _ssh_fresh.pop(i, None)
+    return [dict({k: f[k] for k in ("user", "fp", "comment", "type", "file", "pub", "got")}, id=i, left=int(f["keep"] - (now - f["t"])), keep=f["keep"])
+            for i, f in sorted(_ssh_fresh.items(), key=lambda x: -x[1]["t"])]
+
+
+SSH_SAVED_MAX = 50
+
+
+def ssh_saved():
+    """The public halves of the keys made here, kept so they can be put on an account again: [{line, fp, type, bits, comment, t}].
+    Being on this list lets nobody in: only an account's authorized_keys does."""
+    out = []
+    for x in _conf_json(SSH_SAVED_FILE).get("keys") or []:
+        k = ssh_key_parse(x["line"]) if isinstance(x, dict) and isinstance(x.get("line"), str) and x["line"].isprintable() else None
+        if k and not k["opts"]:
+            out.append(dict(k, line=x["line"], t=x["t"] if isinstance(x.get("t"), int) else 0))
+    return out
+
+
+def ssh_file(comment):
+    """What the two files of a key made here are called, before -private and -public."""
+    return "ssh-key-" + (re.sub(r"[^A-Za-z0-9_]+", "-", comment)[:50].strip("-") or "pi")
+
+
+def _ssh_saved_write(keys):
+    conf_write(SSH_SAVED_FILE, {"keys": [{"line": k["line"], "t": k["t"]} for k in keys]})
+
+
+def ssh_public(fp):
+    """A public key the Pi has: a saved one, one just made here, or one an account uses -> as ssh_key_parse, or None."""
+    for x in ssh_saved() + list(_ssh_fresh.values()):
+        if x["fp"] == fp:
+            return x
+    try:
+        files = _ssh_effective().get("authorizedkeysfile")
+    except Fail:                                 # a mistake in the settings: look where keys normally are
+        files = None
+    files = files or (".ssh/authorized_keys",)
+    for p in _ssh_accounts():
+        for x in _ssh_keys(p, files):
+            if x["fp"] == fp:
+                return x
+    return None
+
+
+def ssh_forget(fp):
+    old = ssh_saved()
+    k = [x for x in old if x["fp"] == fp]
+    if not k:
+        raise Fail(404, "That key isn't on the list any more.")
+    _ssh_saved_write([x for x in old if x["fp"] != fp])
+    return k[0]
+
+
+def ssh_key_make(name, kind, label, phrase):
+    _ssh_account(name)
+    eff = _ssh_effective()
+    k = [x for x in SSH_KINDS if x[0] == kind]
+    if not k or kind not in ssh_crypto(eff)["kinds"]:
+        raise Fail(400, "The SSH on the Pi can't make or use that kind of key.")
+    host = socket.gethostname()
+    label = label.strip() if isinstance(label, str) else ""
+    label = label or "Made on %s, %s" % (host, time.strftime("%Y-%m-%d"))
+    if len(label) > 60 or not label.isprintable() or label.startswith("#"):
+        raise Fail(400, "The name can have up to 60 ordinary characters.")
+    phrase = phrase if isinstance(phrase, str) else ""
+    # used exactly as it came or not at all: one that was tidied up here would leave a key nobody can open
+    if "\n" in phrase or "\r" in phrase:
+        raise Fail(400, "The passphrase has a line break in it. Copy it again without the line break.")
+    if not phrase.isprintable():
+        raise Fail(400, "The passphrase has a character in it that doesn't show, such as a tab or a special kind of space. All letters, digits, symbols and spaces are fine.")
+    if phrase and not 5 <= len(phrase) <= 200:
+        raise Fail(400, "A passphrase has 5 to 200 characters, this one has %d. Leave it empty for none." % len(phrase))
+    if len(ssh_fresh()) >= 5:
+        raise Fail(409, "There are 5 new keys waiting already. Save those and delete them from the Pi first.")
+    if len(ssh_saved()) >= SSH_SAVED_MAX:
+        raise Fail(409, "The list of saved keys is full (%d). Remove ones you don't need from it first." % SSH_SAVED_MAX)
+    work = tempfile.mkdtemp(prefix=".key-", dir=os.path.dirname(CFG["admin_socket"]))        # in /run, for root only
+    try:
+        p = os.path.join(work, "k")
+        # (the passphrase goes in on stdin, twice as ssh-keygen asks: as an option every account could see it)
+        r = subprocess.run([tool("ssh-keygen"), "-q"] + list(k[0][1]) + ["-C", label, "-f", p], input=(phrase + "\n" + phrase + "\n").encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, start_new_session=True, env={"PATH": TOOL_PATH, "LC_ALL": "C.UTF-8"})
+        if r.returncode:
+            raise Fail(500, "ssh-keygen couldn't make the key (%s)." % ((r.stdout.decode("utf-8", "replace").strip().splitlines() or ["no details"])[-1][:200]))
+        with open(p, "rb") as fh:
+            key = fh.read(64 << 10)
+        with open(p + ".pub", encoding="utf-8") as fh:
+            pub = fh.read(64 << 10).strip()
+        # open it once with the same passphrase, before anybody relies on it
+        r = subprocess.run([tool("ssh-keygen"), "-y", "-f", p], input=(phrase + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=60, start_new_session=True, env={"PATH": TOOL_PATH, "LC_ALL": "C.UTF-8"})
+        if r.returncode or pub.split()[1] not in r.stdout.decode("utf-8", "replace").split():
+            raise Fail(500, "The new key didn't open with that passphrase, so it wasn't kept. Try another passphrase.")
+    except subprocess.TimeoutExpired:
+        raise Fail(504, "Making the key took too long. Try again.")
+    finally:
+        shutil_rmtree(work)
+    a = ssh_key_add(name, pub)
+    try:
+        _ssh_saved_write(ssh_saved() + [{"line": pub, "t": int(time.time())}])
+    except OSError as e:                             # the key works all the same
+        log("admin: couldn't save a public SSH key:", os_msg(e))
+    i = secrets.token_hex(8)
+    _ssh_fresh[i] = {"user": name, "fp": a["fp"], "comment": a["comment"], "type": a["type"], "file": ssh_file(a["comment"]), "pub": a["pub"], "key": key, "keep": ssh_keep(), "t": time.monotonic(), "got": False}
+    t = threading.Timer(_ssh_fresh[i]["keep"] + 1, ssh_fresh)               # gone from memory then, also when nobody looks
+    t.daemon = True
+    t.start()
+    return dict(_ssh_fresh[i], id=i)
+
+
 def _ssh_unit():
     for u in ("ssh.service", "sshd.service"):
         rc, out, _e = _systemctl(["show", "--property=LoadState,ActiveState,UnitFileState", "--", u])
@@ -9899,9 +10194,15 @@ def ssh_state():
                 for k, _v in SSH_OPTS}
     d["ports"] = eff.get("port") or []
     d["pam"] = eff.get("usepam") == "yes"
+    d["crypto"], d["fresh"], used = ssh_crypto(eff), ssh_fresh(), ssh_used()
+    d["keep"] = ssh_keep()
+    d["saved"] = [dict({k: x[k] for k in ("fp", "type", "bits", "comment", "pub", "t")}, file=ssh_file(x["comment"])) for x in reversed(ssh_saved())]
     ways = ssh_ways(eff) if eff else {}
     d["accounts"] = [{"name": p.pw_name, "root": p.pw_uid == 0, "ways": ways.get(p.pw_name) or [], "password": _ssh_has_password(p.pw_name),
                       "keys": _ssh_keys(p, eff.get("authorizedkeysfile") or (".ssh/authorized_keys",))} for p in _ssh_accounts()]
+    for a in d["accounts"]:
+        for k in a["keys"]:
+            k["used"], k["file"] = used.get((a["name"], k["fp"])), ssh_file(k["comment"])
     fps = []
     for n in ("ed25519", "ecdsa", "rsa"):
         k = ssh_key_parse(_read(SSH_DIR + "/ssh_host_%s_key.pub" % n))
@@ -9954,6 +10255,52 @@ def ssh_change(make, tag, sure=False):
             raise
 
 
+def ssh_merge(ask):
+    """Pi-Manager's own settings with these changes: {setting: value, or None for back to what the other files say}."""
+    if not isinstance(ask, dict) or not ask:
+        raise Fail(400, "There is nothing to change.")
+    new = _ssh_managed()
+    opts = dict(SSH_OPTS)
+    names = [p.pw_name for p in _ssh_accounts()]
+    for k, v in ask.items():
+        if k not in opts:
+            raise Fail(400, "Unknown setting.")
+        if v is None or v == []:                     # back to what the other files say
+            new.pop(k, None)
+            continue
+        o = opts[k]
+        if k == "AllowUsers":
+            if not isinstance(v, list) or any(x not in names for x in v):
+                raise Fail(400, "Choose accounts from the list.")
+            new[k] = sorted(set(v))
+        elif isinstance(o[0], int):
+            if not isinstance(v, int) or isinstance(v, bool) or not o[0] <= v <= o[1]:
+                raise Fail(400, "%s must be a number from %d to %d." % (SSH_NAMES[k], o[0], o[1]))
+            new[k] = v
+        elif v in o:
+            new[k] = v
+        else:
+            raise Fail(400, "%s can't be set to that." % SSH_NAMES[k])
+    return new
+
+
+def ssh_text(new):
+    """What Pi-Manager's own file holds with these settings: the Hardening tab shows it before it's written."""
+    text = ("# Written by Pi-Manager (SSH page). sshd reads this file first, and the first value of a setting counts.\n"
+            "# Change it on that page, or delete this file and reload ssh to go back to the other files' settings.\n")
+    for k, _v in SSH_OPTS:
+        if k in new:
+            text += "%s %s\n" % (k, " ".join(new[k]) if isinstance(new[k], list) else new[k])
+    return text if new else ""
+
+
+def ssh_main_add(main):
+    """The lines the main file needs so that it reads Pi-Manager's own one. Normally none: Debian's reads the whole folder."""
+    if re.search(r"(?im)^\s*Include\s+[^#\n]*sshd_config\.d/(\*\.conf|00-pi-manager\.conf)", main):
+        return ""
+    return "# Added by Pi-Manager: its SSH settings\nInclude %s\n\n" % SSH_DROP
+
+
 def ssh_apply(new):
     """Write Pi-Manager's own file from these settings (none: take it away)."""
     def make():
@@ -9961,16 +10308,12 @@ def ssh_apply(new):
             main = fh.read()
         line = "Include %s" % SSH_DROP
         if new:
-            text = ("# Written by Pi-Manager (SSH page). sshd reads this file first, and the first value of a setting counts.\n"
-                    "# Change it on that page, or delete this file and reload ssh to go back to the other files' settings.\n")
-            for k, _v in SSH_OPTS:
-                if k in new:
-                    text += "%s %s\n" % (k, " ".join(new[k]) if isinstance(new[k], list) else new[k])
             os.makedirs(SSH_D, 0o755, exist_ok=True)
-            _ssh_put(SSH_DROP, text.encode(), 0o644)
-            if not re.search(r"(?im)^\s*Include\s+[^#\n]*sshd_config\.d/(\*\.conf|00-pi-manager\.conf)", main):
+            _ssh_put(SSH_DROP, ssh_text(new).encode(), 0o644)
+            add = ssh_main_add(main)
+            if add:
                 st = os.stat(SSH_MAIN)
-                _ssh_put(SSH_MAIN, ("# Added by Pi-Manager: its SSH settings\n%s\n\n" % line + main).encode("utf-8", "surrogateescape"), stat.S_IMODE(st.st_mode))
+                _ssh_put(SSH_MAIN, (add + main).encode("utf-8", "surrogateescape"), stat.S_IMODE(st.st_mode))
         else:
             try:
                 os.unlink(SSH_DROP)
@@ -10060,6 +10403,12 @@ def ssh_key_add(name, text):
     if "\n" in text or "\r" in text or len(text) > 16384:
         raise Fail(400, "Paste one public key: a single line, like ssh-ed25519 AAAA\u2026 name.")
     k = ssh_key_parse(text)
+    try:
+        can = _ssh_query("key")
+    except (OSError, subprocess.SubprocessError):
+        can = []
+    if k and not k["opts"] and (k["type"].startswith("ssh-mldsa") or k["type"] in SSH_KEY_TYPES) and can and k["type"].split("@")[0] not in can:
+        raise Fail(400, "The SSH on the Pi is too old for this kind of key (%s). Make one of the kind ECDSA P-384 or Ed25519 instead." % k["type"][:60])
     if not k or k["opts"] or k["type"] not in SSH_KEY_TYPES or re.search(r"[\x00-\x1f\x7f]", text):
         raise Fail(400, "That isn't a public SSH key. It is a single line, like ssh-ed25519 AAAA\u2026 name (the file ending in .pub).")
     if k["bits"] is not None and k["bits"] < 2048:
@@ -10822,7 +11171,7 @@ class H(BaseHTTPRequestHandler):
         if get:
             if not self._note:                           # a piece of a file (a resumed download): logged when it began
                 return
-            body = {"name": self._q("name")} if ep == "ssh/backup/get" else {"p": (root + "/" if root else "") + self._q("p")}
+            body = {"name": self._q("name")} if ep == "ssh/backup/get" else dict(self._note) if ep in ("ssh/key/get", "ssh/key/public") else {"p": (root + "/" if root else "") + self._q("p")}
         if ep in ("upload/cancel", "term/close") and not self._note:
             return
         sess, note = self._sess or {}, self._note or {}
@@ -11128,7 +11477,7 @@ class H(BaseHTTPRequestHandler):
             return None
         if ep == "settings/password" and m == "POST":
             return self._own_password(sess)
-        if ep == "ssh" and m in ("GET", "HEAD"):
+        if ep in ("ssh", "ssh/key/public") and m in ("GET", "HEAD") or ep == "ssh/preview" and m == "POST":
             if not may(sess, "admin"):
                 raise Fail(403, "Only someone who may unlock admin mode can see the SSH settings.", noAdmin=True)
             if not os.path.exists(CFG["admin_socket"]):
@@ -11208,7 +11557,8 @@ class H(BaseHTTPRequestHandler):
         system = d.get("system") is True
         if not may(sess, "admin"):
             raise Fail(403, "Your account may not unlock admin mode. Someone with the main account can allow it under Settings, Users.", noAdmin=True)
-        body = json.dumps({"password": d.get("password"), "once": once or system, "system": system}).encode()
+        asked = d.get("ask") is True and not system
+        body = json.dumps({"password": d.get("password"), "once": once or system or asked, "system": system, "ask": asked}).encode()
         c = self._admin_conn(CFG["prefix"] + "/api/admin/unlock", "POST", len(body), {"Content-Type": "application/json"})
         try:
             c.send(body)
@@ -11222,13 +11572,13 @@ class H(BaseHTTPRequestHandler):
             raise Fail(r.status if r.status != 200 else 500, res.get("error", "Admin unlock failed."),
                        **{k: v for k, v in res.items() if k in ("retry", "wrong")})
         with lock:
-            if system and elev_left(sess) and not sess.get("elev_once") and not sess.get("elev_sys"):
+            if (system or asked) and elev_left(sess) and not sess.get("elev_once") and not sess.get("elev_sys"):
                 sess["elev_keep"] = [sess["elev"], sess["elev_exp"]]    # admin mode was on: it carries on after the one change
-            elif not system:
+            elif not system and not asked:
                 sess.pop("elev_keep", None)
             sess["elev"], sess["elev_exp"] = res["token"], float(res["exp"])
-            sess["elev_once"] = once or system
-            sess["elev_sys"] = system
+            sess["elev_once"] = once or system or asked
+            sess["elev_sys"], sess["elev_ask"] = system, asked
         log("admin mode unlocked", "with the system drives for one change" if system else "for one change" if once else "", "from", self._ip())
         return self._json(200, {"ok": True, "admin": elev_left(sess)})
 
@@ -11364,7 +11714,7 @@ class H(BaseHTTPRequestHandler):
     def _settings(self, sess):
         idle, hours, days = sess_cfg()
         d = {"me": {"name": sess.get("user") or "", "admin": may(sess, "admin"), "terminal": may(sess, "terminal")},
-             "session": {"idle": idle, "hours": hours, "days": days}, "pwMin": PW_MIN, "helper": os.path.exists(CFG["admin_socket"]),
+             "session": {"idle": idle, "hours": hours, "days": days}, "sshKeep": ssh_keep(), "pwMin": PW_MIN, "helper": os.path.exists(CFG["admin_socket"]),
              "linux": user_name(os.getuid()), "remembered": bool(sess.get("remember"))}
         if may(sess, "admin"):
             now = time.time()
@@ -11512,7 +11862,8 @@ class H(BaseHTTPRequestHandler):
                     t = secrets.token_urlsafe(32)
                     once = d.get("once") is True     # asked for by a pop-up: one change, then the page locks it again
                     system = d.get("system") is True  # the extra unlock for the system drives: always for one change
-                    if system:                        # (one backup or one Apply), used up by it (see _admin_api)
+                    asked = d.get("ask") is True and not system      # for one of ASK_ALWAYS
+                    if system or asked:               # (one backup or one Apply), used up by it (see _admin_api)
                         once = True
                     exp = time.time() + (ONCE_SECONDS if once else ADMIN_MINUTES * 60)
                     with lock:
@@ -11521,6 +11872,8 @@ class H(BaseHTTPRequestHandler):
                             sys_tokens.discard(k)
                         if system:
                             sys_tokens.add(_th(t))
+                        if asked:
+                            ask_tokens[_th(t)] = ""
                     if system:
                         log("system drives unlocked for one change from", ip)
                     elif once:
@@ -11541,7 +11894,7 @@ class H(BaseHTTPRequestHandler):
             return self._term_spawn_root()          # (checks admin mode for root shells itself)
         if ep == "settings/password" and m == "POST":
             return self._set_password()             # (checks the current password itself)
-        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "versions/autorefresh", "storage/power", "net/state", "net/job", "ssh") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
+        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "versions/autorefresh", "storage/power", "net/state", "net/job", "ssh", "ssh/key/public", "ssh/preview") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
             return self._dispatch(ep)                  # listing drives and layouts, checking/stopping a write: no admin needed
         if ep in ("zip/status", "zip/cancel", "zip/jobs", "zip/dismiss"):   # only the signed-in file manager can reach this socket,
             return self._dispatch(ep)                  # and the job id is a random 64-bit value it was given
@@ -11562,7 +11915,9 @@ class H(BaseHTTPRequestHandler):
         if ep in ("state", "login", "logout") or ep.startswith("admin/"):
             raise Fail(404, "Unknown request.")
         self._log_admin(ep)
-        return self._dispatch(ep)
+        if ep not in ASK_ALWAYS or (m not in ("GET", "HEAD")) != (ep != "ssh/key/get"):
+            return self._dispatch(ep)
+        return ask_once(t, ep + ("?" + self._q("id") if ep == "ssh/key/get" else ""), lambda: self._dispatch(ep))
 
     def _set_password(self):
         """Root side of _own_password. The name comes from the signed-in service, the only one this socket answers."""
@@ -11677,8 +12032,13 @@ class H(BaseHTTPRequestHandler):
         return self._user_change(d, change)
 
     def api_settings_session(self, d):
-        self._need_root("change the automatic sign-out")
+        self._need_root("change this setting")
         new = dict(_conf_json(SETTINGS_FILE))
+        if "ssh_keep" in d:
+            v = d["ssh_keep"]
+            if not isinstance(v, int) or isinstance(v, bool) or not SSH_KEEP_MIN <= v <= SSH_KEEP_MAX:
+                raise Fail(400, "The time for a new private key can be from 1 minute to 24 hours.")
+            new["ssh_keep"] = v
         for k, lo, hi, w in (("idle", 60, 7 * 86400, "idle time"), ("hours", 1, 720, "number of hours"), ("days", 1, 365, "number of days")):
             if k not in d:
                 continue
@@ -11705,7 +12065,8 @@ class H(BaseHTTPRequestHandler):
                   "image/status": self.api_image_status,
                   "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "isoimager/info": self.api_isoimg_info,
                   "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
-                  "net/state": self.api_net_state, "net/job": self.api_net_job, "storage/power": self.api_disk_power, "ssh": self.api_ssh, "ssh/backup/get": self.api_ssh_backup_get}.get(ep)
+                  "net/state": self.api_net_state, "net/job": self.api_net_job, "storage/power": self.api_disk_power, "ssh": self.api_ssh, "ssh/backup/get": self.api_ssh_backup_get,
+                  "ssh/key/get": self.api_ssh_key_get, "ssh/key/public": self.api_ssh_key_public}.get(ep)
             if fn:
                 return fn()
         if m == "PUT" and ep == "upload/chunk":
@@ -11726,7 +12087,8 @@ class H(BaseHTTPRequestHandler):
                   "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/autorefresh": self.api_versions_autorefresh, "versions/isoimager": self.api_versions_isoimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
                   "settings/users/add": self.api_user_add, "settings/users/approve": self.api_user_approve, "settings/users/delete": self.api_user_delete, "settings/users/password": self.api_user_password,
-                  "ssh/apply": self.api_ssh_apply, "ssh/reset": self.api_ssh_reset, "ssh/key/add": self.api_ssh_key_add, "ssh/key/delete": self.api_ssh_key_delete,
+                  "ssh/apply": self.api_ssh_apply, "ssh/preview": self.api_ssh_preview, "ssh/reset": self.api_ssh_reset, "ssh/key/add": self.api_ssh_key_add, "ssh/key/delete": self.api_ssh_key_delete,
+                  "ssh/key/make": self.api_ssh_key_make, "ssh/key/done": self.api_ssh_key_done, "ssh/key/forget": self.api_ssh_key_forget,
                   "ssh/backup/make": self.api_ssh_backup_make, "ssh/backup/restore": self.api_ssh_backup_restore, "ssh/backup/delete": self.api_ssh_backup_delete,
                   "settings/users/rights": self.api_user_rights, "settings/session": self.api_settings_session,
                   "net/job": lambda d: self._json(200, self._job_dismiss(net_job, d)),
@@ -11954,35 +12316,27 @@ class H(BaseHTTPRequestHandler):
     def api_ssh_apply(self, d):
         self._need_root("change the SSH settings")
         ask = d.get("set")
-        if not isinstance(ask, dict) or not ask:
-            raise Fail(400, "There is nothing to change.")
         if not tool("sshd"):
             raise Fail(404, "The SSH server (openssh-server) isn't installed on the Pi.")
-        new = _ssh_managed()
-        opts = dict(SSH_OPTS)
-        names = [p.pw_name for p in _ssh_accounts()]
-        for k, v in ask.items():
-            if k not in opts:
-                raise Fail(400, "Unknown setting.")
-            if v is None or v == []:                     # back to what the other files say
-                new.pop(k, None)
-                continue
-            o = opts[k]
-            if k == "AllowUsers":
-                if not isinstance(v, list) or any(x not in names for x in v):
-                    raise Fail(400, "Choose accounts from the list.")
-                new[k] = sorted(set(v))
-            elif isinstance(o[0], int):
-                if not isinstance(v, int) or isinstance(v, bool) or not o[0] <= v <= o[1]:
-                    raise Fail(400, "%s must be a number from %d to %d." % (SSH_NAMES[k], o[0], o[1]))
-                new[k] = v
-            elif v in o:
-                new[k] = v
-            else:
-                raise Fail(400, "%s can't be set to that." % SSH_NAMES[k])
+        new = ssh_merge(ask)
+        if ask.get("PasswordAuthentication") == "no" and d.get("untried") is not True:
+            eff, used = _ssh_effective(), ssh_used()
+            keys = [(p.pw_name, k["fp"]) for p in _ssh_accounts() if "key" in ssh_ways(eff).get(p.pw_name, []) for k in _ssh_keys(p)]
+            if eff.get("passwordauthentication") == "yes" and keys and not any(k in used for k in keys):
+                raise Fail(409, "No key has been used to sign in over SSH yet, as far as the Pi's log goes back. Sign in with your key once first: "
+                                "if it doesn't work, you couldn't get in over SSH any more.", untried=True)
         backup, msg = ssh_change(ssh_apply(new), "before-change", d.get("sure") is True)
         log("admin: SSH settings changed from", self._ip())
         return self._json(200, {"ok": True, "message": msg, "backup": backup})
+
+    def api_ssh_preview(self, d):               # (changes nothing)
+        if not ADMIN:
+            raise Fail(503, "The root helper (pi-manager-admin) isn't running, so this can't be worked out.")
+        if not tool("sshd"):
+            raise Fail(404, "The SSH server (openssh-server) isn't installed on the Pi.")
+        new = ssh_merge(d.get("set"))
+        return self._json(200, {"file": SSH_DROP, "old": _read(SSH_DROP), "new": ssh_text(new),
+                                "main": SSH_MAIN, "mainAdd": ssh_main_add(_read(SSH_MAIN)).strip() if new else ""})
 
     def api_ssh_reset(self, d):
         self._need_root("change the SSH settings")
@@ -11992,7 +12346,13 @@ class H(BaseHTTPRequestHandler):
     def api_ssh_key_add(self, d):
         self._need_root("add an SSH key")
         with ssh_lock:
-            k = ssh_key_add(str(d.get("user") or ""), d.get("key"))
+            text = d.get("key")
+            if d.get("saved"):                           # one of the saved ones instead of a pasted one
+                k = ssh_public(str(d["saved"]))
+                if not k:
+                    raise Fail(404, "That key isn't on the Pi any more.")
+                text = k["pub"]
+            k = ssh_key_add(str(d.get("user") or ""), text)
         self._note = {"fp": k["fp"], "comment": k["comment"]}
         return self._json(200, {"ok": True, "fp": k["fp"], "comment": k["comment"]})
 
@@ -12001,6 +12361,64 @@ class H(BaseHTTPRequestHandler):
         with ssh_lock:
             c = ssh_key_delete(str(d.get("user") or ""), str(d.get("fp") or ""), d.get("sure") is True)
         return self._json(200, {"ok": True, "fp": str(d.get("fp"))[:80], "comment": c})
+
+    def api_ssh_key_forget(self, d):
+        self._need_root("change the saved SSH keys")
+        with ssh_lock:
+            k = ssh_forget(str(d.get("fp") or ""))
+        return self._json(200, {"ok": True, "fp": k["fp"], "comment": k["comment"]})
+
+    def api_ssh_key_make(self, d):
+        self._need_root("make an SSH key")
+        with ssh_lock:
+            f = ssh_key_make(str(d.get("user") or ""), str(d.get("kind") or ""), d.get("label"), d.get("phrase"))
+        self._note = {"fp": f["fp"], "comment": f["comment"]}
+        log("admin: SSH key made from", self._ip())
+        return self._json(200, {"ok": True, "id": f["id"], "fp": f["fp"], "comment": f["comment"]})
+
+    def api_ssh_key_get(self):
+        self._need_root("download a private SSH key")
+        ssh_fresh()
+        f = _ssh_fresh.get(self._q("id"))
+        if not f:
+            raise Fail(404, "That private key isn't on the Pi any more. Remove its public half from the list and make a new one.")
+        self._note = {"user": f["user"], "fp": f["fp"], "comment": f["comment"]}
+        self._headers(200, "application/octet-stream", len(f["key"]), {"Content-Disposition": 'attachment; filename="%s-private"' % f["file"]})
+        if self.command != "HEAD":
+            self.wfile.write(f["key"])
+            f["got"] = True
+
+    def api_ssh_key_public(self):                # (no secret: it only says which private key fits, so it needs no unlocked admin mode)
+        ssh_fresh()
+        if not ADMIN:                          # (the service can't read other accounts' keys)
+            raise Fail(503, "The root helper (pi-manager-admin) isn't running, so the key can't be read.")
+        k = ssh_public(self._q("fp"))
+        if not k:
+            raise Fail(404, "That key isn't on the Pi any more.")
+        self._note = {"fp": k["fp"], "comment": k["comment"]}
+        b = (k["pub"] + "\n").encode()
+        self._headers(200, "application/octet-stream", len(b), {"Content-Disposition": 'attachment; filename="%s-public"' % ssh_file(k["comment"])})
+        if self.command != "HEAD":
+            self.wfile.write(b)
+
+    def api_ssh_key_done(self, d):
+        self._need_root("delete a private SSH key")
+        with ssh_lock:
+            f = _ssh_fresh.get(str(d.get("id") or ""))
+            if not f:
+                raise Fail(404, "That private key isn't on the Pi any more.")
+            if d.get("drop") is True:                    # not wanted after all: the public half goes too
+                try:
+                    ask_once(self.headers.get("X-PFM-Elev", ""), "ssh/key/delete", lambda: ssh_key_delete(f["user"], f["fp"], d.get("sure") is True))
+                except Fail as e:
+                    if e.code != 404:
+                        raise
+                try:
+                    ssh_forget(f["fp"])
+                except Fail:
+                    pass
+            _ssh_fresh.pop(d["id"], None)
+        return self._json(200, {"ok": True, "user": f["user"], "fp": f["fp"], "comment": f["comment"]})
 
     def _ssh_name(self, n):
         n = str(n or "")
@@ -13250,7 +13668,11 @@ class H(BaseHTTPRequestHandler):
 
     # -- read-only
     def api_sysinfo(self):
-        return self._json(200, sysinfo())
+        try:
+            io_from = float(self._q("io")[:20] or 0)
+        except ValueError:
+            io_from = 0.0
+        return self._json(200, sysinfo(io_from))
 
     def api_list(self):
         parts = clean_rel(self._q("p"))
@@ -13885,10 +14307,10 @@ def elev_left(sess):
 
 
 def elev_end(sess):
-    """End this session's admin unlock (call with lock held). A system-drive unlock (one change) ending gives back the
+    """End this session's admin unlock (call with lock held). An extra unlock (for a system drive or ASK_ALWAYS) ending gives back the
     admin mode that was on before it, if that hasn't run out meanwhile."""
-    keep = sess.pop("elev_keep", None) if sess.get("elev_sys") else None
-    for k in ("elev", "elev_exp", "elev_once", "elev_sys"):
+    keep = sess.pop("elev_keep", None) if sess.get("elev_sys") or sess.get("elev_ask") else None
+    for k in ("elev", "elev_exp", "elev_once", "elev_sys", "elev_ask"):
         sess.pop(k, None)
     sess.pop("elev_keep", None)
     if keep and float(keep[1]) > time.time() + 1:
@@ -13962,6 +14384,7 @@ if __name__ == "__main__":
             _flog()
             _flog_save()                       # the history starts today
     threading.Thread(target=term_reaper, name="term-reaper", daemon=True).start()
+    threading.Thread(target=io_loop, name="storage-activity", daemon=True).start()
     port = int(sys.argv[1]) if len(sys.argv) > 1 else int(CFG["port"])
     srv = Server(("127.0.0.1", port), H)
     log("version", VERSION, "serving", ROOT, "on 127.0.0.1:%d under %s/" % (port, CFG["prefix"]))

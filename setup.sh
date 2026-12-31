@@ -1752,7 +1752,8 @@ for n in ast.parse(open(sys.argv[1], encoding="utf-8").read()).body:
 PY
 )"
 # gdisk was only for the separate sdimager. It goes only if apt's own history shows that the Versions card added it, it isn't
-# part of the system as it came, and nothing else installed uses it. In every other case it stays.
+# part of the system as it came, and nothing else installed uses it. In every other case it stays and nothing is said:
+# the Versions card shows it where it's needed.
 gdisk_by_us() {        # apt's newest entry that added or removed gdisk is the Versions card's own install command
     python3 -I - <<'PY'
 import glob, gzip, re, sys
@@ -1782,35 +1783,15 @@ if [ "$UPGRADE" = 1 ] && dpkg -s gdisk 2>/dev/null | grep '^Status: install ok i
     # shellcheck disable=SC2016
     USES_="$(dpkg-query -W -f '${db:Status-Status}|${Package}|${Pre-Depends}, ${Depends}, ${Recommends}\n' 2>/dev/null |
              grep -E '^installed\|[^|]*\|.*(^|[ ,|])gdisk([ ,:(|]|$)' | cut -d'|' -f2 | sort -u | awk 'NR <= 5' | paste -sd' ' -)" || USES_=""
-    N_=""
-    OLD_HINT_=0                                             # 2.28.0 suggested removing it
-    if grep 'apt remove gdisk' "$ETC_DIR/cleaned.json" >/dev/null 2>&1; then OLD_HINT_=1; fi
-    if gdisk_default && [ "$OLD_HINT_" = 1 ]; then
-        N_="Please don't remove the package gdisk, as 2.28.0 suggested: it's part of your system, and udisks2, which Pi-Manager uses to switch drives off safely, may go with it."
-    elif gdisk_default; then
-        echo "    The package gdisk stays: it's part of your system."
-    elif [ -n "$USES_" ] && [ "$OLD_HINT_" = 1 ]; then
-        N_="Please don't remove the package gdisk, as 2.28.0 suggested: other packages use it ($USES_)."
-    elif [ -n "$USES_" ]; then
-        N_="The package gdisk stays: other packages use it ($USES_)."
-    elif [ -e /usr/local/sbin/sdimager ]; then
-        N_="The package gdisk stays, because /usr/local/sbin/sdimager is still there and uses it."
-    elif ! pkg_ok gdisk; then
-        N_="The package gdisk stays: removing it would change other packages too."
-    elif ! gdisk_by_us; then
-        N_="The package gdisk stays: nothing shows that Pi-Manager installed it. Pi-Manager doesn't use it any more, and nothing else installed needs it. If you don't use it yourself: $(pkg_hint gdisk || true)"
-    elif pkg_remove gdisk; then
+    if [ -z "$USES_" ] && [ ! -e /usr/local/sbin/sdimager ] && ! gdisk_default && gdisk_by_us && pkg_remove gdisk; then
         gone "the package gdisk (Pi-Manager installed it for the old SD Imager)"
-    else
-        N_="The package gdisk was only for the old SD Imager and couldn't be removed just now. To remove it: $(pkg_hint gdisk || true)"
     fi
-    if [ -n "$N_" ]; then echo "    $N_"; CLEAN_NOTES+=("$N_"); fi
 fi
 # whoever followed 2.28.0's suggestion may have lost udisks2 with it
 if ! dpkg -s gdisk 2>/dev/null | grep '^Status: install ok installed' >/dev/null &&
    ! dpkg -s udisks2 2>/dev/null | grep '^Status: install ok installed' >/dev/null &&
    grep 'apt remove gdisk' "$ETC_DIR/cleaned.json" >/dev/null 2>&1; then
-    N_="The package udisks2 isn't installed. It may have gone together with gdisk, which 2.28.0 suggested removing. Pi-Manager uses it to switch drives off safely: install it from the Versions card."
+    N_="The package udisks2 isn't installed. Pi-Manager uses it to switch drives off safely: install it from the Versions card."
     echo "    $N_"; CLEAN_NOTES+=("$N_")
 fi
 # Packages Pi-Manager uses that only came along with something else would go with the next "apt autoremove" once that
@@ -1850,10 +1831,19 @@ try:
     old = json.load(open(f))
 except (OSError, ValueError):
     old = {}
+was = old.get("notes") or []
+old["notes"] = [x for x in was if "gdisk" not in str(x)]         # 2.28.0 and 2.28.1 had notes about it that nobody needs now
 if removed or [x for x in notes if x not in old.get("notes", [])]:
     with open(f + ".new", "w") as fh:
         json.dump({"version": os.environ["PFM_V"], "t": int(time.time()), "removed": removed, "notes": notes}, fh)
     os.replace(f + ".new", f)
+elif old["notes"] != was:
+    if old["notes"] or old.get("removed"):
+        with open(f + ".new", "w") as fh:
+            json.dump(old, fh)                                    # same time: it isn't shown again
+        os.replace(f + ".new", f)
+    else:
+        os.remove(f)
 PY
 if [ -f "$ETC_DIR/cleaned.json" ]; then chown root:"$SVC_GROUP" "$ETC_DIR/cleaned.json"; chmod 0640 "$ETC_DIR/cleaned.json"; fi
 printf '%s\n' '#!/bin/sh' '# Change the Pi-Manager password (signs every device out).' \

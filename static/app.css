@@ -247,6 +247,14 @@ body.nav-folded .nav-fold svg{transform:rotate(180deg)}
 .files-head{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;padding:.9rem 1.1rem;border-bottom:1px solid var(--line)}
 .files-head h2{font-size:1rem;overflow-wrap:anywhere}
 .files-actions{margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.f-refresh{flex:none;padding:.35rem .5rem;display:inline-flex}
+.f-refresh svg{width:1.1rem;height:1.1rem;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.f-refresh.busy svg{animation:turn .8s linear infinite}
+@keyframes turn{to{transform:rotate(360deg)}}
+#listErr .nalert{margin:.75rem 1.1rem}
+#listErr .btn{margin-top:.6rem}
+#browse.noload .files-actions,#browse.noload .upopts,#browse.noload .files-foot{display:none}
+.files-head .crumbs{flex:1 1 12rem}
 .crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem;font-size:.92rem;min-width:0}
 .crumbs a{padding:.15rem .35rem;border-radius:6px;color:var(--fg);font-weight:550}
 .crumbs a:hover{background:var(--surface2);text-decoration:none}
@@ -1155,10 +1163,13 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .field.one{margin:0}.field.one span{display:none}
 .field small,.check small{display:block;font-size:.8rem;font-weight:400;margin-top:.25rem}
 .set-form{max-width:26rem;display:grid;gap:.2rem}.set-form>.btn{justify-self:start;margin-top:.5rem}
+.set-two{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}
 .set-form textarea{width:100%;padding:.62rem .75rem;border-radius:var(--r-sm);border:1px solid var(--line2);background:var(--bg);color:var(--fg);outline:none;resize:vertical;overflow-wrap:anywhere}
 .set-err{color:var(--danger);font-size:.86rem;min-height:1.2rem}.set-err .ok-txt{color:var(--good-text)}
 .set-list{display:grid}
 .set-row,.set-opt{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.65rem 0;border-top:1px solid var(--line)}
+.ssh-steps{margin:.2rem 0 0;padding-left:1.3rem;display:grid;gap:.9rem}.ssh-steps p{margin:.25rem 0 .45rem}.ssh-steps .btn-row,.set-main .btn-row{display:flex;flex-wrap:wrap;gap:.5rem}.set-main .btn-row{margin-top:.5rem}
+.ssh-left{font-variant-numeric:tabular-nums}.ssh-left.soon{color:var(--critical)}
 .set-row:first-child,.set-opt:first-child{border-top:0;padding-top:.2rem}
 .set-main{min-width:0;overflow-wrap:anywhere}.set-main b{font-weight:600}.set-main small{display:block;font-size:.8rem;margin-top:.1rem}
 .set-main .info-i{margin-left:.35rem;vertical-align:middle}
@@ -1166,6 +1177,10 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .set-opt>.set-pick,.set-opt>input{flex:0 0 13rem;width:13rem;min-width:0}
 .set-opt.changed .set-main b::after{content:" \2022";color:var(--accent)}
 .set-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .7rem;margin-top:.9rem;font-size:.85rem}
+.ssh-pend{margin-top:.9rem;padding-top:.8rem;border-top:1px solid var(--line);font-size:.85rem;overflow-wrap:anywhere}
+.ssh-pend h4{margin:0 0 .4rem;font-size:.92rem}.ssh-pend ul{margin:0 0 .7rem;padding-left:1.1rem;display:grid;gap:.2rem}.ssh-pend p{margin:.2rem 0}
+.ssh-diff{max-height:28rem;overflow:auto;font-family:var(--mono,ui-monospace,Menlo,monospace);white-space:pre-wrap}.ssh-diff>div{padding-left:2ch;text-indent:-2ch}.ssh-diff .m{user-select:none;-webkit-user-select:none}
+.ssh-diff .add{color:var(--good-text)}.ssh-diff .del{color:var(--danger)}
 .set-pre{margin:.3rem 0 .6rem;padding:.55rem .7rem;border-radius:var(--r-sm);background:var(--surface2);font-size:.8rem;overflow-x:auto}
 .set-alert{margin-bottom:1rem}
 #dopBody .check+.check{margin-top:.6rem}#dopBody .field+.check{margin-top:.9rem}

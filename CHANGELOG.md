@@ -4,6 +4,58 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.29.0 (SSH keys made on the Pi, passwords for SSH on or off, clearer open ports)
+
+**SSH**
+
+- **Keys** can make a key pair for you: choose the account and a name, download or copy the private key, put it in your
+  SSH app, try it, and delete it from the Pi. New keys are ECDSA P-384 unless you choose Ed25519 or RSA, with a
+  passphrase if you like. Both halves can be downloaded, with names that end in -private and -public.
+- The private key is only in the Pi's memory, never on its drive. The Pi deletes it after 30 minutes, with a countdown
+  next to the key. **Settings**, under Session and Display, sets that time in minutes and seconds, from 1 minute to
+  24 hours.
+- A passphrase can have any symbols and spaces. It's used exactly as you enter it, checked once by opening the new key
+  with it, and never written to a log or Activity. One with a line break or an invisible character is refused with the
+  reason, not changed.
+- Pasting a password that has a line break in it now says so on this page and in Settings. Browsers drop those silently.
+- What decides who gets in takes the admin password every time, also while admin mode is on: making, adding or removing
+  a key, downloading or copying a private key, and changing or restoring the SSH settings. The Pi checks this, not only
+  the page.
+- **View public key** shows the whole public key of every key an account has, to copy or download.
+- The public half of a key made on the Pi stays in **Saved keys** under its name. Under Add a key you can choose one of
+  those, or one another account has, instead of pasting. Being on the list lets nobody in, and taking a key off it
+  doesn't change who can sign in.
+- **Hardening** shows what will change before you save: each setting with its old and new value, and the exact lines
+  with the file they go in.
+- Each key shows when it was last used to sign in, and from where. **Check if used** looks again, for any key: it reads
+  the Pi's SSH log, so it doesn't need the private key.
+- A switch turns signing in with a password on or off in one step. Before it goes off, Pi-Manager checks that a key has
+  been used to sign in, so you find out in time if it doesn't work.
+- **Status** shows whether connections use post-quantum encryption. Post-quantum keys (ML-DSA with Ed25519) are offered
+  as soon as the OpenSSH on the Pi can make and accept them.
+- **Status** also says whether keys are on, whether an account has one, and whether one has been used to sign in yet.
+- A pasted key of a kind the Pi's SSH is too old for gets a message that says so.
+
+**Files**
+
+- A refresh button next to the path loads the folder you're in again, without loading the whole page.
+- When the connection drops, the list stays, says that it couldn't be refreshed and has a Try again button. It tries
+  once more by itself first, and again when the connection is back or you return to the page. It no longer takes you to
+  another folder when the Pi is only busy or restarting.
+
+**Dashboard**
+
+- Network: the Open ports line says who can reach them, with the firewall taken into account, for example "None from the
+  internet: 22 from your network only, 3 on this Pi only". It used to count every port that listens for more than the Pi
+  itself as "reached from outside this Pi", also when the firewall only lets your network in.
+- Storage Activity: the Pi measures it all the time now and keeps the last 3 minutes, so the graph is whole when you
+  come back from another page, unlock your phone or load the page again. Nothing is written to a drive for it.
+
+**Setup**
+
+- Setup and the page don't bring up the package gdisk any more. **Versions** shows it where it's needed. The checks
+  before a package is removed are the same as before.
+
 ## 2.28.1 (please keep gdisk: 2.28.0 was wrong to suggest removing it)
 
 - Please don't remove the package gdisk. 2.28.0 suggested it, but on many systems, Raspberry Pi OS among them, removing

@@ -143,7 +143,7 @@ class VersionsCard(unittest.TestCase):
             "mkfs.exfat": "exfatprogs", "mkfs.ntfs": "ntfs-3g", "ntfsresize": "ntfs-3g", "ntfsfix": "ntfs-3g", "resize2fs": "e2fsprogs",
             "e2fsck": "e2fsprogs", "e2image": "e2fsprogs", "mkfs.ext4": "e2fsprogs", "dumpe2fs": "e2fsprogs", "tune2fs": "e2fsprogs",
             "udisksctl": "udisks2", "curl": "curl", "ufw": "ufw", "upnpc": "miniupnpc", "nft": "nftables", "ip": "iproute2", "ss": "iproute2",
-            "iw": "iw", "sshd": "openssh-server", "ssh-keygen": "openssh-server", "xz": "xz-utils", "zstd": "zstd", "7z": "7zip", "7zz": "7zip",
+            "iw": "iw", "sshd": "openssh-server", "ssh": "openssh-client", "ssh-keygen": "openssh-client", "xz": "xz-utils", "zstd": "zstd", "7z": "7zip", "7zz": "7zip",
             "7za": "7zip", "openssl": "openssl", "lighttpd": "lighttpd", "python3": "python3", "gpg": "gnupg"}
     # only looked for or used when they happen to be there, and Pi-Manager does the same without them
     EXTRA = {"pigz", "dockerd", "fdisk", "iwgetid"}

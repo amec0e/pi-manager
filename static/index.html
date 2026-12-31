@@ -121,7 +121,7 @@
           <dl class="kv" id="cpuKv"></dl>
         </article>
         <article class="card wide">
-          <h2>Storage Activity<span class="tip">What each drive is doing right now, and over the last 3 minutes this page was open.
+          <h2>Storage Activity<span class="tip">What each drive is doing right now, and over the last 3 minutes, also while you were on another page.
 Active: something is being read or written. Idle: awake with nothing to do. Sleeping: the drive has spun down or switched itself to low power; it wakes up when something needs it.
 Hard disks are asked about once a minute whether they sleep, in a way that doesn't wake them. SD cards and most USB sticks don't say when they rest, so those show as Idle. The graph's height follows the drive's own busiest moment.</span></h2>
           <div id="ioList" class="iolist"></div>
@@ -247,6 +247,7 @@ It's kept on the Pi, so it stays after restarts and updates (the newest 10,000 e
       <div class="card files">
         <div class="files-head">
           <nav class="crumbs" id="crumbs" aria-label="Folder"></nav>
+          <button type="button" class="btn small ghost f-refresh" id="fRefresh" aria-label="Refresh this folder" title="Refresh this folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a8 8 0 1 0-2.4 6.2M20 5v6.5h-6.5"/></svg></button>
           <div class="files-actions">
             <button type="button" class="btn small ghost" id="homeBtn" hidden>Home</button>
             <button type="button" class="btn small" id="selBtn" aria-pressed="false">Select</button>
@@ -271,6 +272,7 @@ It's kept on the Pi, so it stays after restarts and updates (the newest 10,000 e
           <span class="opt-on" id="optOn" hidden></span>
           <span class="hint" id="upHint"></span>
         </div>
+        <div id="listErr" role="status"></div>
         <div id="selbar" class="selbar" hidden>
           <label class="check"><input type="checkbox" id="selAll"> <span id="selCount">0 selected</span></label>
           <div class="sel-actions">

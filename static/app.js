@@ -394,25 +394,27 @@
   // Unlock admin mode. The "Unlock admin" button (once = false) opens it for 10 minutes. Anything else that
   // needs it asks for the password as a pop-up (once = true): admin mode is on only for that one change and
   // locks again by itself as soon as the change is done (no requests running, no dialog open).
-  async function unlockAdmin(once, what) {
+  // each = true: for something that takes the password every time, also while admin mode is on (which then carries on after it)
+  async function unlockAdmin(once, what, each) {
     once = once === true;
     var err = '';
     for (;;) {
       var pw = await ask(once
         ? { title: 'Admin password needed', type: 'password', admin: true, label: 'Admin password', ok: 'Continue', err: err,
-            text: (what || 'This') + ' needs the admin password. It\u2019s used for this one change only: admin mode locks again as soon as it\u2019s done.' }
+            text: (what || 'This') + (each ? ' needs the admin password each time, also while admin mode is on, because it decides who can get in over SSH.'
+              : ' needs the admin password. It\u2019s used for this one change only: admin mode locks again as soon as it\u2019s done.') }
         : { title: 'Unlock admin mode', type: 'password', admin: true, label: 'Admin password', ok: 'Unlock for 10 minutes', err: err,
             text: 'For 10 minutes, everything you do here runs as root: you can change any file (including system files), end any process and restart services. Lock it again as soon as you are done.' });
       if (pw === null) return;
       if (!pw) { err = 'Type the admin password.'; continue; }
-      var d = await api('admin/unlock', { password: pw, once: once });
+      var d = await api('admin/unlock', each ? { password: pw, once: true, ask: true } : { password: pw, once: once });
       if (d.status === 200) {
         S.admin = d.admin; S.adminAt = Date.now(); ONCE.on = once; ONCE.last = Date.now(); paintAdmin();
         if (!once) {
           clearFlash(); flash('ok', 'Admin mode is on for 10 minutes.');
           if (S.view === 'files') list(S.path);
         }
-        return;
+        return true;
       }
       if (d.status === 401) return;
       if (d.status === 429 || d.status === 503) { flash('error', d.error || 'Admin unlock failed.'); return; }
@@ -440,6 +442,7 @@
 
   // ---------------------------------------------------------------- routing: #dash  #/folder/path  #edit/file/path
   function setView(v) {
+    if (v !== 'files') { LS.n++; fSpin(false); }          // a folder still on its way doesn't pull you back to Files
     S.view = v;
     $('dash').hidden = v !== 'dash'; $('browse').hidden = v !== 'files'; $('editor').hidden = v !== 'edit'; $('procs').hidden = v !== 'procs';
     $('term').hidden = v !== 'term'; $('tabTerm').classList.toggle('active', v === 'term');
@@ -1414,12 +1417,11 @@
     else if (DV.view === 'isoimager') isoRender();
   }
   function diskByName(n) { return DV.data && DV.data.disks.filter(function (x) { return x.name === n; })[0]; }
-  async function needAdmin(what) {
-    if (adminLeft()) return true;
+  async function needAdmin(what, each) {
+    if (adminLeft() && !each) return true;
     if (!S.mayAdmin) { flash('error', (what || 'Changing drives') + ' needs admin mode, which your user isn\u2019t allowed to unlock.'); return false; }
     if (!S.adminAvailable) { flash('error', (what || 'Changing drives') + ' needs admin unlock, which is turned off. Re-run setup to turn it on.'); return false; }
-    await unlockAdmin(true, what || 'Changing drives');
-    return adminLeft() > 0;
+    return (await unlockAdmin(true, what || 'Changing drives', each)) === true && adminLeft() > 0;
   }
   async function driveDo(ep, body, okMsg) {
     var d = await api(ep, body);
@@ -3314,7 +3316,7 @@
   function stopPoll() { if (S.poll) { clearInterval(S.poll); S.poll = null; } }
   function tick() {
     if (document.hidden || !S.csrf) return;
-    api('sysinfo').then(function (d) { if (d.status === 200) paintDash(d); }, function () {});   // (the Pi may be restarting)
+    api('sysinfo?io=' + IO.at).then(function (d) { if (d.status === 200) paintDash(d); }, function () {});   // (the Pi may be restarting)
     if (Date.now() - NT.dashAt > 15000) { NT.dashAt = Date.now(); netLoad(); }
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden && S.view === 'dash') tick(); });
@@ -3363,6 +3365,22 @@
     if (t >= 60) return ['warning', 'Warm'];
     return ['good', 'Normal'];
   }
+  // Who can reach the open ports, with the firewall taken into account (the same answers as on Network > Open Ports)
+  function netPortsRow(d, row) {
+    var n = { net: 0, any: 0, some: 0, rules: 0, lan: 0, only: 0, here: 0 }, fw = d.fw || {}, bits = [];
+    var G = { internet: 'net', any: 'any', 'fw-ips': 'some', 'fw-rules': 'rules', lan: 'lan', 'lan-fw': 'only', local: 'here', 'fw-local': 'here' };
+    d.listen.forEach(function (r) { n[G[r.reach] || 'any']++; });
+    if (n.any) bits.push(n.any + ' from any network the Pi is on');
+    if (n.lan) bits.push(n.lan + ' from your network');               // (no firewall says so: a port opened on the router isn't seen here)
+    if (n.only) bits.push(n.only + ' from your network only');
+    if (n.some) bits.push(n.some + ' from certain addresses only');
+    if (n.rules) bits.push(n.rules + ' as the firewall\u2019s rules say');
+    if (n.here) bits.push(n.here + ' on this Pi only');
+    // said only when the firewall itself keeps outsiders off every port (Docker's ports go round it)
+    var shut = fw.active && fw.lanOnly && fw.ipv6 !== false && !fw.docker && d.listen.length && !n.net && !n.any && !n.rules && !n.lan;
+    row('Open ports', n.net ? ['critical', n.net + ' from the internet'] : n.any ? ['warning', 'Check'] : shut ? ['good', 'None from the internet'] : null,
+      bits.map(function (b) { return b.length < 26 ? b.replace(/ /g, '\u00a0') : b; }).join(', ') || (n.net ? '' : 'none'));   // (a line breaks between two of them)
+  }
   // Network: the same interfaces as Network > Connections > Interfaces, asked for every 15 s; the rates and totals in
   // them come with everything else on the dashboard, every 2 s. Above them the firewall, SSH and what's open.
   function netDash(live) {
@@ -3383,8 +3401,7 @@
     else if (d.full) row('SSH', ['idle', 'Off']);
     var gw = d.ifaces.map(function (i) { return i.gw; }).filter(function (g, i, a) { return g && a.indexOf(g) === i; });
     if (gw.length) row('Router', null, gw.join(', '));
-    var open = d.listen.filter(function (r) { return r.reach !== 'local'; }).length;
-    row('Open ports', null, d.listen.length + ', of which ' + open + ' can be reached from outside this Pi');
+    netPortsRow(d, row);
     row('Connections', null, d.conns.filter(function (x) { return x.where !== 'local'; }).length + ' now');
     var bad = d.alerts.filter(function (a) { return a.level === 'bad' || a.level === 'warn'; }).length;
     if (bad) row('To look at', ['warning', bad + (bad === 1 ? ' thing' : ' things')]);
@@ -3397,20 +3414,22 @@
     if (!nl.firstChild) nl.appendChild(el('span', { cls: 'empty-note', text: 'No network interfaces with an address.' }));
   }
 
-  // Storage Activity: what each drive reads and writes a second, worked out from the totals the kernel keeps.
-  var IO = { last: null, h: {}, power: {}, powerAt: 0, used: {}, WIN: 180 };
+  // Storage Activity: what each drive reads and writes a second. The Pi itself measures it every 2 s and keeps the last
+  // 3 minutes, so the graph has no gap for the time you were on another page or the phone was locked.
+  var IO = { at: 0, h: {}, power: {}, powerAt: 0, used: {}, WIN: 180 };
   function ioName(x) {
     return x.kind === 'nvme' ? 'NVMe drive' : x.kind === 'sd' ? 'SD card' : x.usb ? 'USB drive' : x.kind === 'hdd' ? 'Hard disk' : x.name.indexOf('vd') === 0 ? 'Virtual drive' : 'SSD';
   }
   function ioDash(d) {
-    var now = Date.now(), list = d.io || [], box = $('ioList'), last = IO.last;
-    var dt = last ? d.ioT - last.t : 0;
+    var now = Date.now(), list = d.io || [], box = $('ioList'), at = IO.at;
+    if (d.ioT < at) { IO.h = {}; at = IO.at = 0; }                    // the Pi was restarted: its clock starts again
     list.forEach(function (x) {
-      var o = last && last.d[x.name], q = IO.h[x.name] = IO.h[x.name] || [];
-      if (o && dt > 0.5 && x.read >= o.read && x.write >= o.write) q.push({ t: now, r: (x.read - o.read) / dt, w: (x.write - o.write) / dt, busy: x.busy > o.busy || x.now > 0 });
+      var q = IO.h[x.name] = IO.h[x.name] || [];
+      (x.hist || []).forEach(function (y) {                           // [the Pi's clock, read, write, busy]; an answer that came late adds nothing twice
+        if (y[0] > at) { q.push({ t: now - (d.ioT - y[0]) * 1000, r: y[1], w: y[2], busy: !!y[3] }); IO.at = Math.max(IO.at, y[0]); }
+      });
       while (q.length && now - q[0].t > IO.WIN * 1000) q.shift();
     });
-    if (!last || dt > 0.5 || dt < 0) { IO.last = { t: d.ioT, d: {} }; list.forEach(function (x) { IO.last.d[x.name] = x; }); }
     if (now - IO.powerAt > 60000 && list.some(function (x) { return x.kind === 'hdd'; })) {
       IO.powerAt = now;
       api('storage/power').then(function (r) { if (r.status === 200) IO.power = r.disks || {}; }, function () {});
@@ -3460,7 +3479,7 @@
     [0, 0.5, 1].forEach(function (g) { s.appendChild(svg('line', { 'class': 'grid', x1: 0, x2: W, y1: Y(top * g), y2: Y(top * g), 'vector-effect': 'non-scaling-stroke' })); });
     [['r', 'line r'], ['w', 'line w']].forEach(function (k) {
       var d = '', was = 0;
-      q.forEach(function (y) { d += (was && y.t - was < 10000 ? 'L' : 'M') + X(y.t).toFixed(1) + ' ' + Y(y[k[0]]).toFixed(1); was = y.t; });   // (a gap while the page was away)
+      q.forEach(function (y) { d += (was && y.t - was < 10000 ? 'L' : 'M') + X(y.t).toFixed(1) + ' ' + Y(y[k[0]]).toFixed(1); was = y.t; });   // (a gap when Pi-Manager wasn't running)
       if (d) s.appendChild(svg('path', { 'class': k[1], d: d, 'vector-effect': 'non-scaling-stroke' }));
     });
     var cross = svg('line', { 'class': 'cross', y1: 0, y2: H, 'vector-effect': 'non-scaling-stroke', visibility: 'hidden' }); s.appendChild(cross);
@@ -4071,7 +4090,16 @@
   function setField(label, inp, hint) {
     return el('label', { cls: 'field' }, [el('span', { text: label }), inp, hint ? el('small', { cls: 'muted', text: hint }) : null]);
   }
-  function setPw(auto, name) { return el('input', { type: 'password', autocomplete: auto, maxLength: 4096, name: name || 'password' }); }
+  function setPw(auto, name) {
+    var i = el('input', { type: 'password', autocomplete: auto, maxLength: 4096, name: name || 'password' });
+    // Browsers drop line breaks from what's pasted here without a word, and the password would be another one than you copied
+    i.addEventListener('paste', function (e) {
+      var t = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+      if (/[\r\n]/.test(t.replace(/^[\r\n]+|[\r\n]+$/g, ''))) { e.preventDefault(); flash('error', 'What you pasted has a line break in the middle, so it wasn\u2019t put in. Copy only the password.'); }
+      else if (/[\r\n]/.test(t)) flash('ok', 'Left out the line break around what you pasted. The rest is exactly as you copied it.');
+    });
+    return i;
+  }
   function setBtn(text, fn, cls) { var b = el('button', { type: 'button', cls: 'btn small' + (cls ? ' ' + cls : ''), text: text }); b.addEventListener('click', fn); return b; }
   function setCheck(text, on, hint) {
     var i = el('input', { type: 'checkbox', checked: !!on }), l = el('label', { cls: 'check top' }, [i, el('span', {}, [el('b', { text: text }), hint ? el('small', { cls: 'muted', text: hint }) : null])]);
@@ -4326,6 +4354,27 @@
         setField('Sign out when nothing is done', pi), setField('Sign out at the latest after', ph), setField('\u201cKeep me signed in\u201d lasts', pd), save])],
         'The first two are for devices that signed in without \u201cKeep me signed in\u201d. Looking at a page that updates itself doesn\u2019t count as doing something; pressing, opening or typing something does.\nA device that was remembered isn\u2019t signed out for doing nothing: it stays signed in for the days chosen here.\nThis device ' + (d.remembered ? 'is remembered.' : 'isn\u2019t remembered.')));
     }
+    if (d.me.admin && d.sshKeep) {
+      var nf = function (v, max) { var i = el('input', { type: 'number', min: 0, max: max, step: 1, value: v }); i.setAttribute('inputmode', 'numeric'); return i; };
+      var km = nf(Math.floor(d.sshKeep / 60), 1440), ks = nf(d.sshKeep % 60, 59), ke = el('div', { cls: 'set-err' });
+      var kb = setBtn('Save', async function () {
+        ke.textContent = '';
+        var bad = km.validity.badInput || ks.validity.badInput, m = km.value.trim() || '0', s = ks.value.trim() || '0', t = +m * 60 + +s;
+        if (bad || !/^\d+$/.test(m) || !/^\d+$/.test(s)) { ke.textContent = 'Use whole numbers.'; return; }
+        if (+s > 59) { ke.textContent = 'Seconds go from 0 to 59.'; return; }
+        if (t < 60 || t > 86400) { ke.textContent = 'It can be from 1 minute to 1440 minutes (24 hours).'; return; }
+        if (!(await needAdmin('Changing how long private SSH keys are kept'))) return;
+        kb.disabled = true;
+        var r = await api('settings/session', { ssh_keep: t });
+        kb.disabled = false;
+        if (r.status !== 200) { userErr(r); return; }
+        flash('ok', 'Saved. The Pi keeps the private half of keys you make from now on for ' + minSec(t) + '.'); setLoad();
+      }, 'primary');
+      kb.disabled = !d.helper;
+      box.appendChild(setCard('New SSH keys', [el('p', { cls: 'muted', text: 'How long the Pi keeps the private half of a key it made, so you can download it. After that the Pi deletes it.' }),
+        el('div', { cls: 'set-form' }, [el('div', { cls: 'set-two' }, [setField('Minutes', km), setField('Seconds', ks)]), ke, kb])],
+        'From 1 minute to 24 hours, 30 minutes unless you change it. A key that\u2019s waiting already keeps the time it was made with. The public half isn\u2019t deleted.'));
+    }
     var aw = setCheck('Keep the screen on', WAKE.on, 'While Pi-Manager is open and you\u2019re signed in, this phone or tablet doesn\u2019t dim or lock by itself. Low power mode too.');
     aw.box.addEventListener('change', function () {
       WAKE.on = aw.box.checked; try { localStorage.setItem('pfm.awake', WAKE.on ? '1' : '0'); } catch (e) { /* private mode */ }
@@ -4336,19 +4385,52 @@
   }
 
   // ---------------------------------------------------------------- SSH
-  var SH = { sub: 'status', data: null, form: {}, tabs: [['status', 'sshStatus', 'sshTabStatus'], ['hardening', 'sshHard', 'sshTabHard'], ['keys', 'sshKeys', 'sshTabKeys'], ['backups', 'sshBack', 'sshTabBack']] };
+  var SH = { sub: 'status', data: null, form: {}, near: null, tabs: [['status', 'sshStatus', 'sshTabStatus'], ['hardening', 'sshHard', 'sshTabHard'], ['keys', 'sshKeys', 'sshTabKeys'], ['backups', 'sshBack', 'sshTabBack']] };
   async function sshLoad(keep) {
     var d = await api('ssh').catch(function () { return { status: 0, error: 'The Pi did not answer.' }; });
     if (d.status === 401) return;
     $('sshErr').textContent = '';
     if (d.status !== 200) { SH.data = null; ['sshStatus', 'sshHard', 'sshKeys', 'sshBack'].forEach(function (x) { $(x).textContent = ''; }); $('sshErr').appendChild(el('div', { cls: 'flash error', text: d.error || 'Couldn\u2019t read the SSH settings.' })); return; }
-    SH.data = d;
+    SH.data = d; SH.at = Date.now(); SH.checked = '';
+    if (d.installed && !d.error) await sshNear();
     if (d.error) $('sshErr').appendChild(netAlertBox('bad', 'The SSH settings have a mistake in them', d.error + ' Restoring a backup can put it right.'));
     if (!d.installed) $('sshErr').appendChild(netAlertBox('info', 'The SSH server isn\u2019t installed', 'Install it in the Terminal with: sudo apt install openssh-server'));
     sshStatus(); if (!keep) SH.form = {}; sshHard(); sshKeys(); sshBacks();
   }
   $('sshRefresh').addEventListener('click', function () { sshLoad(true); });
   function netAlertBox(level, title, text) { return el('div', { cls: 'nalert set-alert ' + level }, [el('h4', {}, [el('i'), title]), el('p', { text: text })]); }
+  // Who can reach SSH, from the same look at the network as Network > Open Ports: 'lan' when it's only your own network
+  // (as far as the Pi can tell), 'out' when others can too, null when it isn't known
+  async function sshNear() {
+    var n = await api('net').catch(function () { return {}; });
+    var ports = SH.data.ports.map(String), rows = (n.listen || []).filter(function (r) { return r.proto === 'tcp' && ports.indexOf(String(r.port)) >= 0; });
+    SH.near = !rows.length ? null : rows.some(function (r) { return ['local', 'fw-local', 'lan', 'lan-fw', 'fw-ips'].indexOf(r.reach) < 0; }) ? 'out' : 'lan';
+  }
+  function sshPwOn() { var d = SH.data, n = d.now || {}; return n.PasswordAuthentication === 'yes' || (n.KbdInteractiveAuthentication === 'yes' && d.pam); }
+  // Keys that could get someone in now: how many, and the last time one did (as far as the Pi's log goes back)
+  function sshKeyState() {
+    var n = 0, used = null;
+    SH.data.accounts.forEach(function (a) { if (a.ways.indexOf('key') >= 0) a.keys.forEach(function (k) { n++; if (k.used && (!used || k.used.t > used.t)) used = k.used; }); });
+    return { n: n, used: used };
+  }
+  // Passwords for SSH, on or off in one step
+  function sshPwCard() {
+    var on = sshPwOn(), key = SH.data.accounts.some(function (a) { return a.ways.indexOf('key') >= 0; });
+    var ks = sshKeyState(), sw = setCheck('Allow signing in with a password', on, !on ? 'Off: only a key gets in.' : 'On, so it can be guessed. ' + (SH.near === 'out' ? 'SSH can be reached from outside your network, where programs try passwords all day. ' : '') +
+      (ks.used ? 'Your key works, so you can turn this off.' : ks.n ? 'Sign in with your key once, then turn this off.' : ''));
+    if (on && !key) sw.box.disabled = true;
+    sw.box.addEventListener('change', async function () {
+      var off = !sw.box.checked; sw.box.checked = off; sw.box.disabled = true;      // (shows how it is until it's really changed)
+      if (!off || await ask({ title: 'Turn off passwords for SSH?', input: false, ok: 'Turn off', text: 'From then on only a key gets in over SSH. If something goes wrong, turn it back on here: this page keeps working with its own password. Connections that are open stay open.' })) {
+        var r = await sshDo('ssh/apply', { set: off ? { PasswordAuthentication: 'no', KbdInteractiveAuthentication: 'no' } : { PasswordAuthentication: 'yes', KbdInteractiveAuthentication: null } }, 'Changing the SSH settings');
+        if (r) { flash('ok', off ? 'SSH takes keys only now.' : 'SSH takes passwords again.'); await sshLoad(true); return; }
+      }
+      sw.box.disabled = false;
+    });
+    var card = setCard('Passwords', [sw, on && !key ? el('p', { cls: 'muted' }, ['To turn this off, an account needs a key first. ', SH.sub === 'keys' ? null : el('a', { href: '#ssh/keys', text: 'Make or add one under Keys.' })]) : null],
+      'This is about SSH only: signing in to Pi-Manager and sudo aren\u2019t affected. A backup of the SSH settings is made before each change.');
+    card.classList.add('ssh-pw'); return card;
+  }
   function sshHasKey() { return SH.data.accounts.some(function (a) { return a.keys.length && !a.root; }); }
   // {setting: [recommended value, why]}: what "Use the recommended settings" fills in
   function sshRec() {
@@ -4361,9 +4443,17 @@
     if (!d.installed || d.error) return;
     var ck = el('ul', { cls: 'checks' });
     function line(cls, t) { ck.appendChild(el('li', { cls: cls }, [el('i'), el('span', { text: t })])); }
-    var pw = n.PasswordAuthentication === 'yes' || (n.KbdInteractiveAuthentication === 'yes' && d.pam);
+    var pw = sshPwOn(), cr = d.crypto || {};
     line(n.PermitRootLogin === 'yes' ? 'warning' : 'good', n.PermitRootLogin === 'yes' ? 'root can sign in, with a password too' : n.PermitRootLogin === 'no' ? 'root can\u2019t sign in' : 'root can only sign in with a key');
     line(pw ? 'warning' : 'good', pw ? 'Signing in with a password is on, so it can be guessed. A key can\u2019t.' : 'Only a key gets you in, so there is no password to guess');
+    var ks = sshKeyState();
+    if (n.PubkeyAuthentication === 'no') line('warning', 'Signing in with a key is off');
+    else if (!ks.n) line('warning', 'Keys are on, but no account has one that can sign in');
+    else if (!ks.used) line('warning', 'Keys are on, but none has been used to sign in yet, as far as the Pi\u2019s log goes back');
+    else line('good', 'Keys are on. One was last used ' + fullTime(ks.used.t) + '.');
+    if (cr.kex === 'on') line('good', 'Post-quantum encryption is on (' + cr.with + '). It\u2019s used whenever your SSH app can do it too.');
+    else if (cr.kex === 'off') line('warning', 'This SSH can do post-quantum encryption, but KexAlgorithms in its configuration leaves it out');
+    else line('', 'This version of SSH can\u2019t do post-quantum encryption yet (it came with OpenSSH 9.0)');
     if (n.PermitEmptyPasswords === 'yes') line('critical', 'Accounts without a password can sign in');
     line(n.MaxAuthTries > 6 ? 'warning' : 'good', n.MaxAuthTries + ' tries before the connection is closed');
     line(n.X11Forwarding === 'yes' ? 'warning' : 'good', n.X11Forwarding === 'yes' ? 'Programs with windows can be shown on the other computer (X11 forwarding). Rarely needed.' : 'X11 forwarding is off');
@@ -4373,6 +4463,7 @@
       ['Starts with the Pi', u ? (u.enabled ? 'yes' : 'no') : null], ['Port', d.ports.join(', ')],
       ['Changed by Pi-Manager', Object.keys(d.managed).length ? Object.keys(d.managed).map(function (k) { return d.names[k] || k; }).join(', ') : 'nothing yet']])]));
     box.appendChild(setCard('How it\u2019s protected', [ck, todo ? el('p', {}, [el('a', { href: '#ssh/hardening', cls: 'btn small', text: 'Go to Hardening' })]) : null]));
+    box.appendChild(sshPwCard());
     var who = el('div', { cls: 'set-list' });
     d.accounts.forEach(function (a) {
       who.appendChild(el('div', { cls: 'set-row' }, [el('div', { cls: 'set-main' }, [el('b', { text: a.name }),
@@ -4399,14 +4490,50 @@
   };
   function sshSame(k, a, b) { return k === 'AllowUsers' ? [].concat(a || []).slice().sort().join(' ') === [].concat(b || []).slice().sort().join(' ') : String(a) === String(b); }
   function sshChanged() { return Object.keys(SH.form).filter(function (k) { return SH.data && SH.data.now && !sshSame(k, SH.form[k], SH.data.now[k]); }); }
+  function sshWord(k, v) {            // as the lists on the page say it
+    if (k === 'AllowUsers') return [].concat(v || []).join(' ') || 'everyone';
+    var o = Array.isArray(SSH_TXT[k][1]) && SSH_TXT[k][1].filter(function (x) { return x[0] === v; })[0];
+    return o ? o[1] : String(v);
+  }
+  // Under the settings, before Save: every change, and the file as Pi-Manager will write it. The Pi works the text out
+  // with the code that writes it, so it's the same
+  var pendN = 0;
+  function sshPend(box, c) {
+    var n = ++pendN, d = SH.data; box.hidden = !c.length;
+    if (!c.length) { box.textContent = ''; return; }
+    var ul = el('ul', {}, c.map(function (k) { return el('li', {}, [el('b', { text: d.names[k] }), ': ' + sshWord(k, d.now[k]) + ' \u2192 ' + sshWord(k, SH.form[k])]); }));
+    var old = box.querySelector('.ssh-lines'), lines = old || el('div', { cls: 'ssh-lines', role: 'status' });
+    box.textContent = ''; box.appendChild(el('h4', { text: 'What will change' })); box.appendChild(ul); box.appendChild(lines);
+    setTimeout(async function () {
+      if (n !== pendN) return;
+      var set = {}; c.forEach(function (k) { set[k] = SH.form[k]; });
+      var r = await api('ssh/preview', { set: set }, { quiet: true, timeout: 20000 });
+      if (n !== pendN) return;
+      lines.textContent = '';
+      if (r.status !== 200) { lines.appendChild(el('p', { cls: 'set-err', text: r.error || 'Couldn\u2019t work out the lines.' })); return; }
+      var a = r.old.split('\n').filter(Boolean), b = r.new.split('\n').filter(Boolean), pre = el('div', { cls: 'set-pre ssh-diff' });
+      function row(t, cls, mark) { pre.appendChild(el('div', { cls: cls }, [el('span', { cls: 'm', text: mark }), t])); }
+      var del = a.filter(function (x) { return b.indexOf(x) < 0; });
+      function drop(name) { del = del.filter(function (x) { if (name && x.split(' ')[0] !== name) return true; row(x, 'del', '\u2212 '); return false; }); }
+      b.forEach(function (x) { if (a.indexOf(x) >= 0) { row(x, '', '  '); return; } drop(x.split(' ')[0]); row(x, 'add', '+ '); });      // old above new
+      drop();
+      lines.appendChild(el('p', { cls: 'muted' }, [r.new ? 'Pi-Manager writes this to ' : 'Nothing of Pi-Manager\u2019s is left then, so it deletes ', el('code', { text: r.file }), a.length ? '. + is new, \u2212 goes away.' : r.new ? '. The file is new.' : '.']));
+      lines.appendChild(pre);
+      if (r.mainAdd) {
+        lines.appendChild(el('p', { cls: 'muted' }, ['And these lines at the top of ', el('code', { text: r.main }), ', which doesn\u2019t read that file yet:']));
+        lines.appendChild(el('div', { cls: 'set-pre ssh-diff' }, r.mainAdd.split('\n').map(function (x) { return el('div', { cls: 'add' }, [el('span', { cls: 'm', text: '+ ' }), x]); })));
+      }
+    }, 200);
+  }
   function sshHard() {
     var d = SH.data, box = $('sshHard'); box.textContent = '';
     if (!d.installed || d.error) return;
-    var rec = sshRec(), list = el('div', { cls: 'set-opts' }), foot = el('div', { cls: 'set-foot' }), msg = el('span', { cls: 'muted' });
+    var rec = sshRec(), list = el('div', { cls: 'set-opts' }), foot = el('div', { cls: 'set-foot' }), msg = el('span', { cls: 'muted' }), pend = el('div', { cls: 'ssh-pend' });
     var save = setBtn('Save', sshSave, 'primary'), undo = setBtn('Undo', function () { SH.form = {}; sshHard(); });
     function paint() {
       var c = sshChanged(); save.disabled = undo.disabled = !c.length; msg.textContent = c.length ? c.length + (c.length === 1 ? ' change' : ' changes') + ' not saved' : 'Nothing changed';
       Array.prototype.forEach.call(list.children, function (r) { r.classList.toggle('changed', c.indexOf(r.dataset.k) >= 0); });
+      sshPend(pend, c);
     }
     Object.keys(SSH_TXT).forEach(function (k) {
       var t = SSH_TXT[k], v = SH.form[k] !== undefined ? SH.form[k] : d.now[k], ctl;
@@ -4432,19 +4559,23 @@
     foot.appendChild(save); foot.appendChild(undo); foot.appendChild(msg);
     box.appendChild(setCard('Hardening', [
       sshHasKey() ? null : el('p', { cls: 'muted', text: 'There is no SSH key on the Pi yet, so the recommended settings leave signing in with a password on. Add your key under Keys first, then come back to turn passwords off.' }),
-      list, foot, Object.keys(d.managed).length ? el('p', {}, [setBtn('Take back all of Pi-Manager\u2019s SSH settings\u2026', sshReset)]) : null],
+      list, pend, foot, Object.keys(d.managed).length ? el('p', {}, [setBtn('Take back all of Pi-Manager\u2019s SSH settings\u2026', sshReset)]) : null],
       'Nothing changes until you press Save. A backup is made first, the SSH server checks the new settings, and if anything is wrong they\u2019re taken back. Connections that are open now stay open, so keep one open while you try a new one.\nPi-Manager writes its settings in a file of its own, /etc/ssh/sshd_config.d/00-pi-manager.conf, and leaves your main file alone.', recBtn));
     paint();
   }
   // A change that would lock an account out comes back with its name: ask, then send it again
+  // these decide who gets in, so they take the admin password every time (the Pi insists too)
+  var SSH_EACH = { 'ssh/key/make': 1, 'ssh/key/add': 1, 'ssh/key/delete': 1, 'ssh/apply': 1, 'ssh/reset': 1, 'ssh/backup/restore': 1 };
   async function sshDo(ep, body, what) {
-    if (!(await needAdmin(what))) return null;
-    var r = await api(ep, body, { timeout: 90000 });
-    if (r.status === 409 && r.lost) {
-      if (!(await ask({ title: 'This locks someone out', input: false, danger: true, ok: 'Do it anyway', text: W(r.error) }))) return null;
-      if (!(await needAdmin(what))) return null;
-      var b = {}; for (var k in body) b[k] = body[k]; b.sure = true;
-      r = await api(ep, b, { timeout: 90000 });
+    var each = !!SSH_EACH[ep] || (ep === 'ssh/key/done' && !!body.drop);
+    if (!(await needAdmin(what, each))) return null;
+    var b = {}; for (var k in body) b[k] = body[k];
+    var r = await api(ep, b, { timeout: 150000 });
+    while (r.status === 409 && ((r.untried && !b.untried) || (r.lost && !b.sure))) {
+      if (!(await ask({ title: r.untried ? 'Your key hasn\u2019t been tried yet' : 'This locks someone out', input: false, danger: true, ok: 'Do it anyway', text: W(r.error) }))) return null;
+      if (!(ONCE.on && adminLeft()) && !(await needAdmin(what, each))) return null;       // (still unlocked for this one)
+      if (r.untried) b.untried = true; else b.sure = true;
+      r = await api(ep, b, { timeout: 150000 });
     }
     if (r.status !== 200) { if (r.status !== 401) errorFlash(r); return null; }
     return r;
@@ -4469,39 +4600,201 @@
     keeps: function (h) { return h.indexOf('#ssh') === 0; } });
   async function sshReset() {
     var k = Object.keys(SH.data.managed);
-    if (!(await ask({ title: 'Take back Pi-Manager\u2019s SSH settings?', input: false, ok: 'Take them back', text: 'These go back to what the rest of the SSH configuration says: ' + k.map(function (x) { return SH.data.names[x] || x; }).join(', ') + '. A backup is made first.' }))) return;
+    if (!(await ask({ title: 'Take back Pi-Manager\u2019s SSH settings?', input: false, ok: 'Take them back', text: 'These go back to what the rest of the SSH configuration says: ' + k.map(function (x) { return SH.data.names[x] || x; }).join(', ') + '. Pi-Manager deletes its file /etc/ssh/sshd_config.d/00-pi-manager.conf. A backup is made first.' }))) return;
     var r = await sshDo('ssh/reset', {}, 'Changing the SSH settings');
     if (r) { flash('ok', 'Pi-Manager\u2019s SSH settings are gone. ' + (r.message || '')); sshLoad(); }
   }
   function sshKeys() {
     var d = SH.data, box = $('sshKeys'); box.textContent = '';
     if (!d.installed || d.error) return;
+    (d.fresh || []).forEach(function (f) { box.appendChild(sshFreshCard(f)); });
     d.accounts.forEach(function (a) {
       if (!a.keys.length) return;
       var ul = el('div', { cls: 'set-list' });
       a.keys.forEach(function (k) {
         ul.appendChild(el('div', { cls: 'set-row' }, [el('div', { cls: 'set-main' }, [el('b', { text: k.comment || 'No name' }), el('small', { cls: 'muted', text: k.type.replace(/^ssh-/, '') + (k.bits ? ', ' + k.bits + ' bits' : '') + (k.opts ? ', with limits set in the file' : '') }),
-          el('small', { cls: 'muted mono', text: k.fp })]), setBtn('Remove\u2026', function () { sshKeyDel(a, k); })]));
+          el('small', { cls: 'muted mono', text: k.fp }), sshUsedEl(a.name, k),
+          el('div', { cls: 'btn-row' }, [sshCheckBtn(), sshViewBtn(k), setBtn('Remove\u2026', function () { sshKeyDel(a, k); })])])]));
       });
-      box.appendChild(setCard('Keys of ' + a.name, [ul]));
+      box.appendChild(setCard('Keys of ' + a.name, [ul, el('p', { cls: 'muted', text: 'Check if used looks in the Pi\u2019s SSH log for a sign-in with that key, so sign in with it once first.' })]));
     });
     if (!box.firstChild) box.appendChild(netAlertBox('info', 'No SSH keys yet', 'Everyone who signs in over SSH uses a password now. With a key you can turn passwords off.'));
+    if (d.crypto && d.crypto.kinds.length) box.appendChild(sshMakeCard());
     var who = setPick(d.accounts.map(function (a) { return [a.name, a.name]; }), (d.accounts.filter(function (a) { return !a.root; })[0] || d.accounts[0] || {}).name, 'Account');
-    var ta = el('textarea', { rows: 4, spellcheck: false, placeholder: 'ssh-ed25519 AAAA\u2026 my laptop', cls: 'mono' }); ta.setAttribute('autocapitalize', 'none');
+    var ta = el('textarea', { rows: 4, spellcheck: false, placeholder: 'ecdsa-sha2-nistp384 AAAA\u2026 my phone', cls: 'mono' }); ta.setAttribute('autocapitalize', 'none');
+    var saved = d.saved || [], known = saved.slice(), from;           // the saved ones, then others an account has
+    d.accounts.forEach(function (a) { a.keys.forEach(function (k) { if (!k.opts && !known.some(function (x) { return x.fp === k.fp; })) known.push(k); }); });
+    from = setPick([['', 'Paste a key']].concat(known.map(function (k) { return [k.fp, sshSavedName(k)]; })), '', 'Key to add');
+    var taF = setField('Public key', ta);
+    from.sel.addEventListener('change', function () { taF.hidden = !!from.sel.value; err.textContent = ''; });
     var err = el('div', { cls: 'set-err' }), go = setBtn('Add the key', async function () {
       err.textContent = '';
+      if (from.sel.value) {
+        var s = await sshDo('ssh/key/add', { user: who.sel.value, saved: from.sel.value }, 'Adding an SSH key');
+        if (s) { flash('ok', 'Added the key' + (s.comment ? ' \u201c' + s.comment + '\u201d' : '') + ' to ' + who.sel.value + '. Whoever has its private half can sign in as ' + who.sel.value + ' now.'); sshLoad(true); }
+        return;
+      }
       if (/PRIVATE KEY/.test(ta.value)) { ta.value = ''; err.textContent = 'That was the private key: it stays on your computer and is never given to anyone. It wasn\u2019t sent anywhere. Paste the public one, from the file that ends in .pub.'; return; }
       if (!ta.value.trim()) { err.textContent = 'Paste the public key.'; return; }
       var r = await sshDo('ssh/key/add', { user: who.sel.value, key: ta.value.trim() }, 'Adding an SSH key');
       if (r) { ta.value = ''; flash('ok', 'Added the key' + (r.comment ? ' \u201c' + r.comment + '\u201d' : '') + '. Try signing in with it before you turn passwords off.'); sshLoad(true); }
     }, 'primary');
-    box.appendChild(setCard('Add a key', [el('div', { cls: 'set-form' }, [setField('Account', who), setField('Public key', ta), err, go]),
-      el('details', {}, [el('summary', { text: 'How do I make a key?' }), el('p', { cls: 'muted', text: 'On the computer you connect from, open a terminal (PowerShell on Windows) and run this. Press Enter for the file name, and choose a passphrase if you like:' }), el('pre', { cls: 'set-pre', text: 'ssh-keygen -t ed25519' }),
-        el('p', { cls: 'muted', text: 'Then show the public half and paste it here:' }), el('pre', { cls: 'set-pre', text: 'Linux and Mac:  cat ~/.ssh/id_ed25519.pub\nWindows:        type $env:USERPROFILE\\.ssh\\id_ed25519.pub' }), el('p', { cls: 'muted', text: 'SSH apps on a phone usually have a Keys page that makes one and copies its public half.' })])],
+    box.appendChild(setCard('Add a key you have', [el('div', { cls: 'set-form' }, [setField('Account', who), known.length ? setField('Key', from, 'Paste one, or choose one the Pi has already.') : null, taF, err, go]),
+      el('details', {}, [el('summary', { text: 'How do I make a key?' }), el('p', { cls: 'muted', text: 'On the computer you connect from, open a terminal (PowerShell on Windows) and run this. Press Enter for the file name, and choose a passphrase if you like:' }), el('pre', { cls: 'set-pre', text: 'ssh-keygen -t ecdsa -b 384' }),
+        el('p', { cls: 'muted', text: 'Then show the public half and paste it here:' }), el('pre', { cls: 'set-pre', text: 'Linux and Mac:  cat ~/.ssh/id_ecdsa.pub\nWindows:        type $env:USERPROFILE\\.ssh\\id_ecdsa.pub' }), el('p', { cls: 'muted', text: 'SSH apps on a phone usually have a Keys page that makes one and copies its public half. If it asks, choose ECDSA with P-384, or Ed25519.' })])],
       'A key is a pair of files: the private half stays on your computer, the public half goes on the Pi. Whoever has the private half can sign in without a password.'));
+    if (saved.length) box.appendChild(sshSavedCard(saved));
+    box.appendChild(sshPwCard());
+  }
+  // The public halves of keys made on the Pi, kept under their names. Being on this list is separate from being on an account
+  function sshSavedName(k) { return (k.comment || 'No name') + ' (' + (k.type === 'ecdsa-sha2-nistp384' ? 'P-384' : k.type === 'ssh-ed25519' ? 'Ed25519' : k.type === 'ssh-rsa' ? 'RSA' : 'post-quantum') + ')'; }
+  function sshOn(fp) { return SH.data.accounts.filter(function (a) { return a.keys.some(function (k) { return k.fp === fp; }); }).map(function (a) { return a.name; }); }
+  function sshSavedCard(saved) {
+    var ul = el('div', { cls: 'set-list' });
+    saved.forEach(function (k) {
+      var on = sshOn(k.fp);
+      ul.appendChild(el('div', { cls: 'set-row' }, [el('div', { cls: 'set-main' }, [el('b', { text: sshSavedName(k) }), el('small', { cls: 'muted', text: on.length ? 'Can sign in as ' + on.join(', ') : 'Not on any account, so it can\u2019t sign in' }),
+        el('small', { cls: 'muted mono', text: k.fp }), k.t ? el('small', { cls: 'muted', text: 'Made ' + fullTime(k.t) }) : null,
+        el('div', { cls: 'btn-row' }, [sshViewBtn(k), setBtn('Take off the list\u2026', async function () {
+        if (!(await ask({ title: 'Take this key off the list?', input: false, ok: 'Take off the list', text: '\u201c' + (k.comment || k.fp) + '\u201d can\u2019t be chosen under Add a key any more. ' + (on.length
+          ? 'It can still sign in as ' + on.join(', ') + '. To stop that, use Remove under Keys of ' + on[0] + '.' : 'Nobody\u2019s access changes, as it isn\u2019t on any account.') }))) return;
+        var r = await sshDo('ssh/key/forget', { fp: k.fp }, 'Changing the saved SSH keys');
+        if (r) { flash('ok', 'Took the key off the list.'); sshLoad(true); }
+      })])])]));
+    });
+    return setCard('Saved keys', [ul], 'Public halves of the keys made on this Pi, so you can add one to another account or add it back. Only an account that has the key lets it in: this list alone doesn\u2019t. The private halves aren\u2019t kept.');
+  }
+  function sshUsedTxt(k) { return k.used ? 'Last used ' + fullTime(k.used.t) + ' from ' + k.used.ip : 'Not used yet, as far as the Pi\u2019s log goes back'; }
+  // The Pi's log says which key signed in, so this works for every key, with or without its private half on the Pi.
+  // Looked up again in place: nothing typed on this page is lost
+  function sshUsedEl(user, k) {
+    var e = el('small', { cls: 'muted' });
+    e.paint = function () { e.textContent = sshUsedTxt(k) + (SH.checked ? '. Checked at ' + SH.checked : ''); };
+    e.setAttribute('role', 'status'); e.className += ' ssh-used'; e.paint(); return e;
+  }
+  function sshCheckBtn() {
+    var b = setBtn('Check if used', async function () {
+      b.disabled = true;
+      var d = await api('ssh', undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi did not answer.' }; });
+      b.disabled = false;
+      if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+      if (!SH.data) return;
+      SH.data.accounts.forEach(function (a) {
+        var x = (d.accounts || []).filter(function (y) { return y.name === a.name; })[0];
+        a.keys.forEach(function (k) { var y = x && x.keys.filter(function (z) { return z.fp === k.fp; })[0]; if (y) k.used = y.used; });
+      });
+      SH.checked = new Date().toTimeString().slice(0, 8);
+      Array.prototype.forEach.call(document.querySelectorAll('#sshKeys .ssh-used'), function (e) { e.paint(); });
+      sshStatus(); var p = $('sshKeys').querySelector('.ssh-pw'); if (p) p.replaceWith(sshPwCard());
+    });
+    return b;
+  }
+  // A key pair made on the Pi: the public half goes to the account, the private half is saved from here and then deleted there
+  var SSH_KIND = { p384: 'ECDSA P-384 (recommended)', pq: 'Post-quantum: ML-DSA with Ed25519', ed25519: 'Ed25519', rsa: 'RSA, 4096 bits (older apps)' };
+  function sshMakeCard() {
+    var d = SH.data, who = setPick(d.accounts.map(function (a) { return [a.name, a.name]; }), (d.accounts.filter(function (a) { return !a.root; })[0] || d.accounts[0] || {}).name, 'Account');
+    var name = el('input', { type: 'text', maxLength: 60, placeholder: 'My phone', autocomplete: 'off' }), kind = setPick(d.crypto.kinds.map(function (k) { return [k, SSH_KIND[k] || k]; }), d.crypto.kinds[0], 'Kind of key');
+    var ph = setPw('new-password', 'passphrase'), err = el('div', { cls: 'set-err' });
+    var go = setBtn('Make the key', async function () {
+      err.textContent = '';
+      if (ph.value && ph.value.length < 5) { err.textContent = 'A passphrase needs at least 5 characters. Leave it empty for none.'; return; }
+      if (/^ | $/.test(ph.value) && !(await ask({ title: 'Keep the space?', input: false, ok: 'Keep it', text: 'The passphrase starts or ends with a space. That works, but the space is part of it, so your SSH app needs it too.' }))) return;
+      go.disabled = true;
+      var r = await sshDo('ssh/key/make', { user: who.sel.value, kind: kind.sel.value, label: name.value.trim(), phrase: ph.value }, 'Making an SSH key');
+      go.disabled = false;
+      if (!r) return;
+      ph.value = ''; flash('ok', 'Made the key. Save its private half now, at the top of this page.');
+      await sshLoad(true); if (S.view === 'ssh') window.scrollTo(0, 0);
+    }, 'primary');
+    return setCard('Make a key', [el('div', { cls: 'set-form' }, [setField('Account', who), setField('Name', name, 'So you know later which device has it.'), setField('Kind', kind,
+      d.crypto.kinds.indexOf('pq') >= 0 ? 'The post-quantum kind only works if your SSH app knows it too.' : 'Post-quantum keys need a newer OpenSSH than this Pi has, and show up here by themselves once it has one.' + (d.crypto.kex === 'on' ? ' The connection is post-quantum already when your app can do it too.' : '')),
+      setField('Passphrase (optional)', ph, '5 to 200 characters. All symbols and spaces are fine, it\u2019s used exactly as you enter it. Not needed if your app protects its keys, as most do on a phone.'), err, go])],
+      'Makes a pair of files on the Pi. The public half goes to the account you choose. You download the private half, put it in your SSH app, and then delete it from the Pi. Until then it\u2019s only in the Pi\u2019s memory, never on its drive.\nThe Pi deletes it by itself after ' + minSec(d.keep) + '. You can change that time in Settings, under Session and Display.');
+  }
+  function dlNow(href, name) { var a = el('a', { href: href, download: name }); document.body.appendChild(a); a.click(); a.remove(); }
+  function sshPubBtn(k) { return setBtn('Download public key', function () { sshPubGet(k); }); }
+  function sshPubGet(k) { dlNow('api/ssh/key/public?fp=' + encodeURIComponent(k.fp), k.file + '-public'); }
+  function sshViewBtn(k) {
+    return setBtn('View public key', async function () {
+      var a = await ask({ title: 'Public key: ' + (k.comment || 'no name'), input: false, pre: k.pub, ok: 'Copy', alt: 'Download', cancel: 'Close',
+        text: 'It\u2019s safe to share: it only lets the matching private key in where you add it.' + (k.opts ? ' This account also has limits set for it, which aren\u2019t part of the key.' : '') });
+      if (a === 'alt') { sshPubGet(k); return; }
+      if (a !== true) return;
+      try { await navigator.clipboard.writeText(k.pub); flash('ok', 'Copied the public key.'); }
+      catch (e) { flash('error', 'The browser didn\u2019t allow copying. Select the key and copy it, or download it.'); }
+    });
+  }
+  function minSec(s) {
+    var m = Math.floor(s / 60), r = s % 60;
+    return [m ? m + (m === 1 ? ' minute' : ' minutes') : '', r || !m ? r + (r === 1 ? ' second' : ' seconds') : ''].filter(Boolean).join(' ');
+  }
+  // How long the Pi still has a new private key. It says how many seconds are left, and the page counts on from there
+  function sshLeft(f) { return Math.max(0, Math.round(f.left - (Date.now() - SH.at) / 1000)); }
+  function sshClock(f, gone) {
+    var t = el('b', { cls: 'ssh-left' }), iv = setInterval(tick, 1000);
+    t.setAttribute('role', 'timer');
+    function tick() {
+      var s = sshLeft(f), out = !s;
+      if (iv && !document.body.contains(t) && started) { clearInterval(iv); return; }
+      var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+      t.textContent = (h ? h + ':' + ('0' + m).slice(-2) : m) + ':' + ('0' + s % 60).slice(-2); t.classList.toggle('soon', s < Math.min(300, f.keep / 4));
+      if (out) { clearInterval(iv); gone(); }
+      started = true;
+    }
+    var started = false; tick(); return t;
+  }
+  // back on the page, after the phone was locked for example: ask the Pi how long it is now
+  document.addEventListener('visibilitychange', async function () {
+    if (document.hidden || S.view !== 'ssh' || !SH.data || !(SH.data.fresh || []).length) return;
+    var d = await api('ssh', undefined, { quiet: true }).catch(function () { return {}; });
+    if (d.status !== 200 || !SH.data) return;
+    SH.at = Date.now();
+    SH.data.fresh.forEach(function (f) { var x = (d.fresh || []).filter(function (y) { return y.id === f.id; })[0]; f.left = x ? x.left : 0; });
+  });
+  function sshFreshCard(f) {
+    var acc = SH.data.accounts.filter(function (a) { return a.name === f.user; })[0], k = acc && acc.keys.filter(function (x) { return x.fp === f.fp; })[0], port = SH.data.ports[0] || '22';
+    var get = 'api/ssh/key/get?id=' + encodeURIComponent(f.id);
+    var dl = setBtn('Download private key', async function () {
+      if (!(await needAdmin('Downloading the private key', true))) return;
+      dlNow(get, f.file + '-private');
+    }, 'primary');
+    var cp = setBtn('Copy private key', async function () {
+      if (!(await needAdmin('Copying the private key', true))) return;
+      var r = await fetch(get, { credentials: 'same-origin' }).catch(function () { return null; }), key = r && r.ok ? await r.text() : '';
+      if (!key) { flash('error', 'Couldn\u2019t get the private key.'); return; }
+      for (var i = 0; ; i++) {
+        try { await navigator.clipboard.writeText(key); flash('ok', 'Copied the private key. Paste it in your SSH app, then copy something else so it doesn\u2019t stay on the clipboard.'); return; }
+        catch (e) { if (i) { flash('error', 'The browser didn\u2019t allow copying. Download the key instead.'); return; } }
+        // iPhones only allow it right after a press
+        if ((await ask({ title: 'Copy the private key', input: false, ok: 'Copy', text: 'The key is ready. Press Copy to put it on the clipboard.' })) !== true) return;
+      }
+    });
+    var done = setBtn('It\u2019s saved, delete it from the Pi', async function () {
+      if (!(await ask({ title: 'Delete the private key from the Pi?', input: false, danger: true, ok: 'Delete', text: W('It can\u2019t be downloaded again.') + (k && k.used ? ' It has been used to sign in, so it works.' : ' Check first that your SSH app opened it, best by signing in with it once.') + ' The public half stays, so the key keeps working.' }))) return;
+      var r = await sshDo('ssh/key/done', { id: f.id }, 'Deleting the private key');
+      if (r) { flash('ok', 'The private key is gone from the Pi.'); sshLoad(true); }
+    });
+    var drop = setBtn('I don\u2019t want this key', async function () {
+      if (!(await ask({ title: 'Remove this key again?', input: false, danger: true, ok: 'Remove', text: 'Both halves are deleted from the Pi, so nobody can sign in with it.' }))) return;
+      var r = await sshDo('ssh/key/done', { id: f.id, drop: true }, 'Removing the key');
+      if (r) { flash('ok', 'Removed the key.'); sshLoad(true); }
+    });
+    var chip = el('span', { cls: 'ssh-used' });
+    chip.paint = function () { var on = k && k.used; chip.className = 'chip ssh-used ' + (on ? 'good' : 'idle'); chip.textContent = ''; chip.appendChild(el('i')); chip.appendChild(document.createTextNode(on ? 'It works' : 'Not used yet')); };
+    chip.paint();
+    var clock = sshClock(f, function () {
+      if (card) card.replaceWith(netAlertBox('info', 'The private key of \u201c' + (f.comment || f.user) + '\u201d is gone from the Pi', 'The key keeps working if your SSH app has it. If not, remove it below and make a new one.'));
+    }), card;
+    card = setCard('Save your new key: ' + (f.comment || f.user), [el('ol', { cls: 'ssh-steps' }, [
+      el('li', {}, [el('b', { text: 'Save the key' }), el('p', { cls: 'ssh-timer' }, ['The Pi deletes its copy of the private key in ', clock, '. After that it can\u2019t be downloaded or brought back, so save it before then.']), el('p', { cls: 'muted', text: 'Your SSH app needs the private half: \u201c' + f.file + '-private\u201d, in Files on an iPhone. Or copy it and paste it in the app.' }), el('div', { cls: 'btn-row' }, [dl, cp]),
+        el('p', { cls: 'muted', text: 'The public half is on the Pi already and stays under Saved keys. Download it too if you want it for other computers.' }), el('div', { cls: 'btn-row' }, [sshPubBtn(f), sshViewBtn(f)])]),
+      el('li', {}, [el('b', { text: 'Try it' }), el('p', { cls: 'muted' }, ['Import it in your SSH app and connect to ', el('code', { text: location.hostname }), ', port ' + port + ', as ', el('code', { text: f.user }), '. Then press Check if used: it looks in the Pi\u2019s SSH log for a sign-in with this key.']),
+        el('p', {}, [chip, ' ', k ? sshCheckBtn() : null])]),
+      el('li', {}, [el('b', { text: 'Delete it from the Pi' }), el('p', { cls: 'muted', text: 'Do it now if you don\u2019t want to wait for the countdown. The private key is only in the Pi\u2019s memory, so it\u2019s also gone when the Pi or Pi-Manager restarts.' }), el('div', { cls: 'btn-row' }, [done, drop])])])]);
+    return card;
   }
   async function sshKeyDel(a, k) {
-    if (!(await ask({ title: 'Remove this key from ' + a.name + '?', input: false, danger: true, ok: 'Remove', text: W('Whoever uses \u201c' + (k.comment || k.fp) + '\u201d can\u2019t sign in with it any more.') + ' The key itself stays on their computer.' }))) return;
+    if (!(await ask({ title: 'Remove this key from ' + a.name + '?', input: false, danger: true, ok: 'Remove', text: W('Whoever uses \u201c' + (k.comment || k.fp) + '\u201d can\u2019t sign in with it any more.') + ' The key itself stays on their computer.' + ((SH.data.saved || []).some(function (x) { return x.fp === k.fp; }) ? ' It stays under Saved keys too, so you can add it back.' : '') }))) return;
     var r = await sshDo('ssh/key/delete', { user: a.name, fp: k.fp }, 'Removing an SSH key');
     if (r) { flash('ok', 'Removed the key.'); sshLoad(true); }
   }
@@ -4591,9 +4884,39 @@
       return r || byName(a, b);
     });
   }
+  // want: the folder asked for last, bad: it didn't load, n: only the newest request counts
+  var LS = { want: null, bad: false, n: 0 };
+  function fSpin(on) { $('fRefresh').classList.toggle('busy', on); }
+  // The Pi didn't answer: what was on the page stays, with a way to try again without loading the whole page
+  function listFail(path, why) {
+    LS.bad = true; S.editing = null;
+    S.path = S.listed;                                        // actions go by what the rows show
+    if (S.view !== 'files') setView('files');
+    $('browse').classList.toggle('noload', S.path === null);
+    crumbs(S.path === null ? path || '' : S.path);
+    var old = S.path !== null, same = S.path === path, box = netAlertBox('bad', (same ? 'Couldn\u2019t refresh ' : 'Couldn\u2019t open ') + show(path || ''),
+      (why || 'The Pi didn\u2019t answer.') + (!old ? '' : same ? ' The list may be out of date.' : ' You still see ' + show(S.path) + '.'));
+    box.appendChild(setBtn('Try again', refreshFiles)); $('listErr').textContent = ''; $('listErr').appendChild(box);
+  }
+  function refreshFiles() { return list(LS.want === null ? S.path || '' : LS.want); }
+  $('fRefresh').addEventListener('click', refreshFiles);
+  // back from a dropped connection: try by itself what didn't load
+  function listBack() { if (LS.bad && S.view === 'files' && S.csrf && !document.hidden) refreshFiles(); }
+  window.addEventListener('online', listBack);
+  document.addEventListener('visibilitychange', listBack);
+  // the address already says this folder (it didn't load the first time), so the browser wouldn't do anything
+  $('browse').addEventListener('click', function (e) {
+    var a = e.target.closest('a[href^="#"]');
+    if (a && !e.ctrlKey && !e.metaKey && !e.shiftKey && a.getAttribute('href') === location.hash) { e.preventDefault(); route(); }
+  });
   function list(path) {
-    return api('list' + q(path) + hq()).then(function (d) {
+    var n = ++LS.n; LS.want = path; fSpin(true);
+    return api('list' + q(path) + hq(), undefined, { retry: 1, timeout: 45000 }).then(function (d) {
+      if (n !== LS.n) return;
+      fSpin(false);
       if (d.status === 401) return;
+      if (d.status >= 500) { listFail(path, d.status === 500 && !/^Unexpected reply/.test(d.error || '') ? d.error : ''); return; }
+      LS.bad = false; $('listErr').textContent = ''; $('browse').classList.remove('noload');
       if (d.status !== 200) { errorFlash(d); if (S.path === null || S.path === path) { if (path !== S.home && path) go(S.home); } else go(S.path); return; }
       if (S.listed !== d.path) S.sel.clear();
       S.path = d.path; S.listed = d.path; S.editing = null; setView('files'); crumbs(d.path);
@@ -4669,7 +4992,7 @@
       paintSel();
       $('foot').textContent = nd + ' folder' + (nd === 1 ? '' : 's') + ' · ' + nf + ' file' + (nf === 1 ? '' : 's') +
         (d.hidden ? ' · ' + d.hidden + ' hidden' : '') + ' · ' + fmt(d.free) + ' free on this disk';
-    }, function () { flash('error', 'The Pi did not answer.'); });
+    }, function () { if (n === LS.n) { fSpin(false); listFail(path); } });
   }
   function after(d, okMsg) { if (d.status === 200) flash('ok', okMsg); else if (d.status !== 401) errorFlash(d); return list(S.path); }
 
@@ -5891,7 +6214,7 @@
     o.bar.value = o.bar.max; say(o, 'Uploaded ' + fmt(f.size) + '.', 'done'); upEnd(o);
   }
   async function uploadFiles(files) {
-    if (S.uploading || !files.length) return;
+    if (S.uploading || !files.length || S.path === null) return;
     S.uploading = true; $('upBtn').disabled = true;
     var dir = S.path, overwrite = $('overwrite').checked, ok = 0, failed = 0, rows = [];
     files.forEach(function (f, i) { rows.push(upRow(f, dir, rows[i - 1])); });     // in the order chosen, above older items

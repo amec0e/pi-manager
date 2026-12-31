@@ -1,4 +1,4 @@
-# Pi-Manager v2.28.1
+# Pi-Manager v2.29.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -36,8 +36,9 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
   which Pi-Manager offers to download, check and install for you. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from
   one hasn't been tested yet.
 * **Ventoy**: make a USB stick that boots many ISO files.
-* **SSH**: see how SSH is set up, harden it with one button or setting by setting, add and remove keys, and back up
-  and restore its settings. Changes are checked by the SSH server and undone if nobody could sign in any more.
+* **SSH**: see how SSH is set up, harden it with one button or setting by setting, make a key pair for your phone or
+  computer, add and remove keys, turn passwords on or off, and back up and restore its settings. Changes are checked
+  by the SSH server and undone if nobody could sign in any more.
 * **Activity log**: everything done on the site: file changes, uploads, downloads, sign-ins, wrong passwords, and the
   commands typed in its Terminal, with who, which device and when. Anything from outside your local network is
   flagged in red.
