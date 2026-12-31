@@ -1,7 +1,8 @@
-# Pi-Manager v2.29.0
+# Pi-Manager v2.29.1
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
-It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
+It's meant for your own network: it only answers addresses in the networks you allow, and only over HTTPS.
+Don't put it on the internet (see [What it can't do](#what-it-cant-do)).
 
 It needs no PHP. It's a small Python 3 service (standard library only, nothing to `pip install`) that lighttpd
 passes `/pi-manager` to, so it sits next to anything else your lighttpd already serves.
@@ -40,8 +41,8 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
   computer, add and remove keys, turn passwords on or off, and back up and restore its settings. Changes are checked
   by the SSH server and undone if nobody could sign in any more.
 * **Activity log**: everything done on the site: file changes, uploads, downloads, sign-ins, wrong passwords, and the
-  commands typed in its Terminal, with who, which device and when. Anything from outside your local network is
-  flagged in red.
+  commands typed in its Terminal, with who, which device and when. Entries from
+  an address that isn't private are marked.
 * **Settings**: add people with their own name and password, choose who may unlock admin mode or use the Terminal, set
   the automatic sign-out, and keep a phone's screen on while Pi-Manager is open.
 * **Sharing**: a separate page for guests (`/pi-manager/share`) that shows only the folder you choose. People ask for
@@ -52,7 +53,8 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 
 ## Screenshots
 
-From a test Pi (example names and addresses), in dark mode. There's a light mode too.
+From a test setup with example names and addresses, in dark mode. There's a light mode too. The pictures come from several
+versions, so some details look different now.
 
 | | |
 |---|---|
@@ -92,8 +94,8 @@ Every question shows its default in `[brackets]`; press Enter to accept it. The 
 
 | Question | Default | Notes |
 |---|---|---|
-| Run as which user | you | Pi-Manager can do what this user can do. It never runs as root. |
-| What to show | the whole filesystem | Or just one folder. |
+| Run as which user | you | Pi-Manager can do what this user can do. Only the separate admin unlock helper runs as root. |
+| What to show | the whole filesystem | Or just one folder, for Files. The Terminal can still read what your user can. |
 | Admin unlock | Yes | Lets you change root-owned things after typing the admin password. See *Security*. |
 | Where it lives | your existing HTTPS, if lighttpd has it | Or its own port (8443 by default). Always HTTPS. |
 | Allowed networks | your detected LAN, e.g. `192.168.1.0/24` | Everyone else gets 403. |
@@ -106,9 +108,9 @@ When it finishes it prints the address, for example `https://192.168.1.50/pi-man
 
 * **From the dashboard**: **Dashboard → Versions** shows **Update** when a newer version is on the main branch of
   [amec0e/pi-manager](https://github.com/amec0e/pi-manager). It needs the admin password. Every downloaded file is
-  checked against GitHub's checksums before setup runs, and all your settings are kept. The site restarts, and every
-  device signs in again afterwards. If it fails, the version you had keeps running and the log is in
-  `/var/cache/pi-manager-update/update.log`.
+  checked against GitHub's checksums before setup runs (that catches a damaged download, it isn't a signature), and
+  all your settings are kept. The site restarts, and every device signs in again afterwards. If it fails, the version
+  you had keeps running and the log is in `/var/cache/pi-manager-update/update.log`.
 * **From a zip**: run the new `setup.sh` and keep your settings, or `sudo bash setup.sh --keep-settings` to skip
   every question.
 * **From Pi-Manager's own Terminal**: upload the zip to your home folder, then run setup inside tmux so it survives
@@ -130,7 +132,8 @@ hand. Anything setup replaces is copied to `/var/backups/pi-manager/` first.
 * **This Pi's own certificate authority** (the default on its own port): install its certificate once on each
   device and the browser stops warning. The sign-in page links to a page with the download, the steps for each
   device, and its SHA-256 fingerprint (setup prints the same one, so you can check it). The CA can only vouch for this
-  Pi's own names and addresses, and its key never leaves the Pi.
+  Pi's own names and your local network's addresses. Its key stays on the Pi, readable by root only (a backup of
+  `/var/www/html` made as root has a copy, so keep that safe).
 * **Self-signed**: the browser warns on each device until you accept it.
 * **Your existing HTTPS**: your certificate is used as it is and never changed.
 
@@ -143,8 +146,12 @@ sudo pi-manager-uninstall
 ```
 
 It removes the services, the lighttpd confs, `/var/www/html/pi-manager/` (code, settings and password hashes),
-the sessions and activity log, Ventoy, and ISOImager if it's the unchanged copy Pi-Manager installed. **Your files
-are not touched.** If you changed SSH settings on the SSH page, it asks whether to take those back. It lists any packages setup installed so you can remove them yourself.
+the sessions and activity log, setup's backups, Ventoy, and ISOImager if it's the unchanged copy Pi-Manager installed.
+
+**Your files stay.** Only if setup made a folder just for Pi-Manager does it ask whether to delete that one. The firewall and
+its rules, SSH keys and installed packages stay too. If you changed SSH settings on the SSH page, it asks whether to
+take those back. It lists the packages setup installed, so you can remove them yourself. If you installed this Pi's certificate
+on phones or PCs, remove it there yourself.
 
 ## Everyday commands
 
@@ -162,7 +169,7 @@ sudo bash setup.sh --help          # all setup options
 
 | Threat | Defence |
 |---|---|
-| Access from outside your network | lighttpd only lets in the networks you allowed. The service listens on `127.0.0.1` only, and the root helper has no network at all. |
+| Access from other networks | lighttpd refuses every address outside the networks you allowed (and `127.0.0.1`, the Pi itself). The service listens on `127.0.0.1` only. The root helper has no network of its own; the jobs it starts, such as updates, do. |
 | Plain HTTP | Only served over HTTPS; `http://` is redirected. |
 | Password guessing | Wrong passwords lock sign-in for longer each time, per device and for everyone. Passwords are stored only as salted PBKDF2-SHA256 hashes (600,000 rounds). |
 | Stolen session | Random token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie; only its hash is stored. Signs out after 30 minutes idle and 12 hours in all (30 days with *Keep me signed in*); you can change these under Settings. |
@@ -185,7 +192,8 @@ Linux user can, so give that right only to people you trust with it.
 
 **What the activity log keeps of commands.** Commands typed in the Terminal are kept with their time, folder and
 result. Passwords and keys that can be recognised are replaced with dots, but that can't work for every program. Type
-a space in front of a command to keep all of it out. The log is on the Pi only, readable by Pi-Manager's user and root.
+a space in front of a command to keep all of it out. The log is on the Pi only. Pi-Manager's user and root can
+read and change it, and so can anyone who may use the Terminal: it's a help to look back, not proof.
 
 **Guests.** Guests of the sharing page have logins that only exist inside Pi-Manager. The Pi refuses every request of
 theirs that isn't listing, downloading, uploading, creating or deleting a file inside their own folder, whatever their
@@ -198,6 +206,20 @@ could use the Terminal to become root. Setup warns about this and offers to make
 
 **Shared HTTPS vs its own port.** On your existing HTTPS, Pi-Manager shares a browser origin with your other sites,
 so an XSS bug in one of them could act as you. Choose its own port if any site on the Pi runs code you didn't write.
+
+### What it can't do
+
+* **It goes by address.** The allowed networks and the firewall can't stop visitors whose address looks local: ones who
+  come through a tunnel or remote-access app on the Pi (Cloudflare Tunnel, ngrok, Tailscale Funnel), or through a
+  router or proxy that hides where they're from. Don't point any of those at Pi-Manager.
+* **It can't look at the Pi from the internet.** The Network page checks for a public address, open ports, UPnP
+  forwards and a few well-known tunnel apps. It can't see ports you forwarded by hand on the router, so "Nothing
+  public found" means just that, not that nothing gets in.
+* **Docker's published ports go round ufw**, so the firewall page doesn't limit them.
+* **Anyone on an allowed network can reach the sign-in page.** From there, your password is what keeps them out.
+* **Deleting isn't wiping.** Deleted files, and drives you format or partition again, can often be recovered with the right
+  tools until something else is written over them. Don't count on it to make an old card safe to give away.
+* **There's no recycle bin.** Pi-Manager can't bring back what you delete or replace in Files.
 
 ## Before you change drives
 
@@ -217,7 +239,8 @@ These can erase data for good. Back up first.
   you type the drive's name to confirm. Don't unplug the drive while it runs.
 * **SD Imager → Restore**, **ISOImager → Write** and **Ventoy → Install** erase the whole card or stick. Stopping
   a restore leaves the card half-written, and stopping a write leaves the stick half-written.
-* **SD Imager backups** must be saved on an ext4 or NTFS drive; FAT and exFAT can't hold them.
+* **SD Imager backups** need the least room on an ext4 or NTFS drive. On exFAT there must be room for the whole card, and
+  FAT32 can't hold files over 4 GB.
 * **Archive passwords** are never stored. If you forget one, the files can't be recovered.
 * If you unplug one drive and plug in another that gets the same name, the change is refused.
 
@@ -233,6 +256,9 @@ Outside it:
 | `/etc/lighttpd/conf-enabled/50-pi-manager.conf`, `49-pi-manager-protect.conf` | the lighttpd conf, and the one that stops lighttpd serving Pi-Manager's files |
 | `/var/lib/pi-manager/` | sessions and the activity log |
 | `/usr/local/sbin/pi-manager-passwd`, `pi-manager-uninstall` | the helper commands |
+| `/etc/sysctl.d/60-pi-manager-net.conf` | a network setting that stops downloads from holding up the terminal |
+| `/etc/sudoers.d/zz-pi-manager-sudo-password` | only if you let setup make sudo ask for a password |
+| `/var/cache/pi-manager-update/` | the log and downloads of updates from the dashboard |
 | `/usr/local/lib/pi-manager/ventoy/` | Ventoy, if you added it |
 | `/usr/local/sbin/isoimager` | ISOImager, if you installed it |
 | `/var/backups/pi-manager/` | setup's backups (the 5 newest) |
@@ -248,7 +274,7 @@ sites aren't changed, and blink for about a second during the restart. To rebuil
 * **403 Forbidden**: your device's address isn't in the allowed networks. Run setup again and answer No to keeping
   your settings, so it asks for them.
 * **503 Service Unavailable**: the service isn't running. See `sudo journalctl -u pi-manager -n 30`.
-* **421 "does not answer to the host name"**: add that name to `allowed_hosts` in
+* **421 "doesn't answer to that host name"**: add that name to `allowed_hosts` in
   `/var/www/html/pi-manager/conf/config.json`, then `sudo systemctl restart pi-manager`.
 * **"Admin mode isn't available"**: check `sudo systemctl status pi-manager-admin`.
 * **"Permission denied" on a file**: press **Unlock admin**, or give the file to your user with ⋯ → **Permissions and owner**.

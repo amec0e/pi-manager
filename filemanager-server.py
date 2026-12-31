@@ -66,7 +66,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.29.0"
+VERSION = "2.29.1"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -1552,7 +1552,7 @@ def check_target(dfd, name, overwrite):
     if stat.S_ISLNK(st.st_mode):
         raise Fail(409, '"%s": a symbolic link with that name exists; not replaced.' % name)
     if not overwrite:
-        raise Fail(409, '"%s" already exists (tick "Replace existing files" to overwrite).' % name)
+        raise Fail(409, '"%s" already exists (turn on "Replace existing files" under Options to replace it).' % name)
     if not stat.S_ISREG(st.st_mode):
         raise Fail(409, '"%s": a folder or special file with that name exists.' % name)
     if not os.access(name, os.W_OK, dir_fd=dfd):
@@ -1576,11 +1576,15 @@ def gc_parts(fd):
         for de in os.scandir(fd):
             if PART_RE.match(de.name):
                 st = de.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode) and now - st.st_mtime > 86400:
+                if now - st.st_mtime <= 86400:
+                    continue
+                if stat.S_ISREG(st.st_mode):
                     try:
                         os.unlink(de.name, dir_fd=fd)
                     except OSError:
                         pass
+                elif stat.S_ISDIR(st.st_mode):
+                    gc_part_dir(fd, de.name)
     except OSError:
         pass
     with lock:
@@ -1590,13 +1594,63 @@ def gc_parts(fd):
             up_done.pop(k, None)
 
 
+def gc_part_dir(dfd, name):
+    """A half-made copy of a folder, left when the Pi or Pi-Manager stopped in the middle. A copy that is still running
+    holds a lock on its folder (see _copy_tree), also when the other of our two services runs it."""
+    import fcntl
+    try:
+        d = os.open(name, O_DIR, dir_fd=dfd)
+    except OSError:
+        return
+    try:
+        fcntl.flock(d, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rm_tree(dfd, name, [0])
+    except OSError:
+        pass
+    finally:
+        os.close(d)
+
+
+def mounted_in(dfd, name):
+    """[(what, where, where below the folder)]: everything mounted on the folder name inside dfd, or anywhere below it. Straight from the kernel's
+    list, so network shares and folders mounted a second time (bind) count too."""
+    top = os.fsencode(os.readlink("/proc/self/fd/%d" % dfd)).rstrip(b"/") + b"/" + os.fsencode(name)
+    res = []
+    with open("/proc/self/mountinfo", "rb") as fh:
+        for line in fh:
+            a = line.rstrip(b"\n").split(b" ")
+            try:
+                src = a[a.index(b"-", 6) + 2]
+            except (ValueError, IndexError):
+                src = b""
+            at, src = (re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), x) for x in (a[4], src))
+            if at == top or at.startswith(top + b"/"):
+                res.append((src.decode("utf-8", "replace").replace("/dev/", "", 1), at.decode("utf-8", "replace"),
+                            at[len(top):].decode("utf-8", "replace")))
+    return res
+
+
+def guard_mounted(dfd, name, rel):
+    """Deleting a folder must never empty a drive that happens to be mounted in it. The page gets what's mounted (p: as a
+    path of ours), to offer Unmount when it's a drive that the Storage page could unmount as well."""
+    ms = mounted_in(dfd, name)
+    if ms:
+        what, at, _sub = ms[0]
+        raise Fail(409, 'Not deleted: %s is mounted at %s%s, and deleting the folder would delete the files on it too. '
+                        'Unmount it first, then delete the folder.' % (
+                            what or "a drive", at, "" if len(ms) == 1 else " (and %d more in this folder)" % (len(ms) - 1)),
+                   mounted=[{"at": a, "p": rel + s, "in": a[:len(a) - len(s)]} for _w, a, s in ms])
+
+
 def rm_tree(dfd, name, count):
-    """Delete name inside dfd; folders recursively. Never follows links."""
+    """Delete name inside dfd; folders recursively. Never follows links, never goes into a drive mounted there."""
     st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
     if not stat.S_ISDIR(st.st_mode):
         os.unlink(name, dir_fd=dfd)
         count[0] += 1
         return
+    if st.st_dev != os.fstat(dfd).st_dev and mounted_in(dfd, name):      # (plugged in and mounted while this runs)
+        raise OSError(errno.EBUSY, "a drive is mounted on %s" % name)
     sub = os.open(name, O_DIR, dir_fd=dfd)
     try:
         for de in list(os.scandir(sub)):
@@ -1744,7 +1798,7 @@ def _zip_time(t):
 
 def _space_ok(dst):
     if free_space(dst) < SPARE // 2:
-        raise Fail(507, "Stopped: the disk is nearly full (less than %s free). Nothing was saved." % _hsize(SPARE // 2))
+        raise Fail(507, "Stopped: the disk is nearly full (less than %s free). The item being copied is still where it was." % _hsize(SPARE // 2))
 
 
 def _zip_space_ok(dst):          # while compressing: something else is filling the disk, so stop and give the space back
@@ -2289,7 +2343,7 @@ def _copy_tree(j, sdfd, sname, ddfd, dname, top_dev, arc):
                     try:
                         b = os.read(src, 1 << 20)
                     except OSError as e:
-                        raise Fail(500, '"%s" could not be read (%s). Nothing was moved from it.' % (arc, os_msg(e)))
+                        raise Fail(500, '"%s" could not be read (%s). The item it belongs to wasn\'t %s.' % (arc, os_msg(e), "copied" if j.get("kind") == "copy" else "moved"))
                     if not b:
                         break
                     write_all(dst, b)
@@ -2314,6 +2368,12 @@ def _copy_tree(j, sdfd, sname, ddfd, dname, top_dev, arc):
         os.mkdir(dname, 0o700, dir_fd=ddfd)
         dsub = os.open(dname, O_DIR, dir_fd=ddfd)
         try:
+            if PART_RE.match(dname):                   # in use: gc_part_dir leaves it alone
+                import fcntl
+                try:
+                    fcntl.flock(dsub, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    pass
             whole = True
             for n in sorted(de.name for de in os.scandir(sub)):
                 whole = _copy_tree(j, sub, n, dsub, n, top_dev, arc + "/" + n) and whole
@@ -2336,6 +2396,11 @@ def _meta_from(dfd, name, cur):
         os.chmod(name, stat.S_IMODE(cur.st_mode), dir_fd=dfd)
     except OSError:
         pass
+
+
+def can_give(cur):
+    """Can a new file be given this one's owner and group (see _meta_from)?"""
+    return ADMIN or (cur.st_uid == os.geteuid() and (cur.st_gid == os.getegid() or cur.st_gid in os.getgroups()))
 
 
 def _replace_check(st, tst, keep):
@@ -2467,12 +2532,14 @@ def move_run(j):
         j["state"] = "done"
         log("copied:" if cp else "moved:", len(j["moved"]), "item(s) to", rel_str(j["destParts"]))
     except ZipStop:
+        part = "" if not j["kept"] else " Copied what could be of %s; the original%s still there." % (
+            ", ".join(j["kept"][:5]) + (" and more" if len(j["kept"]) > 5 else ""), " is" if len(j["kept"]) == 1 else "s are")
         if j.get("kind") == "copy":
-            end = ("cancelled", "Cancelled. %s" % ("Nothing was copied." if not j["moved"] else
-                   "%d item(s) had already been copied; the half-made copy was removed." % len(j["moved"])))
+            end = ("cancelled", "Cancelled. %s" % (("Nothing was copied." if not part else part[1:]) if not j["moved"] else
+                   "%d item(s) had already been copied; the half-made copy was removed.%s" % (len(j["moved"]), part)))
         else:
-            end = ("cancelled", "Cancelled. %s" % ("Nothing was moved." if not j["moved"] else
-                   "%d item(s) had already been moved; the rest are still where they were." % len(j["moved"])))
+            end = ("cancelled", "Cancelled. %s" % (("Nothing was moved." if not part else part[1:]) if not j["moved"] else
+                   "%d item(s) had already been moved; the rest are still where they were.%s" % (len(j["moved"]), part)))
     except Fail as e:
         end = ("error", e.msg + ("" if not j["moved"] else " (%d item(s) had already been %s.)" % (len(j["moved"]), "copied" if j.get("kind") == "copy" else "moved")))
     except Exception as e:  # noqa
@@ -7366,6 +7433,14 @@ class SdJob:
         self.report(fd, need_fs, extra)
         if s.get("compare", True):
             _sd_step("Comparing the backup with the card")
+            for x in (fd, src):                       # read both again, not what's still in memory from the copying
+                if x == fd:
+                    os.fsync(x)
+                os.posix_fadvise(x, 0, 0, os.POSIX_FADV_DONTNEED)
+            try:
+                fcntl.ioctl(src, 0x1261)              # BLKFLSBUF
+            except OSError:
+                pass
             others = [x for x in info["parts"] if x["partn"] != p["partn"] and x["end"] < p["start"]]
             tot = sum(x["size"] for x in others)
             base = 0
@@ -7618,9 +7693,9 @@ class SdJob:
         if s.get("autoexpand") and not ext:
             raise Fail(400, "The image's last partition isn't ext4.")
         self.space_note(_d)
+        self.write_sidecar(_d, s["img"][-1], None)    # an old checksum doesn't fit any more, also if this is stopped part-way
         end, need, _ch = self.shrink_fs(fd, info, p, s["extra"] * MIB, bool(s.get("autoexpand")))
         after = self.cut(fd, info, end)
-        self.write_sidecar(_d, s["img"][-1], None)    # an old checksum doesn't fit any more
         self.report(fd, need, s["extra"] * MIB)
         _sd_say("#S %d" % after)
         _sd_say("%s: %s, was %s" % (s["img"][-1], _hsize(after), _hsize(before)))
@@ -8005,6 +8080,7 @@ def sdimg_run(j):
         elif j["cancel"] or p.returncode in (143, -15):
             end = "cancelled"
             j["error"] = ("Stopped. The card is incomplete now: restore an image to it again before you use it." if j["op"] == "restore" and j["steps"] > 1
+                          else "Stopped. The image can still be used, but it may already have been changed." if j["op"] in ("shrink", "expand")
                           else "Stopped. Nothing was left behind.")
         elif not j.get("error"):
             j["error"] = "It stopped before it was finished: %s" % (buf[-1].strip()[:300] if buf else "exit code %s" % p.returncode)
@@ -8652,6 +8728,7 @@ exec(compile(NET_DUMP_PY, "<net-dump>", "exec"), _net_ns)
 _net_cache = {"t": 0, "v": None}
 _fw_cache = {"t": 0, "v": None}
 net_job = {}             # the one firewall / router fix running (root helper)
+NET_CT_RE = re.compile(r"^(docker|br-|veth|virbr|lxc|cni|flannel)")
 NET_VPN_RE = re.compile(r"^(wg|tun|tap|tailscale|zt|nebula|utun)")
 NET_KEEP_UNITS = re.compile(r"^(ssh|sshd|lighttpd|pi-(file)?manager.*|systemd-.*|dbus.*|NetworkManager|dhcpcd|wpa_supplicant.*|"
                             r"networking|ifup@.*|getty@.*|user@.*)\.service\Z")
@@ -8770,7 +8847,7 @@ def _net_ifaces(dump):
         if name == "lo" or lt == "loopback":
             continue
         kind = ("wifi" if name in wifi or name.startswith("wl") else "vpn" if NET_VPN_RE.match(name) else
-                "container" if re.match(r"^(docker|br-|veth|virbr|lxc|cni|flannel)", name) else
+                "container" if NET_CT_RE.match(name) else
                 "ethernet" if lt == "ether" or name.startswith(("eth", "en", "usb")) else "other")
         addrs = []
         for a in i.get("addr_info") or []:
@@ -8824,38 +8901,123 @@ def _net_ifaces(dump):
     return out, uniq, vpns, public
 
 
+UFW_APPS = "/etc/ufw/applications.d"
+_ufw_apps = {"sig": None, "v": {}}
+
+
+def _ufw_app_ports(name):
+    """The ports of one of ufw's application profiles ("Lighttpd Full" -> ["80,443/tcp"]), or None when it isn't known."""
+    try:
+        files = sorted(e.path for e in os.scandir(UFW_APPS) if e.is_file() and not e.name.startswith("."))
+        sig = tuple((f, os.stat(f).st_mtime_ns) for f in files)
+    except OSError:
+        files, sig = [], ()
+    if _ufw_apps["sig"] != sig:
+        v = {}
+        for f in files:
+            app = None
+            for ln in _sys(f).splitlines():
+                m = re.match(r"^\[(.+)\]\s*\Z", ln.strip())
+                if m:
+                    app = m.group(1).lower()
+                m = re.match(r"^ports\s*=\s*(.+)\Z", ln.strip(), re.I)
+                if m and app:
+                    v[app] = [x.strip() for x in m.group(1).split("|") if x.strip()]
+        _ufw_apps.update(sig=sig, v=v)
+    known = {"openssh": ["22/tcp"], "www": ["80/tcp"], "www full": ["80,443/tcp"], "www secure": ["443/tcp"]}
+    return _ufw_apps["v"].get(name.lower()) or known.get(name.lower())
+
+
+def _ufw_bare(tok):
+    """A rule's words without its comment (which can hold any word)."""
+    return tok[:tok.index("comment")] if "comment" in tok[2:] else tok
+
+
 def _ufw_rule_ports(tok):
-    """ufw allow/limit rule tokens -> set of (port, proto or None), or None when it covers every port."""
-    spec = None
-    i = 2
-    while i < len(tok):
-        if tok[i] in ("in", "out"):
-            i += 1
-            continue
-        if tok[i] in ("on", "comment", "proto", "from", "to", "port", "app"):
-            break
+    """ufw allow/limit rule tokens -> set of (from port, to port, proto or None), or None when it covers every port."""
+    tok = _ufw_bare(tok)
+    proto = tok[tok.index("proto") + 1] if "proto" in tok[:-1] else None
+    spec, i = None, 2
+    while i < len(tok) and tok[i] in ("in", "out", "log", "log-all"):
+        i += 1
+    if i < len(tok) and tok[i] not in ("on", "proto", "from", "to", "port", "app"):
         spec = tok[i]
-        break
-    if "port" in tok:
-        spec = tok[tok.index("port") + 1] if tok.index("port") + 1 < len(tok) else spec
-        if "proto" in tok and tok.index("proto") + 1 < len(tok):
-            spec = spec + "/" + tok[tok.index("proto") + 1]
+    for w in ("port", "app"):                       # "from any port 53" is the other side's port: only what comes after "to" is ours
+        at = tok.index("to") if "to" in tok else len(tok)
+        if w in tok[at:-1]:
+            spec = tok[tok.index(w, at) + 1]
     if spec is None:
         return None
-    apps = {"openssh": "22/tcp", "www": "80/tcp", "www full": "80,443/tcp", "www secure": "443/tcp", "lighttpd": "80/tcp"}
-    spec = apps.get(spec.lower(), spec)
-    m = re.match(r"^([\d,:]+)(?:/(tcp|udp))?\Z", spec)
-    if not m:
-        return {("?" + spec, None)}
     ports = set()
-    for part in m.group(1).split(","):
-        if ":" in part:
-            a, b = part.split(":", 1)
-            if a.isdigit() and b.isdigit() and int(b) - int(a) < 70000:
-                ports.add((int(a), int(b), m.group(2)))
-        elif part.isdigit():
-            ports.add((int(part), int(part), m.group(2)))
+    for one in (_ufw_app_ports(spec) or [spec]):
+        m = re.match(r"^([\d,:]+)(?:/(tcp|udp))?\Z", one)
+        if not m:
+            return {("?" + spec, None)}
+        for part in m.group(1).split(","):
+            if ":" in part:
+                a, b = part.split(":", 1)
+                if a.isdigit() and b.isdigit() and int(b) - int(a) < 70000:
+                    ports.add((int(a), int(b), m.group(2) or proto))
+            elif part.isdigit():
+                ports.add((int(part), int(part), m.group(2) or proto))
     return ports
+
+
+def _ufw_covers(ports, port, proto):
+    """Is this port in a rule's ports? A profile that isn't known could be about any port, so it counts."""
+    return ports is None or any(isinstance(p[0], str) or (p[0] <= port <= p[1] and p[2] in (None, proto)) for p in ports)
+
+
+def _ufw_in_rules(added, inner):
+    """The incoming rules in ufw's order: {rule, allow, src (None: any address), ports, inner: only from a VPN or this
+    Pi's containers, part: a block that leaves something out (one interface, one of the Pi's addresses)}."""
+    out = []
+    for line in added or []:
+        tok = _ufw_bare(_ufw_tok(line) or [])
+        if len(tok) < 3 or tok[1] not in ("allow", "limit", "deny", "reject") or "out" in tok:
+            continue
+        src = tok[tok.index("from") + 1] if "from" in tok[:-1] else "any"
+        dst = tok[tok.index("to") + 1] if "to" in tok[:-1] else "any"
+        dev = tok[tok.index("on") + 1] if "on" in tok[:-1] else ""
+        sport = "from" in tok and "port" in tok[tok.index("from"):tok.index("to") if "to" in tok else len(tok)]
+        out.append({"rule": line, "allow": tok[1] in ("allow", "limit"), "src": None if src == "any" else src, "ports": _ufw_rule_ports(tok),
+                    "inner": bool(dev and inner(dev)), "dev": dev, "part": bool(dev or sport or dst != "any")})
+    return out
+
+
+def _ufw_reach(rules, port, proto, incoming):
+    """Who the firewall lets in to one port, going through its rules like it does (the first match wins).
+    -> ("anyone", the rule), ("default", None) when the main setting lets everyone in, or ("some", [addresses, "VPN wg0"])."""
+    srcs = []
+    for r in rules:
+        if not _ufw_covers(r["ports"], port, proto):
+            continue
+        if not r["allow"]:
+            if r["src"] is None and not r["part"] and not any(isinstance(p[0], str) for p in r["ports"] or ()):
+                return "some", srcs                     # blocked for everyone from here on
+            continue                                    # a block for some: it only takes away
+        if r["src"] is not None:
+            srcs.append(r["src"])
+        elif r["inner"]:
+            if NET_VPN_RE.match(r["dev"]):
+                srcs.append("VPN " + r["dev"])
+        else:
+            return "anyone", r["rule"]
+    return ("some", srcs) if incoming in ("deny", "reject") else ("default", None)
+
+
+# Programs that bring visitors in from the internet over a connection the Pi made itself, so no firewall or port check sees
+# them. Known by the program's name (as /proc has it: 15 characters at most). There are others: the page says so.
+NET_TUNNELS = (("cloudflared", "Cloudflare Tunnel"), ("ngrok", "ngrok"), ("frpc", "frp"), ("pagekite", "PageKite"), ("playit", "playit.gg"),
+               ("rathole", "rathole"), ("zrok", "zrok"), ("localtonet", "Localtonet"), ("inlets", "inlets"), ("remoteit", "remote.it"),
+               ("connectd", "remote.it"), ("rpi-connectd", "Raspberry Pi Connect"), ("anydesk", "AnyDesk"), ("teamviewerd", "TeamViewer"),
+               ("rustdesk", "RustDesk"))
+NET_MESH = (("tailscaled", "Tailscale"), ("zerotier-one", "ZeroTier"))
+
+
+def _net_remote(owners, known):
+    names = {str(o[1]).lower() for o in owners.values()}
+    return sorted({label for exe, label in known if any(n == exe or n.startswith(exe + "-") or n.startswith(exe + ".") for n in names)})
 
 
 def net_plan(dump, fw, client_ip):
@@ -8904,26 +9066,27 @@ def net_plan(dump, fw, client_ip):
             ip = ip.ipv4_mapped
         return any(ip.version == n.version and ip in n for n in lan_nets)
 
-    # -- the firewall, as far as ufw goes. With IPV6=no in /etc/default/ufw it refuses IPv6 rules, so they're left out.
+    def private_src(a):
+        """Is a rule's address (or VPN) one of the private networks, or the Pi's own IPv6 network?"""
+        if a.startswith("VPN "):
+            return True
+        try:
+            x = ipaddress.ip_network(a, strict=False)
+        except ValueError:
+            return False
+        return any(x.version == q.version and x.subnet_of(q) for q in lan_nets)
+
+    # -- the firewall, as far as ufw goes. With IPV6=no in /etc/default/ufw it refuses IPv6 rules, so they're left out
+    # (and it blocks IPv6 altogether, apart from the Pi talking to itself).
     fwv = None
-    anywhere = []                                       # ufw rules that let anyone in
+    anywhere, outside, inrules = [], [], []             # ufw rules that let anyone in, and ones that let in certain public addresses
     if fw is not None:
-        allowed_from = set()
-        for line in fw.get("added") or []:
-            try:
-                tok = shlex.split(line)
-            except ValueError:
-                continue
-            if len(tok) < 3 or tok[0] != "ufw" or tok[1] not in ("allow", "limit") or "out" in tok:
-                continue
-            if "from" in tok:
-                k = tok.index("from")
-                if k + 1 < len(tok):
-                    allowed_from.add(tok[k + 1])
-                continue
-            if "on" in tok:
-                continue                                # an interface rule (a VPN, say), not "anyone"
-            anywhere.append({"rule": line, "ports": _ufw_rule_ports(tok)})
+        def inner(dev):                                 # a VPN, or something on the Pi itself: not "anyone"
+            return dev == "lo" or bool(NET_VPN_RE.match(dev) or NET_CT_RE.match(dev))
+        inrules = _ufw_in_rules(fw.get("added"), inner)
+        allowed_from = {r["src"] for r in inrules if r["allow"] and r["src"]}
+        anywhere = [r for r in inrules if r["allow"] and r["src"] is None and not r["inner"]]
+        outside = [r for r in inrules if r["allow"] and r["src"] and not private_src(r["src"])]
         allowed = []
         for n in allowed_from:
             try:
@@ -8939,22 +9102,17 @@ def net_plan(dump, fw, client_ip):
             return any(x.version == q.version and x.subnet_of(q) for q in allowed)
         need = [n for n in lans if ":" not in n or fw.get("ipv6", True)]     # the networks the Pi is actually on
         lan_only = bool(fw.get("active") and fw.get("incoming") in ("deny", "reject") and all(covered(n) for n in need))
-        fwv = dict(fw, lanOnly=lan_only, anywhere=[a["rule"] for a in anywhere])
+        fwv = dict(fw, lanOnly=lan_only, anywhere=[a["rule"] for a in anywhere], outside=[a["rule"] for a in outside])
+        need4 = [n for n in need if ":" not in n] or need
 
-    def rule_opens(port, proto):
-        hits = []
-        for a in anywhere:
-            ps = a["ports"]
-            if ps is None:
-                hits.append(a["rule"])
-                continue
-            for p in ps:
-                if isinstance(p[0], str):
-                    continue
-                if p[0] <= port <= p[1] and (p[2] in (None, proto)):
-                    hits.append(a["rule"])
-                    break
-        return hits
+        def whole_lan(srcs):                            # do these addresses take in all of the Pi's own network?
+            nets = []
+            for x in srcs:
+                try:
+                    nets.append(ipaddress.ip_network(x, strict=False))
+                except ValueError:
+                    pass
+            return all(any(q.version == n.version and n.subnet_of(q) for q in nets) for n in map(ipaddress.ip_network, need4))
 
     # -- listening sockets, one row per program and port
     listen, lports = {}, set()
@@ -8981,28 +9139,32 @@ def net_plan(dump, fw, client_ip):
         opens = max((net_where(a) for a in r["addrs"]), key=lambda w: rank[w])
         r["open"] = opens
         r["quiet"] = NET_QUIET_UDP.get(r["port"]) if r["proto"] == "udp" else None
-        r["rules"] = rule_opens(r["port"], r["proto"]) if fwv else []
         r["fwMode"], r["fwIps"] = _ufw_port_mode(_ufw_port_lines(fw.get("added"), r["port"], r["proto"]),
                                                  [n for n in NET_PRIV if ":" not in n or fw.get("ipv6", True)]) if fwv else ("default", [])
-        on = bool(fwv and fwv["active"])
+        r["rules"], r["from"], r["out"] = [], [], False
+        r["dock"] = (r["owner"] or {}).get("name") == "docker-proxy"     # a container's port: Docker's own rules let it past ufw
+        on = bool(fwv and fwv["active"]) and not r["dock"]
+        how, who = _ufw_reach(inrules, r["port"], r["proto"], fwv.get("incoming")) if on else ("default", None)
+        if how == "anyone":
+            r["rules"] = [who]
         if opens == "local":
             r["reach"], r["risk"] = "local", "ok"
-        elif on and r["fwMode"] == "local":
-            r["reach"], r["risk"] = "fw-local", "ok"
-        elif on and r["fwMode"] == "private":
-            r["reach"], r["risk"] = "lan-fw", "ok"
-        elif on and r["fwMode"] == "ips":
-            r["reach"], r["risk"] = "fw-ips", "ok"
-        elif fwv and fwv["lanOnly"] and not r["rules"]:
-            r["reach"], r["risk"] = "lan-fw", "ok"
-        elif fwv and fwv["active"] and fwv.get("incoming") in ("deny", "reject") and not r["rules"] and not fwv["lanOnly"]:
-            r["reach"], r["risk"] = "fw-rules", "info"
-        elif opens == "internet" or ((r["rules"] or opens == "any") and any(":" not in a for a in public)):
+        elif how == "some":                             # the firewall is on, and only lets these in
+            r["from"] = who
+            r["out"] = any(not private_src(x) for x in who)
+            if not who:                                 # (ufw always lets a few of these through: finding devices, getting an address)
+                r["reach"], r["risk"] = ("fw-rules", "info") if r["proto"] == "udp" and (r["port"] == 1900 or r["quiet"]) else ("fw-local", "ok")
+            elif not whole_lan(who):
+                r["reach"], r["risk"] = "fw-ips", "ok"
+            else:
+                r["reach"], r["risk"] = ("fw-out", "info") if r["out"] else ("lan-fw", "ok")
+        elif opens == "internet" or (opens == "any" and any(":" not in a for a in public)):
             r["reach"], r["risk"] = "internet", "bad"      # (a public IPv6 address alone: the router's IPv6 firewall may still stop it)
         elif r["rules"]:
             r["reach"], r["risk"] = "any", "warn"       # a firewall rule lets anyone in (with a public IPv6 address or a port forward, outsiders too)
         else:                                           # behind a home router, every address means your network:
             r["reach"], r["risk"] = "lan", "ok"         # that's what it's for (a public address is caught above)
+        r["six"] = r["reach"] in ("lan", "any") and r["v6"] and opens == "any" and any(":" in a for a in public)   # the router may let IPv6 in
         u = (r["owner"] or {}).get("unit") or ""
         r["fixes"] = []
         if fw is not None and r["open"] != "local" and u and not NET_KEEP_UNITS.match(u) and re.match(r"^[A-Za-z0-9@._:-]+\.service\Z", u):
@@ -9056,9 +9218,10 @@ def net_plan(dump, fw, client_ip):
             cmds.append(["ufw", "allow", "%d/tcp" % port, "comment", "Pi-Manager: in use from the internet when the firewall went on"])
         cmds += [["ufw", "default", "deny", "incoming"], ["ufw", "default", "allow", "outgoing"], ["ufw", "--force", "enable"]]
         fix("fw-lan", "Turn on the firewall: only private networks can reach the Pi",
-            "Blocks incoming from the internet%s and allows outgoing. Your own networks and VPNs%s still reach the Pi as now. "
+            "Blocks incoming connections from every address that isn't private%s and allows outgoing. Your own networks and VPNs%s still "
+            "reach the Pi as now. A tunnel or remote-access app on the Pi (like Cloudflare Tunnel) isn't stopped by this. "
             "%sExisting rules are kept."
-            % (" (IPv4 only: IPV6=no is set for ufw)" if not fwv.get("ipv6", True) else "",
+            % (", and all IPv6 (IPV6=no is set for ufw)," if not fwv.get("ipv6", True) else "",
                (" (%s)" % ", ".join(vpns)) if vpns else "",
                ("Port%s %s %s in use from the internet right now, so %s kept open. " % ("s" if len(kept) > 1 else "", ", ".join(map(str, kept)),
                                                                                         "are" if len(kept) > 1 else "is", "they're" if len(kept) > 1 else "it's"))
@@ -9075,7 +9238,7 @@ def net_plan(dump, fw, client_ip):
                 continue
             fid = "rule-del:" + hashlib.sha256(a["rule"].encode()).hexdigest()[:10]
             fix(fid, "Remove the rule \u201c%s\u201d" % a["rule"][4:],
-                "This ufw rule lets anyone reach %s, not just your network. Removing it leaves those ports open to your network "
+                "This ufw rule lets every address reach %s, not just your network. Removing it leaves those ports open to your network "
                 "only (while the firewall lets your network in)." % ("every port" if a["ports"] is None else "it"),
                 [["ufw", "delete"] + tok[1:]], danger=True)
     for r in rows:
@@ -9092,16 +9255,22 @@ def net_plan(dump, fw, client_ip):
 
     # -- what to look at, most serious first
     alerts = []
+    tunnels, mesh = _net_remote(owners, NET_TUNNELS), _net_remote(owners, NET_MESH)
     pub4 = [a for a in public if ":" not in a]
     pub6 = [a for a in public if ":" in a]
-    if pub4 and fwv and fwv["lanOnly"] and not anywhere:
-        alerts.append({"level": "info", "title": "The Pi has a public internet address (%s)" % ", ".join(pub4),
-                       "text": "It isn't behind a home router's NAT, but the firewall only lets your network in, so the internet can't "
-                               "reach its services.", "fix": None})
-    elif pub4:
-        alerts.append({"level": "bad", "title": "The Pi has a public internet address (%s)" % ", ".join(pub4),
-                       "text": "It isn't behind a home router's NAT, so anything listening on every address can be reached from the "
-                               "whole internet.", "fix": "fw-lan" if "fw-lan" in fixes else ("ufw-install" if "ufw-install" in fixes else None)})
+    if pub4:
+        open4 = [r for r in rows if r["reach"] == "internet" and not r["quiet"]]
+        if open4:
+            shown = ", ".join("%d/%s" % (r["port"], r["proto"]) for r in open4[:8]) + (" and %d more" % (len(open4) - 8) if len(open4) > 8 else "")
+            alerts.append({"level": "bad", "title": "The Pi has a public internet address (%s)" % ", ".join(pub4),
+                           "text": "It isn't behind a home router's NAT, so unless something in front of the Pi blocks it, the whole internet can "
+                                   "reach: %s." % shown, "fix": "fw-lan" if "fw-lan" in fixes else ("ufw-install" if "ufw-install" in fixes else None)})
+        else:
+            alerts.append({"level": "info", "title": "The Pi has a public internet address (%s)" % ", ".join(pub4),
+                           "text": "It isn't behind a home router's NAT. " + (
+                               "The firewall on the Pi is what keeps the internet out, so leave it on." if fwv and fwv["active"] else
+                               "Nothing on it answers there right now, but a program you start later would. A firewall on the Pi prevents that."),
+                           "fix": None if fwv and fwv["active"] else "fw-lan" if "fw-lan" in fixes else ("ufw-install" if "ufw-install" in fixes else None)})
     incoming = [c for c in conns if c["where"] == "internet" and c["dir"] == "in"]
     if incoming:
         alerts.append({"level": "warn", "title": "%d connection%s from the internet right now" % (len(incoming), "" if len(incoming) == 1 else "s"),
@@ -9109,24 +9278,38 @@ def net_plan(dump, fw, client_ip):
                                          for c in incoming[:4]) + ". If you forward this port to the Pi on your router on purpose, that's "
                                "expected. If not, check your router's port forwards and UPnP.", "fix": None})
     if fwv is not None and anywhere and fwv["active"]:
-        alerts.append({"level": "warn", "title": "%d firewall rule%s let anyone in" % (len(anywhere), "" if len(anywhere) == 1 else "s"),
+        alerts.append({"level": "warn", "title": "%d firewall rule%s anyone in" % (len(anywhere), " lets" if len(anywhere) == 1 else "s let"),
                        "text": "Rules: " + "; ".join(a["rule"][4:] for a in anywhere[:5]) + ". Ports in these rules are open to every "
                                "address, not just your network.", "fixes": [k for k in fixes if k.startswith("rule-del:")][:5]})
-    if pub6 and not (fwv and fwv["lanOnly"] and fwv.get("ipv6", True)):
+    if fwv is not None and outside and fwv["active"]:
+        alerts.append({"level": "info", "title": "%d firewall rule%s in addresses that aren't private" % (len(outside), " lets" if len(outside) == 1 else "s let"),
+                       "text": "Rules: " + "; ".join(a["rule"][4:] for a in outside[:5]) + ". Whoever has those addresses can reach these ports "
+                               "from the internet, if the router lets them through. Remove the ones you don't need under Rules.", "fix": None})
+    if pub6 and not (fwv and fwv["active"] and (fwv["lanOnly"] or not fwv.get("ipv6", True))):
         alerts.append({"level": "warn", "title": "The Pi has a public IPv6 address",
                        "text": "%s. IPv6 has no NAT: each device gets its own internet address, so whether outsiders can reach the Pi "
-                               "depends only on your router's IPv6 firewall. Many routers block incoming IPv6 by default, but not all. "
-                               "A firewall on the Pi that only lets your network in makes it safe either way."
+                               "depends on your router's IPv6 firewall. Many routers block incoming IPv6 by default, but not all. "
+                               "A firewall on the Pi that only lets private networks in blocks it either way."
                                % ", ".join(pub6[:3]), "fix": "fw-lan" if "fw-lan" in fixes else ("ufw-install" if "ufw-install" in fixes else None)})
     has6 = any(a["v"] == 6 and a["tag"] != "link" for i in ifaces for a in i["addrs"])
-    if fwv is not None and fwv["lanOnly"] and not fwv.get("ipv6", True) and has6:
-        alerts.append({"level": "warn", "title": "The firewall isn't covering IPv6",
-                       "text": "IPV6=no is set in /etc/default/ufw, so its rules only apply to IPv4. Set IPV6=yes there and turn the "
-                               "firewall off and on again.", "fix": None})
+    if fwv is not None and fwv["active"] and not fwv.get("ipv6", True) and has6:
+        alerts.append({"level": "info", "title": "The firewall blocks all IPv6",
+                       "text": "IPV6=no is set in /etc/default/ufw, so ufw drops everything over IPv6, from your own network too, and its rules "
+                               "only work for IPv4. To use IPv6, set IPV6=yes there and turn the firewall off and on again.", "fix": None})
+    if tunnels:
+        alerts.append({"level": "info", "title": "A program for access from outside is running: %s" % ", ".join(tunnels),
+                       "text": "It connects outwards, so the firewall doesn't limit who comes in through it, and those visitors look like the Pi "
+                               "itself. What they can reach depends on how you set it up. Don't point it at Pi-Manager: its rule for allowed "
+                               "networks wouldn't stop them either.", "fix": None})
+    if mesh:
+        alerts.append({"level": "info", "title": "%s is running" % " and ".join(mesh),
+                       "text": "The devices in that network can reach the Pi from anywhere, as if they were on your own network. Only add devices you "
+                               "trust to it." + (" Tailscale's Funnel, if you turned it on, also lets in people from the internet."
+                                                 if "Tailscale" in mesh else ""), "fix": None})
     if fwv is not None and fwv.get("docker") and fwv["active"]:
         alerts.append({"level": "info", "title": "Docker is installed",
-                       "text": "Ports that Docker containers publish (docker run -p) skip ufw's rules and are open to every address. "
-                               "Publish them on 127.0.0.1 or your LAN address (for example -p 192.168.1.10:8080:80) to keep them in.",
+                       "text": "Ports that Docker containers publish (docker run -p) skip ufw's rules, so the firewall doesn't limit them. "
+                               "To keep one on the Pi only, publish it on 127.0.0.1 (for example -p 127.0.0.1:8080:80).",
                        "fix": None})
     if fwv is not None and fwv.get("other"):
         alerts.append({"level": "info", "title": "Another firewall is set up too",
@@ -9136,7 +9319,7 @@ def net_plan(dump, fw, client_ip):
         a.setdefault("fixes", [a.pop("fix")] if a.get("fix") else [])
         a.pop("fix", None)
     return {"ifaces": ifaces, "lans": lans, "fwLans": fw_lans, "vpns": vpns, "public": public, "listen": rows, "conns": conns, "fw": fwv,
-            "fixes": fixes, "alerts": alerts, "full": bool(dump.get("root")), "upnpc": bool(tool("upnpc")),
+            "fixes": fixes, "alerts": alerts, "tunnels": tunnels, "full": bool(dump.get("root")), "upnpc": bool(tool("upnpc")),
             "netPriv": [n for n in NET_PRIV if ":" not in n or (fw or {}).get("ipv6", True)]}
 
 
@@ -9299,9 +9482,9 @@ def net_rule_plan(spec, fw, client_ip=""):
             raise Fail(400, "Port %s already follows the firewall's main setting." % what)
         texts = {"default": "Removes this port's own rules, so the firewall's main setting decides who can reach it.",
                  "local": "{!Blocks it for every other device.!} Programs on the Pi itself can still use it.",
-                 "private": "Every device on a private network (your LAN, other VLANs, VPNs) can reach it; nothing from the internet can.",
-                 "anyone": "Anyone who can get to the Pi can reach it. At home that's still only your network unless your router forwards the "
-                           "port or the Pi has a public IPv6 address.",
+                 "private": "Every device with a private address (your LAN, other VLANs, VPNs) can reach it. All other addresses are blocked.",
+                 "anyone": "Anyone who can get to the Pi can reach it. Behind a home router that's usually only your network, unless the router "
+                           "forwards the port or the Pi has a public address (IPv6 often is).",
                  "ips": "Only %s can reach it; {!every other device is blocked.!}" % ", ".join(srcs)}
         danger = who in ("local", "ips") and port in (22, 80, 443) or who == "anyone"
         if who in ("local", "ips") and port in (80, 443):
@@ -9540,8 +9723,10 @@ def upnp_list():
             code, out = r.returncode, r.stdout.decode("utf-8", "replace")
         except subprocess.TimeoutExpired:
             raise Fail(504, "The router didn't answer in time.")
-    res = {"found": not re.search(r"No IGD UPnP Device found|No valid UPnP Internet Gateway Device", out), "external": "",
-           "lan": "", "mappings": [], "router": ""}
+    none = re.search(r"No IGD UPnP Device found|No valid UPnP Internet Gateway Device", out, re.I)      # (upnpc writes it both ways)
+    if not none and not re.search(r"ExternalIPAddress = |^\s*i protocol ", out, re.M):       # neither a router nor "no router"
+        raise Fail(502, "The router check didn't work (%s), so this says nothing about your router." % (out.strip().splitlines() or ["no answer"])[-1][:150])
+    res = {"found": not none, "external": "", "lan": "", "mappings": [], "router": "", "cut": False}
     m = re.search(r"ExternalIPAddress = (\S+)", out)
     res["external"] = m.group(1) if m else ""
     m = re.search(r"Local LAN ip address : (\S+)", out)
@@ -9551,6 +9736,8 @@ def upnp_list():
     for m in re.finditer(r"^\s*\d+\s+(TCP|UDP)\s+(\d+)->([\d.]+):(\d+)\s+'([^']*)'\s+'([^']*)'\s*(\d*)", out, re.M):
         res["mappings"].append({"proto": m.group(1), "ext": int(m.group(2)), "ip": m.group(3), "port": int(m.group(4)),
                                 "desc": _unhtml(m.group(5))[:120], "remote": m.group(6), "lease": int(m.group(7) or 0)})
+    m = re.search(r"GetGenericPortMappingEntry\(\) returned (-?\d+)", out)      # 713 and 714: the end of the list. Anything else: refused or cut off
+    res["cut"] = bool(m and m.group(1) not in ("713", "714"))
     return res
 
 
@@ -13509,7 +13696,8 @@ class H(BaseHTTPRequestHandler):
         with lock:
             j = zips.get(jid) if re.match(r"^[0-9a-f]{16}\Z", jid) else None
         if not j:
-            raise Fail(404, "That zip is not known any more.")
+            raise Fail(404, "The Pi lost track of this job, most likely because Pi-Manager or the Pi restarted. "
+                            "Check the folder before you try again: what it was working on may be unfinished.")
         return j
 
     def api_zip_status(self):
@@ -13918,9 +14106,11 @@ class H(BaseHTTPRequestHandler):
         data, text = self._text_of(parts)
         with Entry(parts) as en:
             writable = os.access(en.name, os.W_OK, dir_fd=en.dfd)
+        locked = WHOLE and parts[0] in NO_WRITE           # (not even admin mode changes these, see guard_write)
         self._note = {"size": len(data)}
         return self._json(200, {"path": rel_str(parts), "content": text, "hash": hashlib.sha256(data).hexdigest(),
-                                "eol": "crlf" if b"\r\n" in data else "lf", "writable": writable})
+                                "eol": "crlf" if b"\r\n" in data else "lf", "writable": writable and not locked,
+                                "protected": "/" + parts[0] if locked else None})
 
     # -- writes
     def api_save(self, d):
@@ -13947,11 +14137,27 @@ class H(BaseHTTPRequestHandler):
                     break
                 cur += b
             if not hmac.compare_digest(hashlib.sha256(cur).hexdigest(), str(d.get("hash", ""))):
+                if cur == new:           # a save whose answer got lost, sent again: it's there already
+                    return self._json(200, {"ok": True, "hash": hashlib.sha256(new).hexdigest()})
                 raise Fail(409, "The file was changed by something else since you opened it. Your edit was NOT saved; copy it out, then reload.")
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            write_all(fd, new)           # same inode: owner, group and permissions stay as they were
-            os.fsync(fd)
+            if len(new) > len(cur) and free_space(fd) < len(new) + (1 << 20):
+                raise Fail(507, "Not saved: the disk is full. The file on the Pi is as it was.")
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                write_all(fd, new)           # same inode: owner, group and permissions stay as they were
+                os.fsync(fd)
+            except OSError as e:             # put back what was there: it fitted a moment ago
+                try:
+                    os.ftruncate(fd, 0)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    write_all(fd, cur)
+                    os.fsync(fd)
+                except OSError as x:
+                    log("save: couldn't put the old text back:", repr(x))
+                    raise Fail(500, "Not saved (%s), and the file on the Pi may now be cut short. Keep this page open, copy your text "
+                                    "somewhere safe, free up space and save again." % os_msg(e))
+                raise Fail(507 if e.errno in (errno.ENOSPC, errno.EDQUOT) else 500, "Not saved (%s). The file on the Pi is as it was." % os_msg(e))
         finally:
             os.close(fd)
         self._note = {"size": len(new), "was": len(cur)}
@@ -14026,6 +14232,7 @@ class H(BaseHTTPRequestHandler):
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(en.name, dir_fd=en.dfd)
             elif d.get("recursive"):
+                guard_mounted(en.dfd, en.name, rel_str(parts))
                 count = [0]
                 try:
                     rm_tree(en.dfd, en.name, count)
@@ -14038,6 +14245,8 @@ class H(BaseHTTPRequestHandler):
                 except OSError as e:
                     if e.errno == errno.ENOTEMPTY:
                         raise Fail(409, "The folder is not empty.")
+                    if e.errno == errno.EBUSY:
+                        guard_mounted(en.dfd, en.name, rel_str(parts))
                     raise
         self._track(e="rm", p=rel_str(parts))
         return self._json(200, {"ok": True})
@@ -14098,6 +14307,7 @@ class H(BaseHTTPRequestHandler):
             size = -1
         overwrite = bool(d.get("overwrite")) and getattr(REQ, "jail", None) is None      # a guest never replaces a file
         keep = d.get("keep") is not False             # replacing a file keeps its owner, group and permissions
+        lm = d.get("lm") if isinstance(d.get("lm"), int) else None        # the file's own date: tells it from another one of the same size
         guard_write(parts + [name])
         if size < 0:
             raise Fail(400, "Bad file size.")
@@ -14106,10 +14316,10 @@ class H(BaseHTTPRequestHandler):
             raise Fail(413, '"%s" is larger than the %d MB limit.' % (name, CFG["max_upload_mb"]))
         fd = open_dir(parts)
         try:
-            check_target(fd, name, overwrite)
+            old = check_target(fd, name, overwrite)
             with lock:
                 for k, u in list(uploads.items()):       # resume the same file into the same folder
-                    if u["dir"] == parts and u["name"] == name and u["size"] == size and u.get("who", "") == getattr(REQ, "who", ""):
+                    if u["dir"] == parts and u["name"] == name and u["size"] == size and u.get("lm") == lm and u.get("who", "") == getattr(REQ, "who", ""):
                         try:
                             have = part_size(fd, part_name(name, k))
                         except Fail:
@@ -14118,13 +14328,16 @@ class H(BaseHTTPRequestHandler):
                         u.update(ts=time.time(), overwrite=overwrite, keep=keep)
                         return self._json(200, {"id": k, "received": have, "chunk": CHUNK, "resumed": True})
             if free_space(fd) < size + self._spare():
-                raise Fail(507, 'Not enough free space for "%s".' % name)
+                raise Fail(507, 'Not enough free space for "%s" (%s is always kept free).' % (name, _hsize(self._spare())))
+            if old is not None and keep and not can_give(old) and free_space(fd) + old.st_size < 2 * size + self._spare():
+                raise Fail(507, 'Not enough free space to replace "%s": it belongs to %s, and keeping that takes room for a second copy. '
+                                'Free up %s, or unlock admin mode.' % (name, user_name(old.st_uid), _hsize(2 * size + self._spare() - free_space(fd) - old.st_size)))
             uid = secrets.token_hex(8)
             f = os.open(part_name(name, uid), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             os.close(f)
             inherit_owner(fd, part_name(name, uid))
             with lock:
-                uploads[uid] = {"dir": parts, "name": name, "size": size, "overwrite": overwrite, "keep": keep, "ts": time.time(), "who": getattr(REQ, "who", "")}
+                uploads[uid] = {"dir": parts, "name": name, "size": size, "overwrite": overwrite, "keep": keep, "lm": lm, "ts": time.time(), "who": getattr(REQ, "who", "")}
         finally:
             os.close(fd)
         return self._json(200, {"id": uid, "received": 0, "chunk": CHUNK, "resumed": False})
@@ -14219,6 +14432,18 @@ class H(BaseHTTPRequestHandler):
                     os.fsync(f)
                 finally:
                     os.close(f)
+                os.rename(pname, u["name"], src_dir_fd=fd, dst_dir_fd=fd)
+            elif st is not None and free_space(fd) + st.st_size < u["size"] + self._spare():
+                # Not enough room for a second copy. The old file must never be emptied for one that then doesn't fit, so
+                # the new one takes its place with the old one's owner, group and permissions.
+                if not can_give(st):
+                    raise Fail(507, 'Not enough free space to replace "%s". The file that was there is unchanged.' % u["name"], received=have)
+                f = os.open(pname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    os.fsync(f)
+                finally:
+                    os.close(f)
+                _meta_from(fd, pname, st)
                 os.rename(pname, u["name"], src_dir_fd=fd, dst_dir_fd=fd)
             elif st is not None:
                 # Replace the contents in place so the existing owner, group and permissions stay.

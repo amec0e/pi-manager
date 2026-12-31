@@ -4,6 +4,62 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.29.1 (what it says now matches what it does, and fixes for saving and replacing files)
+
+**Files: fixes that could lose data**
+
+- Saving a text file when the drive was full could leave the file cut short. Free space is now checked first, and the old
+  text is put back if writing still fails.
+- Replacing a file by upload with no room for both copies could leave neither whole. The new file now takes the old one's
+  place in one step with its owner and permissions, or the upload is refused and the old file stays as it was.
+- An upload that was cut off could be continued with another file of the same name and size, mixing the two. The file's
+  date is now compared too.
+- Deleting a folder that has a drive or network share mounted in it also deleted the files on that drive. It's now refused,
+  before anything is deleted, with a message that names what's mounted and where. For a drive that Pi-Manager can unmount,
+  the message has an **Unmount** button. You're asked again before the folder is deleted, with a warning if there are files
+  in it that the drive was covering up.
+- Half-made folder copies left by a restart are cleared away after a day.
+
+
+**Wording**
+
+- "None from the internet", "Locked down" and "Only your network can reach the Pi" promised more than Pi-Manager can know.
+  The firewall goes by address, so it can't stop visitors who come in through a tunnel or remote-access app, or through a
+  router or proxy that hides where they're from. The pages now say what the firewall does ("Private networks only"), and
+  what can't be seen from the Pi, such as ports you forwarded by hand on the router.
+- Activity, Settings, SSH, Storage and setup had a few of the same: for example, the Activity log is a help to look back,
+  not proof, since someone who may use the Terminal can change its file.
+- Every other page, question, result, error and explanation was checked against the code too, and so were setup and the
+  uninstaller. Where they said more than is true, they now say what really happens: what a stopped or failed copy, move,
+  backup or Apply leaves behind, what an update also installs, what guests can and can't do, and that deleting or formatting
+  isn't a secure wipe.
+- A long explanation behind an **(i)** no longer runs off a small screen: it scrolls.
+- The uninstaller says what stays (your files, firewall, SSH settings, packages) before it asks to continue.
+
+**Versions and SD Imager**
+
+- **Up to date** only shows when that was really checked. With package lists that are missing or more than a week old, it
+  says so instead.
+- **Verify** after a backup compares with what's really on the card and in the image, not with copies still in memory.
+- Shrinking an image removes its old checksum file first, so a stopped run can't leave one that doesn't match.
+
+**Setup**
+
+- The disk tools and 7-Zip that setup installs are now remembered, so the uninstaller lists them as well.
+
+**Network and Dashboard: wrong answers fixed**
+
+- A port opened by a rule for one network interface, by one of ufw's application profiles (like "Lighttpd Full"), or by a
+  rule for addresses that aren't private could still show as reachable from your network only. Each port now goes through
+  the firewall's rules in order, the way the firewall does it.
+- Ports of Docker containers showed as limited by the firewall. Docker's own rules go round it, and they now say so.
+- "Nothing public" could show while the router was sending a port to the Pi with UPnP. That is now a warning, on the
+  Dashboard too. A router check that failed no longer counts as "no ports open".
+- With IPv6 turned off in ufw, a warning said that IPv6 wasn't covered. It's the other way round: ufw then blocks all IPv6.
+- Rules no longer count while the firewall is off, and a public address is only a red warning when a port really is open to it.
+- New: a note when a well-known tunnel or remote-access program is running (Cloudflare Tunnel, ngrok, Raspberry Pi Connect,
+  Tailscale and others), because the firewall doesn't limit what comes in through it.
+
 ## 2.29.0 (SSH keys made on the Pi, passwords for SSH on or off, clearer open ports)
 
 **SSH**

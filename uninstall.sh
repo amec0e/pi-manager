@@ -5,7 +5,8 @@
 #  Removes the services, the lighttpd confs, /var/www/html/pi-manager (the app, its settings and
 #  password hashes) and the sessions in /var/lib/pi-manager. What versions before 2.21 left under
 #  the old "filemanager" names goes too.
-#  Your files in the managed folder are KEPT unless you explicitly choose otherwise.
+#  Your files are KEPT. Only a folder that setup itself made for them is offered for deletion (you're asked twice).
+#  Packages, firewall rules and SSH settings stay too, unless you say otherwise when it asks.
 # =============================================================================
 set -Euo pipefail
 
@@ -63,12 +64,19 @@ echo "  - lighttpd confs     $CONF_FILE and $GUARD_FILE"
 echo "  - sessions and log   $STATE_DIR"
 echo "  - setup backups      /var/backups/pi-manager"
 echo "  - Ventoy (if added)  /usr/local/lib/pi-manager"
-echo "  - ISOImager         /usr/local/sbin/isoimager (only if it is the unchanged copy Pi-Manager installed)"
+echo "  - ISOImager          /usr/local/sbin/isoimager (only if it is the unchanged copy Pi-Manager installed)"
 echo "  - update downloads   /var/cache/pi-manager-update"
 echo "  - helper commands    $BIN_DIR/pi-manager-{uninstall,passwd}"
 echo "  - network tweak      /etc/sysctl.d/60-pi-manager-net.conf (if present)"
 echo "  (and the same things under the old pi-filemanager names, if an older version left any)"
-echo "Your files are not touched, and neither are SSH settings changed on the SSH page: you'll be asked about those."
+echo "What stays:"
+echo "  - your files (if setup made a folder just for Pi-Manager, you're asked about that one)"
+echo "  - SSH settings changed on the SSH page (you're asked about those), SSH keys, and backups of the SSH settings"
+echo "  - the firewall (ufw) and its rules, as they are now"
+echo "  - packages that setup or the Versions card installed (those from setup are listed at the end)"
+if [ -f "$ETC_DIR/tls-ca.key" ] || [ -f "$PREV_APP_DIR/conf/tls-ca.key" ]; then
+    echo "  - this Pi's certificate on the phones and PCs where you installed it: remove it there yourself"
+fi
 yesno "Continue?" N || { echo "Nothing changed."; exit 0; }
 
 say "Removing the lighttpd conf"

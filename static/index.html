@@ -132,7 +132,7 @@ Hard disks are asked about once a minute whether they sleep, in a way that doesn
           <ul class="checks" id="throttle"></ul>
         </article>
         <article class="card">
-          <h2>Network</h2>
+          <h2>Network<span class="tip">Open ports says who can reach the programs that listen on the Pi, with the firewall taken into account. The firewall goes by address, so it can't stop visitors who come in through a tunnel or remote-access app on the Pi, or through a router or proxy that hides where they're from. Without a firewall your router decides what gets in, and ports you forwarded by hand on it can't be seen from here. More under Network.</span></h2>
           <dl class="kv" id="netKv"></dl>
           <div id="netList" class="netlist"></div>
         </article>
@@ -160,10 +160,10 @@ Hard disks are asked about once a minute whether they sleep, in a way that doesn
         <div class="card files alog">
           <div class="files-head">
             <div class="proc-title">
-              <h2 id="alogHead">Activity<span class="tip">Everything done on this site: files made, changed, opened, uploaded, downloaded, moved or deleted, drives, network, services, installs, SSH and settings, every sign-in and wrong password, and every command typed in the Terminal here with its time, folder and result. Each kind of entry shows its own details. The same wrong password from one device is one entry with a count.
+              <h2 id="alogHead">Activity<span class="tip">Everything done on this site: files made, changed, opened, uploaded, downloaded, moved or deleted, drives, network, services, installs, SSH and settings, every sign-in and wrong password, and every command typed in the Terminal here (in bash, the usual shell) with its time, folder and result. Each kind of entry shows its own details. The same wrong password from one device is one entry with a count.
 What you type inside a program isn't recorded (sudo's password, an editor, an SSH session to another machine). A password or key that is part of a command shows as dots when Pi-Manager can recognise it, which works for the usual programs but can't work for every one: type a space in front of a command to keep all of it out. Then only its time and result are noted.
 Users who may not unlock admin mode see only what they did themselves.
-It's kept on the Pi, so it stays after restarts and updates (the newest 10,000 entries, or 4 MB). Only admin mode can clear it. An entry from outside your local networks is marked, and turns red if it worked: that shouldn't be possible.</span></h2>
+It's kept on the Pi, so it stays after restarts and updates (the newest 10,000 entries, or 4 MB). On this page, only admin mode can clear it. Someone who may use the Terminal can change its file, so it's a help to look back, not proof. An entry from an address that isn't private is marked, and turns red if it worked. Visitors who come in through a tunnel, or a router that hides their address, look local and aren't marked.</span></h2>
               <span class="muted" id="alogSum"></span>
             </div>
             <div class="files-actions">
@@ -342,19 +342,19 @@ Every change is checked by the SSH server itself before it counts. If the server
 
     <section id="net" hidden>
       <div class="sec-head">
-        <div><h2 id="netTitle">Network<span class="tip">Shows who can reach the Pi, and how. It updates every 5 seconds. The Pi can't test itself from the internet, so it looks for the usual ways a Pi ends up reachable from outside: programs listening on every address, no firewall, a public IPv6 address, and ports opened on your router. Changes need admin unlock, and each one shows its command before it runs.</span></h2><p class="muted" id="netSum">Loading…</p></div>
+        <div><h2 id="netTitle">Network<span class="tip">Shows who can reach the Pi, and how. It updates every 5 seconds. The Pi can't test itself from the internet, so it looks for the usual ways a Pi ends up reachable from outside: programs listening on every address, no firewall, a public address, ports programs opened on your router, and a few well-known tunnel apps. It can't see ports you forwarded by hand on the router, or every kind of tunnel, so nothing found here doesn't prove that nothing gets in. Changes need admin unlock, and each one shows its command before it runs.</span></h2><p class="muted" id="netSum">Loading…</p></div>
         <button type="button" class="btn small ghost" id="netRefresh">Refresh</button>
       </div>
       <nav class="net-tabs" id="netTabs" aria-label="Network"><a href="#net" id="netTabFw">Firewall</a><a href="#net/connections" id="netTabConn">Connections</a><a href="#net/ports" id="netTabPorts">Open Ports</a><a href="#net/rules" id="netTabRules">Rules</a></nav>
       <div id="netFwView" hidden>
-        <p class="net-intro muted">The basic setup keeps the Pi local only: incoming is blocked (apart from your own networks) and outgoing is allowed, like any good firewall.</p>
+        <p class="net-intro muted">The basic setup lets in private networks only (your own network and VPNs) and allows everything outgoing.</p>
         <div id="netAlerts" class="net-alerts"></div>
         <div class="card net-card" id="netFwCard">
           <div class="net-card-head"><h3>Firewall (ufw)</h3></div>
           <div id="netFw"></div>
         </div>
         <div class="card net-card" id="netUpnpCard">
-          <div class="net-card-head"><h3>Router (UPnP)<span class="tip">Programs on your network can ask the router to open a port to the Pi from the internet (UPnP), without asking you. Check my router lists those ports, and you can close the ones that point at the Pi.</span></h3><button type="button" class="btn small" id="netUpnpBtn">Check my router</button></div>
+          <div class="net-card-head"><h3>Router (UPnP)<span class="tip">Programs on your network can ask the router to open a port to the Pi from the internet (UPnP), without asking you. Check my router lists those ports, and you can close the ones that point at the Pi. Ports you forwarded by hand may only show in the router's own settings.</span></h3><button type="button" class="btn small" id="netUpnpBtn">Check my router</button></div>
           <div id="netUpnp"></div>
         </div>
         <div id="netRulesWrap" hidden>
@@ -446,7 +446,7 @@ Every change is checked by the SSH server itself before it counts. If the server
 
     <section id="storage" hidden>
       <div class="sec-head">
-        <div><h2>Storage<span class="tip">The drive the Pi starts from, and drives the system is using, are listed but can never be unmounted, partitioned or written to. Mounting and unmounting need admin unlock.</span></h2><p class="muted" id="stSum">Loading…</p></div>
+        <div><h2>Storage<span class="tip">The drive the Pi starts from, and drives the system is using, are listed, but the drive pages never unmount, partition or overwrite them. Mounting and unmounting need admin unlock.</span></h2><p class="muted" id="stSum">Loading…</p></div>
         <button type="button" class="btn small ghost" id="stRefresh">Refresh</button>
       </div>
       <div id="stDisks" class="disks"></div>
@@ -455,7 +455,7 @@ Every change is checked by the SSH server itself before it counts. If the server
     <!-- partition manager -->
     <section id="parts" hidden>
       <div class="sec-head">
-        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from open with an extra unlock, and the partitions the running system uses always stay locked.</span></h2></div>
+        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from are shown read-only. Deleting or formatting isn't a secure wipe: recovery software may still find old files, so don't rely on it before you give a drive away.</span></h2></div>
         <button type="button" class="btn small ghost" id="ptRefresh">Refresh</button>
       </div>
       <div class="card pm-card">
@@ -491,7 +491,7 @@ Every change is checked by the SSH server itself before it counts. If the server
           <div id="sdBkDisks" class="iw-disks"></div>
         </div>
         <div class="card iw-step">
-          <h3><span class="stepn">2</span>Where to save it<span class="tip">You need about the card’s used space plus 1 GB free, on an ext4 or NTFS drive. FAT and exFAT drives don’t work for this.</span></h3>
+          <h3><span class="stepn">2</span>Where to save it<span class="tip">On an ext4 or NTFS drive you need about the card’s used space plus 1 GB free. On an exFAT or FAT32 drive you need room for the whole card, and FAT32 can’t hold a file over 4 GB.</span></h3>
           <div class="iw-file"><input id="sdBkDir" placeholder="/home/pi" autocomplete="off" spellcheck="false" aria-label="Folder"><button type="button" class="btn" id="sdBkBrowse">Browse…</button></div>
           <label class="field"><span>File name</span><input id="sdBkName" autocomplete="off" spellcheck="false" placeholder="pi-backup.img"></label>
         </div>
@@ -518,7 +518,7 @@ Every change is checked by the SSH server itself before it counts. If the server
             </div>
             <div class="tip" data-at="sdBkCompL">Makes the backup file smaller. zstd is the fastest, gzip opens almost anywhere, and xz is the smallest but slowest. It takes longer, and the drive needs room for both files while it works.</div>
           </div>
-          <label class="check top"><input type="checkbox" id="sdBkCompare" checked> <span><b>Verify after backing up</b><span class="tip">Compares every file in the image with the card afterwards, so you know the backup is a true copy. It's the strongest check, and it reads the card a second time.</span></span></label>
+          <label class="check top"><input type="checkbox" id="sdBkCompare" checked> <span><b>Verify after backing up</b><span class="tip">Compares every file in the image with the card afterwards, so you know the backup is a true copy. It's the strongest check, and it reads the card a second time. A card that wasn't shut down cleanly can't be compared this way, because its image is repaired; it tells you when that happens.</span></span></label>
           <label class="check"><input type="checkbox" id="sdBkAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image with another tool, like Raspberry Pi Imager: the Pi expands its main partition to use the whole card the first time it starts. Restoring here grows it anyway.</span></span></label>
           <label class="check"><input type="checkbox" id="sdBkOver"> <span>Replace a backup with the same name<span class="tip">Overwrites an existing image that has the same file name. If this is off, the backup stops instead of overwriting it.</span></span></label>
           <button type="button" class="btn primary" id="sdBkGo" disabled>Back up</button>
@@ -535,14 +535,14 @@ Every change is checked by the SSH server itself before it counts. If the server
         </div>
         <div class="card iw-step iw-go">
           <h3><span class="stepn">3</span>Restore</h3>
-          <label class="check"><input type="checkbox" id="sdRsExpand" checked> <span>Grow the Pi’s system to fill the card<span class="tip">After restoring, the Pi’s main partition is expanded to use the whole card, so none of the space is wasted.</span></span></label>
-          <label class="check top"><input type="checkbox" id="sdRsVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the card back afterwards and compares it with the image, so you know the card is a true copy.</span></span></label>
+          <label class="check"><input type="checkbox" id="sdRsExpand" checked> <span>Grow the Pi’s system to fill the card<span class="tip">After restoring, the Pi’s main partition is expanded to use the whole card, so none of the space is wasted. This works for ext4, which Raspberry Pi OS uses.</span></span></label>
+          <label class="check top"><input type="checkbox" id="sdRsVerify" checked> <span><b>Verify after writing</b><span class="tip">Reads the card back after writing and compares it with the image, so you know it was written correctly. Growing the system comes after this check. If the image has a .sha256 file next to it, that is checked first.</span></span></label>
           <button type="button" class="btn primary danger-btn" id="sdRsGo" disabled>Erase and restore</button>
         </div>
       </div>
       <div class="iw-grid" id="sdShrink" hidden>
         <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image<span class="tip">A full-size .img, for example made with dd or Win32DiskImager. It’s shrunk in place, so the file itself gets smaller.</span></h3>
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">A full-size .img, for example made with dd or Win32DiskImager. It’s shrunk in place, so the file itself gets smaller. If there’s a .sha256 file next to it, that is removed, because it no longer fits.</span></h3>
           <div class="iw-file"><input id="sdShImg" placeholder="/home/pi/old-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdShBrowse">Browse…</button></div>
         </div>
         <div class="card iw-step iw-go">
@@ -565,7 +565,7 @@ Every change is checked by the SSH server itself before it counts. If the server
       </div>
       <div class="iw-grid" id="sdExpand" hidden>
         <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image<span class="tip">An uncompressed .img of a Raspberry Pi system. It’s changed in place.</span></h3>
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">An uncompressed .img of a Raspberry Pi system. It’s changed in place. If there’s a .sha256 file next to it, that is removed, because it no longer fits.</span></h3>
           <div class="iw-file"><input id="sdExImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdExBrowse">Browse…</button></div>
         </div>
         <div class="card iw-step iw-go">
@@ -575,11 +575,11 @@ Every change is checked by the SSH server itself before it counts. If the server
       </div>
       <div class="iw-grid" id="sdVerify" hidden>
         <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image<span class="tip">Checks the image’s checksum, its filesystems and its boot settings.</span></h3>
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">Checks an .img’s filesystems and boot settings, and its checksum if there’s a .sha256 file next to it. For .img.gz, .img.xz and .img.zst it checks the checksum and that the file unpacks without errors, not the filesystems inside.</span></h3>
           <div class="iw-file"><input id="sdVfImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdVfBrowse">Browse…</button></div>
         </div>
         <div class="card iw-step">
-          <h3><span class="stepn">2</span>Compare with a card (optional)<span class="tip">Compares byte for byte, so it only matches a card this image was just restored to, without growing it. A shrunk backup never matches the card it came from; backups are already compared file by file when they’re made.</span></h3>
+          <h3><span class="stepn">2</span>Compare with a card (optional)<span class="tip">Compares byte for byte, so it only matches a card this image was just restored to, without growing it. A shrunk backup never matches the card it came from; backups are compared file by file when they’re made, if Verify after backing up is ticked.</span></h3>
           <div id="sdVfDisks" class="iw-disks"></div>
         </div>
         <div class="card iw-step iw-go">
@@ -604,7 +604,7 @@ Every change is checked by the SSH server itself before it counts. If the server
       </div>
       <nav class="net-tabs" id="isoTabs" aria-label="ISOImager"><a href="#isoimager/write" id="isoTabWrite">Write</a><a href="#isoimager/verify" id="isoTabVerify">Verify</a><a href="#isoimager/create" id="isoTabCreate">Create</a><a href="#isoimager/backup" id="isoTabBackup">Back up</a></nav>
       <div class="card sd-inst" id="isoInst" hidden>
-        <div><span id="isoInstTitle"><b>ISOImager isn’t installed yet.</b></span> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks it first.</span><small class="sd-inst-note muted" id="isoInstNote" hidden></small></div>
+        <div><span id="isoInstTitle"><b>ISOImager isn’t installed yet.</b></span> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks the files against GitHub's checksums first.</span><small class="sd-inst-note muted" id="isoInstNote" hidden></small></div>
         <button type="button" class="btn primary" id="isoInstBtn">Install ISOImager</button>
       </div>
       <div class="iw-grid" id="isoWrite" hidden>
@@ -712,7 +712,7 @@ Every change is checked by the SSH server itself before it counts. If the server
       </div>
       <div class="iw-grid" id="iwVt">
         <div class="card iw-step">
-          <h3><span class="stepn">1</span>Ventoy on this Pi<span class="tip">Ventoy turns a USB stick into a boot stick for many ISO files: set it up once, then just copy .iso files onto it (Storage → mount, then Files). For an exact copy of one image, like a Pi system card, use Write image.</span></h3>
+          <h3><span class="stepn">1</span>Ventoy on this Pi<span class="tip">Ventoy turns a USB stick into a boot stick for many ISO files: set it up once, then just copy .iso files onto it (Storage → mount, then Files). To write one image, like a Pi system card, use SD Imager instead.</span></h3>
           <div id="vtState" class="iw-info vt-state">Checking…</div>
           <button type="button" class="btn" id="vtGet" hidden>Download Ventoy</button>
           <div id="vtDl" class="iw-job" hidden><div class="bar"><span id="vtDlBar"></span></div><div id="vtDlTxt" class="muted iw-stats"></div></div>
@@ -740,7 +740,7 @@ Every change is checked by the SSH server itself before it counts. If the server
                 </div>
                 <div class="tip" id="vtStyleHint" data-at="vtStyleL"></div>
               </div>
-              <label class="check"><input type="checkbox" id="vtSecure" checked> <span>Secure Boot support<span class="tip">Lets the stick start on PCs that have Secure Boot turned on.</span></span></label>
+              <label class="check"><input type="checkbox" id="vtSecure" checked> <span>Secure Boot support<span class="tip">Lets the stick start on PCs that have Secure Boot turned on. The first time, each PC asks you to enroll Ventoy’s key.</span></span></label>
               <div class="vt-row">
                 <label class="field"><span>Name of the ISO partition</span><input id="vtLabel" value="Ventoy" maxlength="15" autocomplete="off" spellcheck="false"></label>
                 <label class="field"><span>Keep free at the end (MiB)</span><input id="vtReserve" type="number" min="0" step="1" value="0" inputmode="numeric"></label>

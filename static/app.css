@@ -1076,6 +1076,7 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .tip-src.tip-show{display:block!important}
 .tip-pop{position:fixed;z-index:86;width:max-content;max-width:min(22rem,calc(100vw - 1rem));padding:.75rem .9rem;background:var(--surface);color:var(--fg);
   border:1px solid var(--line2);border-radius:12px;box-shadow:var(--shadow);font-size:.86rem;line-height:1.45;animation:tipfade .12s ease-out}
+.tip-pop.tall{overflow-y:auto;overscroll-behavior:contain}
 .tip-pop b{display:block;margin-bottom:.3rem;font-size:.9rem}
 .tip-pop p{margin:0;color:var(--muted)}.tip-pop p+p{margin-top:.45rem}
 @media (max-width:700px){.tip-pop{max-width:calc(100vw - 1rem);font-size:.92rem}}

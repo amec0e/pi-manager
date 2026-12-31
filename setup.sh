@@ -31,9 +31,9 @@
 #       Upgrading from a version that used the old "filemanager" names moves everything over
 #       (settings and passwords kept), and the old /filemanager/ address forwards to /pi-manager/.
 #    7. tests the lighttpd config, restarts lighttpd and checks the login page answers.
-#       If anything fails, the lighttpd change is rolled back automatically.
+#       If anything fails up to here, what setup changed is put back (packages it installed stay).
 #
-#  Undo at any time:  sudo pi-manager-uninstall
+#  Remove it again:   sudo pi-manager-uninstall   (it lists what goes and says what stays)
 #  Non-interactive:   PFM_PASSWORD='...' sudo -E bash setup.sh  (no terminal + no password = one is generated)
 # =============================================================================
 set -Eeuo pipefail
@@ -260,11 +260,12 @@ Run it from the unzipped pi-manager folder, with sudo:
 stops before changing anything and asks you to run setup without it. While it runs:
   * missing packages it needs, and the optional disk tools, 7-Zip and Ventoy, are installed,
     the same as pressing Enter at those questions
-  * it never removes anything (the old 'pifiles' account, PHP in lighttpd) and never changes sudo
+  * it never removes the old 'pifiles' account, never turns PHP off in lighttpd and never changes sudo.
+    What older versions of Pi-Manager left behind and nothing uses any more is removed, as in any upgrade
 It can run in Pi-Manager's own Terminal tab inside tmux: the tab closes when Pi-Manager
 restarts, but tmux and setup keep going. Reopen the Terminal and run "tmux attach" to see the end.
 
-Undo everything: sudo pi-manager-uninstall
+Remove Pi-Manager: sudo pi-manager-uninstall
 USAGE
 }
 case "${1:-}" in
@@ -359,9 +360,11 @@ trap 'echo; die "Cancelled."' INT
 have lighttpd || die "lighttpd is not installed. This package adds to an existing lighttpd setup."
 have lighty-enable-mod || die "lighty-enable-mod not found (expected on Debian / Raspberry Pi OS)."
 [ -f "$LIGHTTPD_CONF" ] || die "$LIGHTTPD_CONF not found."
+PY_NEW=""
 if ! have python3; then
     yesno "python3 is not installed. Install it with apt now?" Y || die "python3 is needed."
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+    PY_NEW=" python3"
 fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' || die "python3 is too old (3.7+ needed)."
 
@@ -791,7 +794,7 @@ if [ "$KEEP_CONFIG" = 1 ]; then
     fi
 else
     echo
-    say "Which Pi user should Pi-Manager run as? (it can do what this user can do, never more)"
+    say "Which Pi user should Pi-Manager run as? (it can do what this user can do, and more only with admin unlock)"
     while true; do
         RUN_USER="$(ask "  User" "${PFM_RUN_USER:-$OWNER_USER}")"
         RUN_UID="$(id -u "$RUN_USER" 2>/dev/null || echo x)"
@@ -805,7 +808,7 @@ else
     say "What should it show?"
     echo "    1) The whole filesystem, opening in your home folder ($USER_HOME)."
     echo "       You can only change what $RUN_USER may change (plus admin unlock, below)."
-    echo "    2) Only one folder (it can't see anything outside it)."
+    echo "    2) Only one folder: Files shows nothing outside it. (The Terminal can still read what $RUN_USER may read.)"
     DEF_SHOW=1; [ "${PFM_WHOLE:-1}" = 0 ] && DEF_SHOW=2
     while true; do
         c_="$(ask "  Choose 1 or 2" "$DEF_SHOW")"
@@ -831,17 +834,19 @@ else
     echo
     say "Admin unlock: lets you change root-owned files from the browser."
     echo "    You type a password again to unlock it (it can be your login password), and it locks after 10 minutes."
-    echo "    The root part runs as a separate small service that only Pi-Manager can talk to."
+    echo "    The root part runs as a separate small service. It only answers $RUN_USER and root, and does nothing without the password."
     if yesno "  Turn on admin unlock?" "$( [ "${PFM_ADMIN:-1}" = 0 ] && echo N || echo Y )"; then ADMIN=1; else ADMIN=0; fi
 
     ask_where
     echo
-    say "Which networks may connect? (everything else gets 403 Forbidden)"
+    say "Which networks may connect? (any other address gets 403 Forbidden)"
     DETECTED="$(ip -o -4 route show proto kernel scope link 2>/dev/null \
         | awk '$3 !~ /^(docker|br-|veth|virbr|lxc|tailscale|zt)/ {print $1}' \
         | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)' | sort -u | paste -sd' ' - || true)"
     [ -n "$DETECTED" ] || DETECTED="192.168.0.0/16"
     echo "    Detected local network(s): $DETECTED   (127.0.0.1 is always allowed)"
+    echo "    A tunnel or proxy that runs on this Pi (Cloudflare Tunnel, ngrok...) counts as 127.0.0.1, so its visitors"
+    echo "    would get as far as the sign-in page. Don't point one at Pi-Manager."
     while true; do
         ALLOWED_NETS="$(ask "  Allowed networks, space separated" "${PFM_ALLOWED_NETS:-$DETECTED}")"
         bad=0
@@ -874,7 +879,15 @@ if [ "$MODE" = port ] && [ "$USE_HTTPS" = 1 ]; then
         NEED_PKGS+=(lighttpd-mod-openssl)
     fi
 fi
-INSTALLED_PKGS="${PFM_INSTALLED_PKGS:-}"
+INSTALLED_PKGS="${PFM_INSTALLED_PKGS:-}$PY_NEW"
+note_installed() {   # packages that weren't there before and are now: the uninstaller lists them
+    local p_
+    for p_ in "$@"; do
+        if dpkg -s "$p_" 2>/dev/null | grep '^Status: install ok installed' >/dev/null; then
+            case " $INSTALLED_PKGS " in *" $p_ "*) ;; *) INSTALLED_PKGS="$INSTALLED_PKGS $p_" ;; esac
+        fi
+    done
+}
 if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
     echo "    Needed: ${NEED_PKGS[*]}"
     yesno "  Install them with apt now?" Y || die "Cannot continue without: ${NEED_PKGS[*]}"
@@ -893,25 +906,27 @@ for pair in parted:parted mkfs.vfat:dosfstools mkfs.exfat:exfatprogs mkfs.ntfs:n
 done
 if [ "${#DISK_PKGS[@]}" -gt 0 ]; then
     echo "    The Partition Manager, Ventoy and SD Imager use these standard disk tools, which aren't installed: ${DISK_PKGS[*]}"
-    if yesno "  Install them with apt now? (No = those tabs still work, minus the missing file systems)" Y; then
+    if yesno "  Install them with apt now? (No = what needs them won't work until you add them from the Versions card)" Y; then
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DISK_PKGS[@]}" || warn "Couldn't install all of: ${DISK_PKGS[*]}"
+        note_installed "${DISK_PKGS[@]}"
     fi
 else
     ok "disk tools are installed (parted, mkfs for ext4 / FAT32 / exFAT / NTFS)"
 fi
 
-# 7-Zip, for making and extracting .7z files in the Files tab (optional: .zip and .tar.gz need nothing extra)
+# 7-Zip, for making and extracting .7z files in the Files tab and archives with a password (optional: plain .zip and .tar.gz need nothing extra)
 if have 7zz || have 7z || have 7za; then
-    ok "7-Zip is installed (.7z files can be made and extracted)"
+    ok "7-Zip is installed (for .7z files and archives with a password)"
 else
     P7=""
     for p_ in 7zip p7zip-full; do apt-cache show "$p_" >/dev/null 2>&1 && { P7="$p_"; break; }; done
     if [ -n "$P7" ]; then
-        echo "    7-Zip isn't installed. Without it, .zip and .tar.gz still work, but .7z files can't be made or extracted."
+        echo "    7-Zip isn't installed. Without it, .zip and .tar.gz still work, but not .7z files or archives with a password."
         if yesno "  Install it ($P7) with apt now?" Y; then
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$P7" || warn "Couldn't install $P7"
+            note_installed "$P7"
         fi
     fi
 fi
@@ -1927,7 +1942,7 @@ fi
 # ----------------------------------------------------------------------------- done
 FINISHED=1
 echo
-echo "${c_g}${c_b}Done.${c_0} Open one of these from a device on your WLAN:"
+echo "${c_g}${c_b}Done.${c_0} Open one of these from a device on a network you allowed:"
 for ip in $(hostname -I 2>/dev/null || true); do
     [[ "$ip" =~ ^[0-9.]+$ ]] && echo "    $SCHEME://$ip$PORT_SUFFIX/$URL_DIR/"
 done
@@ -1947,4 +1962,4 @@ else echo "    Shows:             $DATA_DIR (as $SVC_USER)"; fi
 echo "    Change password:   sudo pi-manager-passwd"
 [ "$ADMIN" = 1 ] && echo "    Admin password:    sudo pi-manager-passwd --admin"
 echo "    Service status:    sudo systemctl status pi-manager"
-echo "    Undo everything:   sudo pi-manager-uninstall"
+echo "    Remove Pi-Manager: sudo pi-manager-uninstall   (says what goes and what stays)"

@@ -67,9 +67,15 @@
     p.setAttribute('aria-label', b.tipTitle || 'More information');
     p.hidden = false; tipOpen = b; b.setAttribute('aria-expanded', 'true');
     // always right under the (i) that was pressed (above it only when there's no room below), with a small arrow to it
+    p.style.maxHeight = ''; p.classList.remove('tall');
     var r = b.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight, cx = r.left + r.width / 2;
     var left = Math.max(8, Math.min(cx - 28, innerWidth - w - 8));
     var up = r.bottom + 10 + h > innerHeight - 8 && r.top - 10 - h > 8;
+    var room = up ? r.top - 18 : innerHeight - r.bottom - 18;       // a long one on a small screen fits nowhere: the side with more room, and it scrolls
+    if (h > room) {
+      up = r.top > innerHeight - r.bottom; room = Math.max(120, up ? r.top - 18 : innerHeight - r.bottom - 18);
+      p.style.maxHeight = room + 'px'; p.classList.add('tall'); h = Math.min(h, p.offsetHeight);
+    }
     p.classList.toggle('up', up);
     p.style.left = Math.round(left) + 'px'; p.style.top = Math.round(up ? r.top - 10 - h : r.bottom + 10) + 'px';
     p.style.setProperty('--ax', Math.round(cx - left) + 'px');
@@ -404,7 +410,7 @@
             text: (what || 'This') + (each ? ' needs the admin password each time, also while admin mode is on, because it decides who can get in over SSH.'
               : ' needs the admin password. It\u2019s used for this one change only: admin mode locks again as soon as it\u2019s done.') }
         : { title: 'Unlock admin mode', type: 'password', admin: true, label: 'Admin password', ok: 'Unlock for 10 minutes', err: err,
-            text: 'For 10 minutes, everything you do here runs as root: you can change any file (including system files), end any process and restart services. Lock it again as soon as you are done.' });
+            text: 'For 10 minutes, everything you do here runs as root: you can change almost any file (including system files), end almost any process and restart services. A mistake can stop the Pi from working. Lock it again as soon as you are done.' });
       if (pw === null) return;
       if (!pw) { err = 'Type the admin password.'; continue; }
       var d = await api('admin/unlock', each ? { password: pw, once: true, ask: true } : { password: pw, once: once });
@@ -423,12 +429,13 @@
   }
   // the one-change unlock: lock again once nothing is running and no dialog is open for a moment
   function dialogOpen() { return ['modal', 'dop', 'pick', 'perm', 'who', 'mv', 'cmp'].some(function (id) { return !$(id).hidden; }); }
-  function onceLock() {
+  function onceLock() {           // (resolves once it's locked)
     ONCE.on = false; S.admin = 0; S.adminSys = false; paintAdmin();
     // once: only a one-change unlock ends (the Pi may already have ended it, and given back admin mode that was on before)
-    api('admin/lock', { once: true }).then(function (d) {
+    return api('admin/lock', { once: true }).then(function (d) {
       if (d && d.admin) { S.admin = d.admin; S.adminAt = Date.now(); paintAdmin(); }
       if (S.view === 'files') list(S.path);
+      return d;
     });
   }
   setInterval(function () {
@@ -549,7 +556,7 @@
       kv.appendChild(el('dt', { text: k })); kv.appendChild(el('dd', { cls: cls || '' }, [].concat(v)));
     }
     var device = [['Host name', e.host || (out ? 'Not looked up (an outside address)' : 'Not known on your network')], ['IP address', e.ip || '\u2014'],
-      ['Where from', out ? 'Outside your local network' : 'Local network'], ['Device type', alogKind(e)], ['Browser', alogBrowser(e.dev)]];
+      ['Where from', out ? 'Outside: not a private address' : 'A private address, or the Pi itself'], ['Device type', alogKind(e)], ['Browser', alogBrowser(e.dev)]];
     if (e.title) line('What', e.title);
     if (cmd) {
       line('Command', e.hidden ? 'Not recorded: it was typed with a space in front, or the shell\u2019s history is off' : el('pre', { cls: 'alog-cmd', text: e.cmd || e.what }));
@@ -578,7 +585,7 @@
       notes.addEventListener('click', function () { verChanges(u.what, u.name, notes, u.version); });
       line('Changes', notes);
     }
-    if (breach) kv.insertBefore(el('div', { cls: 'alog-warn', text: 'This came from outside your local network, and it worked. Pi-Manager only lets your local networks in, so something let it through: check your router\u2019s port forwarding and UPnP, the firewall and lighttpd\u2019s settings, and change both passwords.' }), kv.firstChild);
+    if (breach) kv.insertBefore(el('div', { cls: 'alog-warn', text: 'This came from an address that isn\u2019t private, and it worked. If that was you, on a network you allowed in setup, it\u2019s fine. If not, something let it through: check your router\u2019s port forwarding and UPnP, the firewall and lighttpd\u2019s settings, and change both passwords.' }), kv.firstChild);
     var row = el('details', { cls: 'alog-row' + (e.ok ? '' : ' bad') + (breach ? ' breach' : '') }, [sum, kv]);
     if (AL.open[key]) row.open = true;
     row.addEventListener('toggle', function () { if (row.open) AL.open[key] = 1; else delete AL.open[key]; });
@@ -716,8 +723,8 @@
 
   // ---------------------------------------------------------------- network: what can reach the Pi, and locking it down
   var NT = { data: null, dashAt: 0, err: '', prev: null, timer: null, upnp: null, upnpBusy: false, upnpAt: 0, upnpAuto: false, busy: false, open: {} };
-  var REACH = { local: ['good', 'Only this Pi'], 'lan-fw': ['good', 'Your network (firewall)'], lan: ['idle', 'Your network'],
-    'fw-rules': ['idle', 'Firewall rules decide'], 'fw-local': ['good', 'Only this Pi (firewall)'], 'fw-ips': ['good', 'Only certain addresses (firewall)'], any: ['warning', 'Every network the Pi is on'], internet: ['critical', 'The internet'] };
+  var REACH = { local: ['good', 'Only this Pi'], 'lan-fw': ['good', 'Private networks (firewall)'], lan: ['idle', 'Your network'],
+    'fw-rules': ['idle', 'Firewall rules decide'], 'fw-local': ['good', 'Only this Pi (firewall)'], 'fw-ips': ['good', 'Only certain addresses (firewall)'], 'fw-out': ['idle', 'Private networks and certain addresses (firewall)'], any: ['warning', 'Every network the Pi is on'], internet: ['critical', 'The internet'] };
   var NKIND = { wifi: 'Wi-Fi', ethernet: 'Ethernet', vpn: 'VPN', container: 'Containers', other: 'Network' };
   var NTAG = { lan: 'Network', public6: 'Public IPv6', internet: 'Public', link: 'Link-local', cgnat: 'Shared (CGNAT)', local: 'This Pi' };
   function netSub(v) {           // Network's tabs: Firewall (first, #net), Connections (ov), Open Ports, Rules
@@ -778,19 +785,28 @@
     return el('div', { cls: 'nalert ' + level }, [el('h4', {}, [el('i'), title]), text ? el('p', { text: text }) : null,
       fx.length ? el('div', { cls: 'nfixes' }, fx.map(function (f) { return netFixBox(f, true); })) : null]);
   }
+  function netForwards() {        // what the last router check found open to this Pi
+    var u = NT.upnp; return u && !u.error && u.found ? u.mappings.filter(function (m) { return u.mine.indexOf(m.ip) >= 0; }) : [];
+  }
   function netRender() {
     var d = NT.data; if (!d) return;
-    var bad = d.alerts.filter(function (a) { return a.level === 'bad' || a.level === 'warn'; }).length;
+    var fwd = netForwards(), only = d.fw && d.fw.active && d.fw.lanOnly;
+    var bad = d.alerts.filter(function (a) { return a.level === 'bad' || a.level === 'warn'; }).length + (fwd.length ? 1 : 0);
     $('netSum').textContent = (bad ? bad + (bad === 1 ? ' thing' : ' things') + ' to look at' :
-      d.fw && d.fw.lanOnly ? 'Only your network can reach the Pi' : 'Nothing open beyond your network') +
+      only ? 'The firewall is on' : 'Nothing public found') +
       ' \u00b7 ' + d.listen.length + ' open ports \u00b7 ' + d.conns.filter(function (c) { return c.where !== 'local'; }).length + ' connections';
-    // what to look at
+    // what to look at. The green boxes say only what was checked, and what can't be seen from the Pi.
     var al = $('netAlerts'); al.textContent = '';
+    if (fwd.length) al.appendChild(netAlert('warn', 'Your router sends ' + (fwd.length === 1 ? 'a port' : fwd.length + ' ports') + ' from the internet to this Pi',
+      'Router port ' + fwd.slice(0, 6).map(function (m) { return m.ext + '/' + m.proto.toLowerCase(); }).join(', ') + ', opened with UPnP. ' +
+      (only ? 'The firewall still blocks visitors whose address isn\u2019t private or in your rules. ' : '') + 'Close what you don\u2019t need under Router (UPnP) below.'));
     d.alerts.forEach(function (a) { al.appendChild(netAlert(a.level, a.title, a.text, a.fixes)); });
-    if (!bad && d.fw && d.fw.lanOnly) al.insertBefore(netAlert('good', 'Locked down', 'The firewall is on and only lets private networks in. ' +
-      'Nothing on the Pi can be reached from the internet unless you add a rule for it.'), al.firstChild);
-    else if (!bad) al.insertBefore(netAlert('good', 'Nothing public', 'What\u2019s open on the Pi is open to your network, which is what it\u2019s for. ' +
-      'No public address, no connections from the internet' + (NT.upnpBusy ? ' (checking your router for UPnP ports below\u2026)' : NT.upnp && !NT.upnp.error ? '' : ' (to be sure, check your router for UPnP ports under Router (UPnP) below)') + '.'), al.firstChild);
+    if (!bad && only) al.insertBefore(netAlert('good', d.fw.outside.length ? 'The firewall lets in private networks and the addresses in your rules' : 'The firewall only lets in private networks',
+      'That\u2019s your own network, VPNs and any other private address' + (d.fw.docker ? ' (Docker\u2019s ports aren\u2019t covered, see below)' : '') + '. It goes by address, so it can\u2019t stop visitors ' +
+      'who come in through a tunnel or remote-access app on the Pi, or through a router or proxy that hides where they\u2019re from: those look local.'), al.firstChild);
+    else if (!bad) al.insertBefore(netAlert('good', 'Nothing public found', 'The Pi has no public address, and nobody is connected from one right now. ' +
+      'Your router decides what gets in from the internet. Ports you forwarded by hand on it can\u2019t be seen from here, so check its own settings too' +
+      (NT.upnpBusy ? ' (checking it for UPnP ports now\u2026)' : NT.upnp && !NT.upnp.error ? '' : ', and use Router (UPnP) below') + '.'), al.firstChild);
     netFwRender(); netListenRender(); netConnRender(); netIfRender(); netUpnpRender();
   }
   function netFwRender() {
@@ -802,8 +818,8 @@
       return;
     }
     if (!fw.ufw) line(['idle', 'Not installed'], '');
-    else if (fw.active && fw.lanOnly) line(['good', 'On'], 'Only your network can reach the Pi' + (fw.anywhere.length ? ', apart from the rules below that let anyone in.' : '.'));
-    else if (fw.active) line(['warning', 'On, not limited to your network'], 'Incoming: ' + (fw.incoming || '?') + '. Your own rules decide what gets in.');
+    else if (fw.active && fw.lanOnly) line(['good', 'On'], fw.anywhere.length ? 'Lets in private networks, and anyone where the rules below say so.' : fw.outside.length ? 'Lets in private networks and the other addresses in your rules.' : 'Lets in private networks only.');
+    else if (fw.active) line(['warning', 'On, with your own rules'], 'Incoming: ' + (fw.incoming || '?') + '. Open Ports shows who each port lets in.');
     else line(['idle', 'Off'], 'ufw is installed but switched off.');
     if (fw.error) box.appendChild(el('p', { cls: 'muted', text: 'ufw said: ' + fw.error }));
     box.appendChild(el('p', { cls: 'muted', text: 'Your network: ' + (d.lans.join(', ') || 'none found') + (d.vpns.length ? ' \u00b7 VPN: ' + d.vpns.join(', ') : '') }));
@@ -826,7 +842,7 @@
   // Who can reach one port: a button on the row opens a card (like Compress) with every choice explained and
   // the whole address list in a box you can read and edit, however long it is.
   var NWHO_HINT = { default: 'Follows Defaults at the top of this page.', local: 'Only programs on the Pi itself. Every other device is blocked.',
-    anyone: 'Any device that can reach the Pi, including the internet if your router forwards this port.', ips: 'Only the addresses and networks you list. Every other device is blocked.' };
+    anyone: 'Any device that can reach the Pi. That includes the internet if your router forwards this port or the Pi has a public address (IPv6 often is).', ips: 'Only the addresses and networks you list. Every other device is blocked.' };
   function netPrivList() { return ((NT.data || {}).netPriv || ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10']); }
   function netWhoText(who, ips, main) {
     return who === 'default' ? 'Main setting (' + main + ')' : who === 'ips' ? 'Only ' + (ips.length === 1 ? ips[0] : ips.length + ' addresses or networks') : NWHO[who];
@@ -904,7 +920,7 @@
     if (!on) { NT.pend = {}; netPendPaint(); return; }
     if (NT.drag) return;                                                            // never redraw under a rule being dragged
     if (!force && (menuFrom || !$('modal').hidden || !$('who').hidden)) return;     // don't redraw under a menu or a question
-    var main = fw.active ? (fw.lanOnly ? 'private networks' : 'your rules') : 'firewall off, anyone on your network';
+    var main = fw.active ? (fw.lanOnly ? 'private networks' : 'your rules') : 'firewall off, anyone who can reach the Pi';
     $('netRulesOff').hidden = !!fw.active; $('netRuleOff').hidden = !!fw.active;
     // who can reach what's running
     var tb = $('netPorts'); tb.textContent = '';
@@ -1166,7 +1182,9 @@
       shown++;
       var fam = r.v4 && r.v6 ? 'IPv4 + IPv6' : r.v6 ? 'IPv6' : 'IPv4';
       var note = r.rules.length ? 'Opened to anyone by: ' + r.rules.map(function (x) { return x.slice(4); }).join('; ') :
-        r.reach === 'fw-ips' ? 'Only ' + (r.fwIps || []).join(', ') : r.quiet ? r.quiet : r.open === 'lan' ? 'on ' + r.addrs.join(', ') : '';
+        r.reach === 'fw-ips' ? 'Only ' + r.from.join(', ') + (r.out ? ' (not all of these are private)' : '') : r.reach === 'fw-out' ? 'Your rules also let in ' + r.from.filter(function (x) { return netPrivList().indexOf(x) < 0; }).join(', ') :
+        r.dock ? 'A Docker container: the firewall doesn\u2019t limit it' : r.quiet ? r.quiet : r.open === 'lan' ? 'on ' + r.addrs.join(', ') : '';
+      if (r.six) note += (note ? '. ' : '') + 'The internet too, if your router lets IPv6 in';
       var acts = el('td', { cls: 'actions' });
       var fx = r.fixes.map(function (id) { return d.fixes[id]; }).filter(Boolean);
       if (fx.length) {
@@ -1250,10 +1268,11 @@
     }
     if (!u) return;
     if (u.error) { box.appendChild(el('p', { cls: 'muted', text: u.error })); return; }
-    if (!u.found) { box.appendChild(netAlert('good', 'No router answered', 'UPnP looks switched off on your router, which is the safer setting: programs can\u2019t open ports on it.')); return; }
+    if (!u.found) { box.appendChild(netAlert('info', 'No router answered', 'UPnP is probably switched off on your router, which is the safer setting: programs can\u2019t open ports on it. Ports forwarded by hand don\u2019t show here, only in the router\u2019s own settings.')); return; }
     var mine = u.mappings.filter(function (m) { return u.mine.indexOf(m.ip) >= 0; });
     box.appendChild(el('p', { cls: 'muted', text: 'Your router' + (u.external ? ' (internet address ' + u.external + ')' : '') + ' has ' + u.mappings.length +
-      ' port' + (u.mappings.length === 1 ? '' : 's') + ' opened with UPnP, ' + (mine.length ? mine.length + ' to this Pi.' : 'none to this Pi.') }));
+      ' port' + (u.mappings.length === 1 ? '' : 's') + ' opened with UPnP, ' + (mine.length ? mine.length + ' to this Pi.' : 'none to this Pi.') + (u.cut ? ' It didn\u2019t give the whole list, so there may be more.' : '') +
+      ' Ports forwarded by hand may only show in the router\u2019s own settings.' }));
     if (!u.mappings.length) return;
     var ul = el('ul', { cls: 'nmap' });
     u.mappings.forEach(function (m) {
@@ -1555,7 +1574,7 @@
   }
   async function stEject(k) {
     if (!(await ask({ title: 'Safely remove ' + k.model + '?', input: false, ok: 'Remove',
-      text: 'Every partition on ' + k.name + ' is unmounted and the drive is switched off, so you can unplug it.' }))) return;
+      text: 'Every partition on ' + k.name + ' is unmounted, and the drive is switched off if it can be, so you can unplug it.' }))) return;
     if (!(await needAdmin())) return;
     await driveDo('storage/eject', { dev: k.name, fp: k.fp }, function (d) { return k.model + (d.poweredOff ? ' is switched off. You can unplug it now.' : ' is unmounted. You can unplug it now.'); });
   }
@@ -1866,7 +1885,8 @@
     DV.sel = { disk: k.name };
     await driveLoad(); driveRender();
     if (d.status === 200) { flash('ok', 'Done: ' + d.done + (d.done === 1 ? ' change' : ' changes') + ' applied to ' + k.name + '.'); return true; }
-    if (d.status !== 401) errorFlash({ error: d.error + (d.done ? ' The ' + d.done + ' before it were done; the rest were not run, and the list was cleared.' : ' Nothing was changed; the list is kept.') });
+    if (d.status !== 401) errorFlash({ error: d.error + (d.done ? (d.done === 1 ? ' The one before it was done' : ' The ' + d.done + ' before it were done') + '; the rest were not run, and the list was cleared.' : d.status >= 400 && d.status < 500 ? ' Nothing was changed; the list is kept.' : '') +
+      (d.status >= 400 && d.status < 500 ? '' : ' The change that failed may be partly done, so look at the drive before you try again.') });
     return false;
   }
   UNSAVED.push({ name: 'partition', count: pmCount, save: function () { var k = diskByName(Object.keys(DV.qs)[0]); return k ? pmApply(k) : true; },
@@ -1986,11 +2006,11 @@
   var SD = { op: 'backup', info: null, job: null, timer: null, picks: {} };
   var SD_TABS = ['backup', 'restore', 'shrink', 'expand', 'verify'];
   var SD_PAGES = {                                 // one page, five tabs
-    backup: ['Back up a card', 'Copies a Pi card or USB drive (in a USB reader or port) to an image file. Only the space in use is copied, and the image is made as small as GParted would make it, plus the free space you choose. Then it\u2019s checked and compared with the card. The backup only reads the drive and never changes it.'],
-    restore: ['Restore a card', 'Writes an image (made here or anywhere else) to a card or USB drive, reads it back to check it, and expands the Pi\u2019s main partition to fill the drive.'],
+    backup: ['Back up a card', 'Copies a Pi card or USB drive (in a USB reader or port) to an image file. Only the space in use is copied, and the image is made as small as GParted would make it, plus the free space you choose. (A card that isn\u2019t ext4, or wasn\u2019t shut down cleanly, is copied in full.) With Verify on, it\u2019s then compared with the card. The backup only reads the drive and never changes it.'],
+    restore: ['Restore a card', 'Writes an image (made here or anywhere else) to a card or USB drive. With the boxes ticked, it reads it back to check it and expands the Pi\u2019s main partition to fill the drive.'],
     shrink: ['Shrink an image', 'Makes a full-size .img (from dd, Win32DiskImager\u2026) small, in place: the image\u2019s main partition is shrunk to the smallest size resize2fs allows, like in GParted, plus the free space you choose.'],
     expand: ['Add auto-expand to an image', 'Makes the Pi grow its main partition to fill the card the first time it starts from this image, and changes nothing else in it.'],
-    verify: ['Verify an image', 'Checks an image\u2019s checksum, filesystems and boot settings, and can compare it byte for byte with a card or USB drive. Nothing is written.'] };
+    verify: ['Verify an image', 'Checks an image\u2019s filesystems and boot settings, and its checksum if it has one, and can compare it byte for byte with a card or USB drive. Nothing is written.'] };
   function sdSub(op) {
     SD.op = op;
     SD_TABS.forEach(function (x) { $('sd' + x[0].toUpperCase() + x.slice(1)).hidden = x !== op; });
@@ -2143,7 +2163,7 @@
     k = diskByName(k.name); if (!k || k.protect) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
-      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + ', with ' + sdExtraText(sdExtra('sdbkextra')) + ' in it. The card is set read-only while it\u2019s read, and its partitions are unmounted first. This can take a while on a slow card reader.' }))) return;
+      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + ', with ' + sdExtraText(sdExtra('sdbkextra')) + ' in it. The card is only read, never written, and its partitions are unmounted first. This can take a while on a slow card reader.' }))) return;
     sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: sdExtra('sdbkextra'), compress: sdVal('sdbkcomp') || '',
       compare: $('sdBkCompare').checked, autoexpand: $('sdBkAuto').checked, overwrite: $('sdBkOver').checked });
   });
@@ -2232,7 +2252,7 @@
   async function sdCancelJob(id) {
     var j = SD.job && SD.job.id === id ? SD.job : null;
     if (!(await ask({ title: 'Stop SD Imager?', input: false, danger: true, ok: 'Stop',
-      text: j && j.op === 'restore' ? W('The card will be left half-written and won\u2019t start until you restore it again or format it.') : j && j.op === 'shrink' ? 'If it has started moving data, it finishes that first, so the image stays usable.' : 'An unfinished image is deleted. A card that was only read isn\u2019t changed.' }))) return;
+      text: j && j.op === 'restore' ? W('The card will be left half-written and won\u2019t start until you restore it again or format it.') : j && j.op === 'shrink' ? 'If it has started moving data, it finishes that first, so the image stays usable.' : j && j.op === 'expand' ? 'The image stays usable.' : j && j.op === 'verify' ? 'Nothing has been changed: it only reads.' : 'An unfinished image is deleted. A card that was only read isn\u2019t changed.' }))) return;
     await api('image/cancel', { id: id });
   }
 
@@ -2891,7 +2911,7 @@
     $('termHint').textContent = !t ? '' : (t.root
       ? 'Runs as root: every command has full control of the Pi. You can type only while admin mode is unlocked. '
       : 'Runs as ' + who + ' on ' + ((TM.info && TM.info.host) || 'the Pi') + '. ') +
-      'Closes after 30 minutes with nothing typed or printed, or 10 minutes after you leave this page. Signing out closes it.';
+      'Closes after 30 minutes with nothing typed or printed, 10 minutes after you leave this page if nothing is printed by then, and when you sign out.';
   }
   function termSelect(t) {
     TM.cur = t;
@@ -2977,7 +2997,7 @@
   }
   async function termClose(t) {
     if (t.alive && !(await ask({ title: 'Close ' + (t.root ? 'root' : '') + ' terminal ' + t.n + '?', danger: true, input: false, ok: 'Close',
-      text: W('Anything still running in it will be stopped.') }))) return;
+      text: W('Anything still running in it is stopped') + ', except programs in tmux or screen, or started with nohup.' }))) return;
     var d = await api('term/close', { id: t.id });
     if (d.status !== 200 && d.status !== 404) { if (d.status !== 401) errorFlash(d); return; }
     var i = TM.list.indexOf(t);
@@ -3189,7 +3209,7 @@
       if (!adminLeft()) return;
     }
     var words = { restart: ['Restart ' + name + '?', 'Restart', 'Stops it and starts it again.'],
-      stop: ['Stop ' + name + '?', 'Stop', W('It stays stopped until you start it again') + ' (or until the Pi reboots, if it starts at boot).'],
+      stop: ['Stop ' + name + '?', 'Stop', W('It stays stopped until you or something else on the Pi starts it again') + ' (or until the Pi reboots, if it starts at boot).'],
       start: ['Start ' + name + '?', 'Start', 'Starts it now.'] }[action];
     var ok = await ask({ title: words[0], text: words[2], input: false, ok: words[1], danger: action === 'stop' });
     if (!ok) return;
@@ -3367,18 +3387,22 @@
   }
   // Who can reach the open ports, with the firewall taken into account (the same answers as on Network > Open Ports)
   function netPortsRow(d, row) {
-    var n = { net: 0, any: 0, some: 0, rules: 0, lan: 0, only: 0, here: 0 }, fw = d.fw || {}, bits = [];
-    var G = { internet: 'net', any: 'any', 'fw-ips': 'some', 'fw-rules': 'rules', lan: 'lan', 'lan-fw': 'only', local: 'here', 'fw-local': 'here' };
+    var n = { net: 0, any: 0, some: 0, out: 0, rules: 0, lan: 0, only: 0, here: 0 }, fw = d.fw || {}, bits = [], fwd = netForwards().length;
+    var G = { internet: 'net', any: 'any', 'fw-ips': 'some', 'fw-out': 'out', 'fw-rules': 'rules', lan: 'lan', 'lan-fw': 'only', local: 'here', 'fw-local': 'here' };
+    var six = d.listen.some(function (r) { return r.six; }), outs = d.listen.some(function (r) { return r.out; });
     d.listen.forEach(function (r) { n[G[r.reach] || 'any']++; });
     if (n.any) bits.push(n.any + ' from any network the Pi is on');
     if (n.lan) bits.push(n.lan + ' from your network');               // (no firewall says so: a port opened on the router isn't seen here)
-    if (n.only) bits.push(n.only + ' from your network only');
+    if (n.only) bits.push(n.only + ' from private networks');
     if (n.some) bits.push(n.some + ' from certain addresses only');
+    if (n.out) bits.push(n.out + ' from private networks and certain addresses');
+    if (fwd) bits.push('your router forwards ' + fwd + ' to this Pi');
     if (n.rules) bits.push(n.rules + ' as the firewall\u2019s rules say');
     if (n.here) bits.push(n.here + ' on this Pi only');
-    // said only when the firewall itself keeps outsiders off every port (Docker's ports go round it)
-    var shut = fw.active && fw.lanOnly && fw.ipv6 !== false && !fw.docker && d.listen.length && !n.net && !n.any && !n.rules && !n.lan;
-    row('Open ports', n.net ? ['critical', n.net + ' from the internet'] : n.any ? ['warning', 'Check'] : shut ? ['good', 'None from the internet'] : null,
+    // Green only says what the firewall does (it goes by address), never that nothing can get in: tunnels and forwards made by
+    // hand can't be seen from here. Not said when something is known to go round it.
+    var shut = fw.active && fw.lanOnly && !fw.docker && !d.tunnels.length && d.listen.length && !n.any && !n.rules && !n.lan && !outs;
+    row('Open ports', n.net ? ['critical', n.net + ' from the internet'] : n.any || fwd || six ? ['warning', 'Check'] : shut ? ['good', 'Private networks only'] : null,
       bits.map(function (b) { return b.length < 26 ? b.replace(/ /g, '\u00a0') : b; }).join(', ') || (n.net ? '' : 'none'));   // (a line breaks between two of them)
   }
   // Network: the same interfaces as Network > Connections > Interfaces, asked for every 15 s; the rates and totals in
@@ -3393,7 +3417,7 @@
     var fw = d.fw;
     if (!fw) row('Firewall (ufw)', ['idle', 'Unknown'], d.helper ? '' : 'the admin helper is off');
     else if (!fw.ufw) row('Firewall (ufw)', ['idle', 'Not installed']);
-    else if (fw.active) row('Firewall (ufw)', ['good', 'On'], fw.lanOnly ? 'only your network gets in' : 'incoming: ' + (fw.incoming || '?'));
+    else if (fw.active) row('Firewall (ufw)', ['good', 'On'], fw.lanOnly && !fw.anywhere.length && !fw.outside.length ? 'only lets in private networks' : fw.lanOnly ? 'lets in private networks and what your rules allow' : 'incoming: ' + (fw.incoming || '?'));
     else row('Firewall (ufw)', ['warning', 'Off']);
     var ssh = d.listen.filter(function (r) { var o = r.owner || {}; return r.proto === 'tcp' && (o.name === 'sshd' || /^sshd?(@.*)?\.(service|socket)$/.test(o.unit || '')) && r.reach !== 'local'; });
     var ports = ssh.map(function (r) { return r.port; }).filter(function (p, i, a) { return a.indexOf(p) === i; });
@@ -3700,6 +3724,10 @@
     }, 4000);
   }
   function verUpBtn(label, fn) { var x = el('button', { type: 'button', cls: 'btn small primary', text: label }); x.addEventListener('click', fn); return x; }
+  // "Up to date" goes by the package lists on the Pi: not said when they were never read or are over a week old
+  function verOldLists(d) {
+    return !d || !d.listsTime ? 'Not checked yet' : Date.now() / 1000 - d.listsTime > 7 * 86400 ? 'Last checked ' + ago(d.listsTime) : '';
+  }
   function verKvPaint() {
     var v = VER.v; if (!v) return;
     var d = VER.data, sig = JSON.stringify([v, d && d.packages, d && d.ventoy, d && d.isoimager, d && d.self, d && d.sizes, VER.polling, VER.view, VER.job]);
@@ -3719,11 +3747,12 @@
     function stOf(p, upd) {            // p: {installed, candidate, short}
       if (p.candidate && p.candidate !== p.installed)
         return el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + p.short + ' available)' }), busy ? null : verUpBtn('Update', upd)]);
-      return el('span', { cls: 'ver-tag ok', text: '(Up to date)' });
+      var old = p.apt && verOldLists(d);
+      return el('span', { cls: 'ver-tag' + (old ? '' : ' ok'), text: old ? '(' + old + ')' : '(Up to date)' });
     }
     function aptSt(p) {   // a packaging-only update (same upstream version) shows apt's full version, so it doesn't read "8.5.0 available" next to 8.5.0
       var sh = verShortVer(p.candidate);
-      return stOf({ installed: p.installed, candidate: p.candidate, short: sh === verShortVer(p.installed) ? p.candidate : sh }, function () { verApt([p.pkg]); });
+      return stOf({ apt: true, installed: p.installed, candidate: p.candidate, short: sh === verShortVer(p.installed) ? p.candidate : sh }, function () { verApt([p.pkg]); });
     }
     var vt = d && d.ventoy, vtSt = null;
     if (vt && vt.installed && vt.latest) vtSt = stOf({ installed: vt.installed, candidate: vt.newer ? vt.latest : vt.installed, short: vt.latest }, function () { verVentoy(vt.latest); });
@@ -3740,7 +3769,7 @@
     row('ISOImager', isv || 'Not installed' + verSizeTxt('isoimager'), !isi ? null : !isv ? (ist && !busy ? verIsoBtn('Install') : null)
       : ist ? el('span', { cls: 'ver-tag up' }, [el('span', { text: '(' + ist.ver + ' available)' }), el('span', { cls: 'ver-btns' }, [
         busy ? null : verUpBtn('Update', verIsoInstall), verChangesBtn('isoimager', 'ISOImager')])])
-      : el('span', { cls: 'ver-tag ok', text: '(Up to date)' }), 'isoimager');
+      : isi.latest ? el('span', { cls: 'ver-tag ok', text: '(Up to date)' }) : null, 'isoimager');
     verMissPaint();
     if (!(d && d.packages)) {          // not checked yet, or no apt: what the file manager can see by itself
       row('lighttpd', v.lighttpd || 'not found');
@@ -3844,8 +3873,9 @@
     var pk = u.pkgs;
     ask({ title: 'Install ' + u.n + ' updates?', input: false, ok: 'Update all', wide: !!u.self,
       text: (u.ventoy || u.isoimager ? 'First what comes from GitHub, one at a time' + (pk.length ? ', then the packages all together' : '') + ': ' : 'Updates ') + u.names.join(', ') + '.' + (u.self ? ' Pi-Manager is always last, and only once everything else worked.' : '') +
-        ' If one of them fails, the others still go ahead, and you\u2019re told which one didn\u2019t work.' +
-        (pk.length ? '\nPackages come from your OS\u2019s package servers with apt (your settings in /etc are kept). Ventoy and ISOImager are only used if they match the checksums published for them, as with their own Update buttons.' : '') +
+        ' If one of them fails, ' + (u.self ? 'the rest still go ahead without Pi-Manager' : 'the others still go ahead') + ', and you\u2019re told which one didn\u2019t work.' +
+        (pk.length ? '\nPackages come from your OS\u2019s package servers with apt (your settings in /etc are kept).' : '') +
+        (u.ventoy || u.isoimager ? '\n' + (u.ventoy && u.isoimager ? 'Ventoy and ISOImager are' : u.ventoy ? 'Ventoy is' : 'ISOImager is') + ' only used if the download matches the checksums published for it.' : '') +
         (pk.indexOf('lighttpd') >= 0 || pk.indexOf('lighttpd-mod-openssl') >= 0 ? '\n' + W('lighttpd restarts as part of its update, so this page and your other sites blink for a moment.') : '') +
         (pk.indexOf('python3') >= 0 && !u.self ? '\n' + W('Pi-Manager keeps using the Python it started with until it restarts') + ' (sudo systemctl restart pi-manager pi-manager-admin).' : '') +
         (u.self ? '\n' + W('\u26a0 When Pi-Manager updates, the site restarts, so this page stops answering for a minute or so. Open terminal tabs close') + ' (anything in tmux keeps running). ' +
@@ -3890,8 +3920,8 @@
     var names = (iso ? ['ISOImager'] : []).concat(pkgs);
     ask({ title: 'Install ' + (names.length === 1 ? names[0] : names.length + ' add-ons') + '?', input: false, ok: 'Install',
       text: (iso ? (pkgs.length ? 'First downloads' : 'Downloads') + ' ISOImager (isoimager) from GitHub, checks it against GitHub\u2019s checksums and puts it in /usr/local/sbin.' : '') +
-        (pkgs.length ? (iso ? ' Then runs' : 'Runs') + ' apt to install ' + pkgs.join(', ') + ' from your OS\u2019s package servers (signed, made for this OS).' : '') + ' Nothing else is changed.' +
-        (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that on the Firewall page.' : '') + verInstSize(pkgs, iso) }).then(function (ok) {
+        (pkgs.length ? (iso ? ' Then runs' : 'Runs') + ' apt to install ' + pkgs.join(', ') + ' from your OS\u2019s package servers (signed, made for this OS). apt also installs anything ' + (pkgs.length === 1 ? 'it needs' : 'they need') + '.' : '') +
+        (pkgs.indexOf('ufw') >= 0 ? '\nInstalling ufw doesn\u2019t turn the firewall on: you choose that under Network, Firewall.' : '') + verInstSize(pkgs, iso) }).then(function (ok) {
       if (ok) verStart('versions/install', { pkgs: pkgs, isoimager: !!iso }, 'Installing add-ons');
     });
   }
@@ -3943,7 +3973,7 @@
     var isi = d.isoimager || {}, ist = ghTarget(isi), isNotes = isi.latest ? verChangesBtn('isoimager', 'ISOImager') : null, isSt;
     if (!isi.installed) isSt = status('', (ist ? 'Not installed (' + ist.ver + ' is on GitHub)' : 'Not installed') + verSizeTxt('isoimager', true) + '.', ist && !busy ? verIsoBtn('Install') : null);
     else if (ist) isSt = status('up', ist.ver + ' is out', busy ? isNotes : el('span', { cls: 'ver-btns' }, [upBtn('Update', verIsoInstall), isNotes]));
-    else isSt = status('ok', '\u2713 Up to date');
+    else isSt = isi.latest ? status('ok', '\u2713 Up to date') : status('', isi.latestErr ? '' : 'Not checked yet.');
     if (isi.latestErr) isSt.appendChild(el('small', { cls: 'ver-note muted', text: isi.latestErr }));   // its repo isn't public yet, or GitHub didn't answer
     row('ISOImager', 'write, verify, create and back up ISO files (isoimager)', isi.installed, isSt, 'isoimager');
     if (!d.packages) row('Packages', '', null, status('', 'apt isn\u2019t available here, so packages can\u2019t be checked.'));
@@ -3951,7 +3981,7 @@
       var st;
       if (!p.installed) st = status('', 'Not installed' + (p.optional ? ' (optional)' : '') + (p.candidate ? ' \u00b7 ' + p.candidate + ' in apt' + verSizeTxt('apt:' + p.pkg, true) : ''), p.candidate && !busy ? verInstBtn([p.pkg]) : null);
       else if (p.candidate && p.candidate !== p.installed) { st = status('up', p.candidate, busy ? null : upBtn('Update', function () { verApt([p.pkg]); })); }
-      else st = status('ok', '\u2713 Up to date');
+      else st = verOldLists(d) ? status('', verOldLists(d)) : status('ok', '\u2713 Up to date');
       row(p.label, p.role + (p.label !== p.pkg ? '\npackage ' + p.pkg : ''), p.installed, st, 'apt:' + p.pkg);
     });
     foot.appendChild(el('span', { text: 'Packages come from apt (signed, made for this OS). ' + (d.listsTime ? 'Package lists last refreshed ' + ago(d.listsTime) + '.' : 'The package lists haven\u2019t been refreshed yet.') +
@@ -3986,7 +4016,7 @@
   function verSelf(me) {
     var ver = me.latest;
     ask({ title: 'Update Pi-Manager to ' + ver + '?', input: false, ok: 'Update', wide: true,
-      text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it. Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
+      text: 'Downloads Pi-Manager ' + ver + ' from GitHub (' + me.repo + ', the main branch) and only uses it if every file matches the checksum GitHub lists for it (so a damaged download is never installed). Then it runs the new setup with all your settings kept as they are: passwords, port, folders, firewall and the rest. Nothing else is asked.' +
         '\n' + W('\u26a0 The site restarts during the update, so this page stops answering for a minute or so. Open terminal tabs close') + ' (anything in tmux keeps running).' +
         '\nWhen it\u2019s done, a message says so. ' + W('Press OK to sign out, then sign in again on the new version. Other devices are signed out too.') }).then(function (ok) {
       if (ok) verStart('versions/self', { version: ver }, 'Updating Pi-Manager');
@@ -4198,7 +4228,7 @@
         el('small', { cls: 'muted', text: 'Added ' + when(u.created) + ' \u00b7 ' + (u.devices ? 'signed in on ' + u.devices + (u.devices === 1 ? ' device' : ' devices') : 'not signed in') })]), mb]));
     });
     if (!list.firstChild) list.appendChild(el('p', { cls: 'muted', text: 'Nobody has access yet.' + (d.signup ? ' People can ask for it on the page below, or you can add a guest yourself.' : ' Add a guest, or let people ask for it.') }));
-    var on = setCheck('People can ask for access', d.signup, 'They choose a name and a password on the sharing page. Nothing is made until you approve it here.');
+    var on = setCheck('People can ask for access', d.signup, 'They choose a name and a password on the sharing page. Nothing is made until you approve it here. A request nobody answers is dropped after 14 days.');
     on.box.disabled = !d.helper;
     on.box.addEventListener('change', async function () {
       var v = on.box.checked;
@@ -4210,7 +4240,7 @@
     var url = location.origin + location.pathname.replace(/[^\/]*$/, '') + 'share';
     var add = setBtn('Add a guest', function () { shareGive(null, null); }, 'primary'); add.disabled = !d.helper;
     box.appendChild(setCard('Sharing', [list, on, el('p', { cls: 'share-url' }, ['The page for guests: ', el('a', { href: 'share', target: '_blank', rel: 'noopener', text: url })])],
-      'Guests get a page of their own, with only the folder you choose and what is inside it. They never see the rest of Pi-Manager, hidden files, links, or where the folder is.\nThey can look at and download files and, if you allow it, upload, create and delete files. They can\u2019t change, replace, rename or move a file, or touch folders, permissions and owners.\nTheir logins only work there. They aren\u2019t Linux users, so they can\u2019t be used for SSH.\nEverything they do is in Activity, with their name.', add));
+      'Guests get a page of their own, with only the folder you choose and what is inside it. They never see the rest of Pi-Manager, hidden files, links, or where the folder is.\nThey can look at and download files and, if you allow it, upload, create and delete files. They can\u2019t edit, rename or move a file, an upload never replaces one, and they can\u2019t touch folders, permissions and owners. Someone who may delete can still delete a file and upload another one under its name.\nTheir logins only work there. They aren\u2019t Linux users, so they can\u2019t be used for SSH.\nTheir sign-ins, downloads, uploads, new files and deletions are in Activity, with their name. Just looking at a folder isn\u2019t.', add));
   }
   // Approve a request (req), change a guest (u), or add one (neither)
   async function shareGive(req, u) {
@@ -4284,7 +4314,7 @@
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) reqPoll(); });
   var RIGHT_ADMIN = 'They still need the admin password. It also lets them add users, see SSH settings and see everyone\u2019s activity.';
-  function rightTerm() { return 'They can do anything the Linux user ' + ST.data.linux + ' can, outside Pi-Manager\u2019s own limits too. That includes reading everyone\u2019s activity log.'; }
+  function rightTerm() { return 'They can do anything the Linux user ' + ST.data.linux + ' can, outside Pi-Manager\u2019s own limits too. That includes reading and changing everyone\u2019s activity log.'; }
   function userErr(r) { if (r.status !== 401) errorFlash(r); }
   async function setUserAdd() {
     var n = el('input', { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: false, maxLength: 32 }), p = setPw('new-password'), p2 = setPw('new-password', 'again');
@@ -4404,7 +4434,7 @@
   async function sshNear() {
     var n = await api('net').catch(function () { return {}; });
     var ports = SH.data.ports.map(String), rows = (n.listen || []).filter(function (r) { return r.proto === 'tcp' && ports.indexOf(String(r.port)) >= 0; });
-    SH.near = !rows.length ? null : rows.some(function (r) { return ['local', 'fw-local', 'lan', 'lan-fw', 'fw-ips'].indexOf(r.reach) < 0; }) ? 'out' : 'lan';
+    SH.near = !rows.length ? null : rows.some(function (r) { return ['local', 'fw-local', 'lan', 'lan-fw', 'fw-ips', 'fw-rules'].indexOf(r.reach) < 0 || r.out; }) ? 'out' : 'lan';
   }
   function sshPwOn() { var d = SH.data, n = d.now || {}; return n.PasswordAuthentication === 'yes' || (n.KbdInteractiveAuthentication === 'yes' && d.pam); }
   // Keys that could get someone in now: how many, and the last time one did (as far as the Pi's log goes back)
@@ -4416,7 +4446,7 @@
   // Passwords for SSH, on or off in one step
   function sshPwCard() {
     var on = sshPwOn(), key = SH.data.accounts.some(function (a) { return a.ways.indexOf('key') >= 0; });
-    var ks = sshKeyState(), sw = setCheck('Allow signing in with a password', on, !on ? 'Off: only a key gets in.' : 'On, so it can be guessed. ' + (SH.near === 'out' ? 'SSH can be reached from outside your network, where programs try passwords all day. ' : '') +
+    var ks = sshKeyState(), sw = setCheck('Allow signing in with a password', on, !on ? 'Off: only a key gets in.' : 'On, so it can be guessed. ' + (SH.near === 'out' ? 'The firewall lets more than your own network reach SSH, and on the internet programs try passwords all day. ' : '') +
       (ks.used ? 'Your key works, so you can turn this off.' : ks.n ? 'Sign in with your key once, then turn this off.' : ''));
     if (on && !key) sw.box.disabled = true;
     sw.box.addEventListener('change', async function () {
@@ -4453,7 +4483,7 @@
     else line('good', 'Keys are on. One was last used ' + fullTime(ks.used.t) + '.');
     if (cr.kex === 'on') line('good', 'Post-quantum encryption is on (' + cr.with + '). It\u2019s used whenever your SSH app can do it too.');
     else if (cr.kex === 'off') line('warning', 'This SSH can do post-quantum encryption, but KexAlgorithms in its configuration leaves it out');
-    else line('', 'This version of SSH can\u2019t do post-quantum encryption yet (it came with OpenSSH 9.0)');
+    else line('', 'This version of SSH can\u2019t do post-quantum encryption yet (OpenSSH 9.0 and newer can)');
     if (n.PermitEmptyPasswords === 'yes') line('critical', 'Accounts without a password can sign in');
     line(n.MaxAuthTries > 6 ? 'warning' : 'good', n.MaxAuthTries + ' tries before the connection is closed');
     line(n.X11Forwarding === 'yes' ? 'warning' : 'good', n.X11Forwarding === 'yes' ? 'Programs with windows can be shown on the other computer (X11 forwarding). Rarely needed.' : 'X11 forwarding is off');
@@ -4560,7 +4590,7 @@
     box.appendChild(setCard('Hardening', [
       sshHasKey() ? null : el('p', { cls: 'muted', text: 'There is no SSH key on the Pi yet, so the recommended settings leave signing in with a password on. Add your key under Keys first, then come back to turn passwords off.' }),
       list, pend, foot, Object.keys(d.managed).length ? el('p', {}, [setBtn('Take back all of Pi-Manager\u2019s SSH settings\u2026', sshReset)]) : null],
-      'Nothing changes until you press Save. A backup is made first, the SSH server checks the new settings, and if anything is wrong they\u2019re taken back. Connections that are open now stay open, so keep one open while you try a new one.\nPi-Manager writes its settings in a file of its own, /etc/ssh/sshd_config.d/00-pi-manager.conf, and leaves your main file alone.', recBtn));
+      'Nothing changes until you press Save. A backup is made first, the SSH server checks the new settings, and if anything is wrong they\u2019re taken back. Connections that are open now stay open, so keep one open while you try a new one.\nPi-Manager writes its settings in a file of its own, /etc/ssh/sshd_config.d/00-pi-manager.conf, and leaves your main file alone. Only if that one doesn\u2019t read the folder yet, it gets one line at the top, which is shown here before you save.', recBtn));
     paint();
   }
   // A change that would lock an account out comes back with its name: ask, then send it again
@@ -4709,7 +4739,7 @@
     return setCard('Make a key', [el('div', { cls: 'set-form' }, [setField('Account', who), setField('Name', name, 'So you know later which device has it.'), setField('Kind', kind,
       d.crypto.kinds.indexOf('pq') >= 0 ? 'The post-quantum kind only works if your SSH app knows it too.' : 'Post-quantum keys need a newer OpenSSH than this Pi has, and show up here by themselves once it has one.' + (d.crypto.kex === 'on' ? ' The connection is post-quantum already when your app can do it too.' : '')),
       setField('Passphrase (optional)', ph, '5 to 200 characters. All symbols and spaces are fine, it\u2019s used exactly as you enter it. Not needed if your app protects its keys, as most do on a phone.'), err, go])],
-      'Makes a pair of files on the Pi. The public half goes to the account you choose. You download the private half, put it in your SSH app, and then delete it from the Pi. Until then it\u2019s only in the Pi\u2019s memory, never on its drive.\nThe Pi deletes it by itself after ' + minSec(d.keep) + '. You can change that time in Settings, under Session and Display.');
+      'Makes a pair of files on the Pi. The public half goes to the account you choose. You download the private half, put it in your SSH app, and then delete it from the Pi. Until then it\u2019s only in the Pi\u2019s memory: Pi-Manager never saves it to a drive.\nThe Pi deletes it by itself after ' + minSec(d.keep) + '. You can change that time in Settings, under Session and Display.');
   }
   function dlNow(href, name) { var a = el('a', { href: href, download: name }); document.body.appendChild(a); a.click(); a.remove(); }
   function sshPubBtn(k) { return setBtn('Download public key', function () { sshPubGet(k); }); }
@@ -4775,7 +4805,8 @@
       if (r) { flash('ok', 'The private key is gone from the Pi.'); sshLoad(true); }
     });
     var drop = setBtn('I don\u2019t want this key', async function () {
-      if (!(await ask({ title: 'Remove this key again?', input: false, danger: true, ok: 'Remove', text: 'Both halves are deleted from the Pi, so nobody can sign in with it.' }))) return;
+      var oth = sshOn(f.fp).filter(function (n) { return n !== f.user; });      // added to another account since
+      if (!(await ask({ title: 'Remove this key again?', input: false, danger: true, ok: 'Remove', text: oth.length ? 'The private half is deleted from the Pi, and the public half is taken off ' + f.user + '. It can still sign in as ' + oth.join(', ') + ': use Remove there too.' : 'Both halves are deleted from the Pi, so nobody can sign in with it.' }))) return;
       var r = await sshDo('ssh/key/done', { id: f.id, drop: true }, 'Removing the key');
       if (r) { flash('ok', 'Removed the key.'); sshLoad(true); }
     });
@@ -4820,7 +4851,7 @@
     if (!d.backups.length) ul.appendChild(el('span', { cls: 'empty-note', text: 'No backups yet. One is made before every change.' }));
     var mk = setBtn('Back up now', async function () { var r = await sshDo('ssh/backup/make', {}, 'Backing up the SSH settings'); if (r) { flash('ok', 'Backed up the SSH settings.'); sshLoad(true); } }, 'primary');
     mk.disabled = !d.installed;
-    box.appendChild(setCard('Backups', [ul], 'Each one holds /etc/ssh/sshd_config and the files in sshd_config.d: the settings, not the keys. They are on the Pi in /var/backups/pi-manager-ssh, readable by root only. The newest 30 are kept.', mk));
+    box.appendChild(setCard('Backups', [ul], 'Each one holds the settings in /etc/ssh (sshd_config, ssh_config and the .conf files in their .d folders), not the keys. They are on the Pi in /var/backups/pi-manager-ssh, readable by root only. The newest 30 are kept.', mk));
   }
   async function sshRestore(b) {
     if (!(await ask({ title: 'Restore these SSH settings?', input: false, ok: 'Restore', text: 'The SSH settings go back to how they were on ' + fullTime(b.t) + '. ' + W('Changes made since then are undone.') + ' How it is now is backed up first.' }))) return;
@@ -5293,17 +5324,62 @@
     flash('ok', 'Saved "' + st.e.name + '": ' + og + ':' + gg + ', ' + perm(m, st.e.type) + ' (' + oct(m) + ')' + (rec ? ', and everything inside.' : '.'));
     list(S.path);
   });
-  async function deleteItem(p, isDir) {
+  // A folder with a drive mounted in it isn't deleted (the Pi refuses it). Unmount is offered only where the Storage page would
+  // unmount it too, and only when nothing outside this folder goes with it. -> the partitions, or null: the plain message then.
+  async function mountedParts(d) {
+    if (!d.mounted || !d.mounted.length || !S.mayAdmin || !S.adminAvailable) return null;
+    var s = await api('storage', undefined, { quiet: true }).catch(function () { return {}; }), res = [];
+    if (s.status !== 200) return null;
+    for (var i = 0; i < d.mounted.length; i++) {
+      var m = d.mounted[i], hit = null;
+      s.disks.forEach(function (k) { k.parts.forEach(function (x) { if (x.mounts.indexOf(m.at) >= 0) hit = { k: k, p: x }; }); });
+      if (!hit || hit.k.protect || hit.k.ro || hit.p.inUse || (s.busy || {})[hit.k.name]) return null;
+      if (hit.p.mounts.some(function (at) { return at !== m['in'] && at.indexOf(m['in'] + '/') !== 0; })) return null;
+      if (!res.some(function (x) { return x.p.name === hit.p.name; })) res.push(hit);
+    }
+    return res;
+  }
+  // -> false when Unmount can't be offered. Unmounting and deleting are never one press: the folder is asked about again.
+  async function mountedOffer(p, d) {
+    var ps = await mountedParts(d);
+    if (!ps) return false;
+    var many = ps.length > 1, names = ps.map(function (x) { return (x.p.label ? '\u201c' + x.p.label + '\u201d' : x.k.model) + ' (' + x.p.name + ')'; }).join(', ');
+    if (!(await ask({ title: many ? 'Drives are mounted in this folder' : 'A drive is mounted in this folder', input: false, ok: many ? 'Unmount them' : 'Unmount',
+      text: show(p) + ' wasn\u2019t deleted, because that would also delete the files on ' + names + ', mounted at ' + d.mounted.map(function (m) { return m.at; }).join(', ') + '.\n' +
+        'Unmount ' + (many ? 'them' : 'it') + ' first? The files on the drive' + (many ? 's' : '') + ' stay as they are. You\u2019re asked again before the folder is deleted.' }))) return true;
+    if (!(await needAdmin('Unmounting'))) return true;
+    for (var i = 0; i < ps.length; i++) {
+      var r = await api('storage/unmount', { dev: ps[i].k.name, fp: ps[i].k.fp, partn: ps[i].p.partn });
+      if (r.status !== 200) { if (r.status !== 401) flash('error', (r.error || 'Couldn\u2019t unmount ' + ps[i].p.name + '.') + ' The folder wasn\u2019t deleted.'); return true; }
+    }
+    var lk = ONCE.on ? await onceLock() : null;    // that password was for unmounting only: the delete below has the rights you had before
+    if (lk && lk.status !== 200) { flash('error', names + (many ? ' are' : ' is') + ' unmounted, but admin mode couldn\u2019t be locked again (' + (lk.error || 'no answer') + '). The folder wasn\u2019t deleted.'); return true; }
+    // what the drive was covering up shows again now, and would go with the folder
+    function look(q) { return api('list?p=' + encodeURIComponent(q) + '&hidden=1', undefined, { quiet: true }).catch(function () { return {}; }); }
+    var left = [], gone = await look(p);
+    if (gone.status === 401) return true;
+    if (gone.status === 404) { flash('ok', names + (many ? ' are' : ' is') + ' unmounted. ' + show(p) + ' was only the place it was mounted at, and is gone too.'); list(S.path); return true; }
+    for (var j = 0; j < d.mounted.length; j++) {
+      var l = await look(d.mounted[j].p);
+      if (l.status === 200 && l.entries.length) left.push(show(d.mounted[j].p) + ' still has ' + l.entries.length + (l.entries.length === 1 ? ' item in it that the drive was covering up. It isn\u2019t on the drive, and' : ' items in it that the drive was covering up. They aren\u2019t on the drive, and') + ' would be deleted with the folder.');
+      else if (l.status !== 200 && l.status !== 404) left.push('Pi-Manager couldn\u2019t look into ' + show(d.mounted[j].p) + ', so check first what\u2019s in it.');
+    }
+    await deleteItem(p, true, names + (many ? ' are' : ' is') + ' unmounted. Nothing was deleted yet.' + (left.length ? '\n' + W(left.join(' ')) : ''));
+    return true;
+  }
+  async function deleteItem(p, isDir, note) {
     var rec = false;
     if (isDir) {
       var c = await ask({ title: 'Delete folder', danger: true, ok: 'Delete', label: 'Type DELETE to also remove everything inside it',
-        text: show(p) + '\nLeave the box empty to delete it only if it is empty. ' + W('This cannot be undone.') });
-      if (c === null) return; rec = c.trim() === 'DELETE';
+        text: (note ? note + '\n' : '') + show(p) + '\nLeave the box empty to delete it only if it is empty. ' + W('This cannot be undone.') });
+      if (c === null) { if (note) list(S.path); return; } rec = c.trim() === 'DELETE';
     } else {
       var ok = await ask({ title: 'Delete file', text: show(p) + '\n' + W('This cannot be undone.'), input: false, danger: true, ok: 'Delete' });
       if (!ok) return;
     }
-    api('delete', { p: p, recursive: rec }).then(function (d) { after(d, 'Deleted "' + base(p) + '".'); });
+    var d = await api('delete', { p: p, recursive: rec });
+    if (d.mounted && await mountedOffer(p, d)) return;
+    after(d, 'Deleted "' + base(p) + '".');
   }
   // ---------------------------------------------------------------- drop-down lists as a button + our menu
   // The <select> stays (hidden) and keeps the value, so code reading .value or listening for 'change' is
@@ -5562,23 +5638,25 @@
       text: names + '\n' + W('This cannot be undone.') + (dirs ? ' Leave the box empty to delete folders only if they are empty.' : ''),
       label: dirs ? 'Type DELETE to also remove everything inside the folders' : '', input: dirs ? undefined : false });
     if (c === null || c === undefined) return;
-    var rec = typeof c === 'string' && c.trim() === 'DELETE', ok = 0, bad = [];
+    var rec = typeof c === 'string' && c.trim() === 'DELETE', ok = 0, bad = [], mnt = [];
     for (var i = 0; i < items.length; i++) {
       var r = await api('delete', { p: join(S.path, items[i].name), recursive: rec });
       if (r.status === 401) return;
       if (r.status === 200) ok++; else bad.push(items[i].name + ': ' + (r.error || 'HTTP ' + r.status));
+      if (r.mounted) mnt.push([join(S.path, items[i].name), r]);
     }
     S.sel.clear();
     if (bad.length) flash('error', 'Deleted ' + ok + ' of ' + items.length + '. Not deleted: ' + bad.slice(0, 3).join('; ') + (bad.length > 3 ? ' …' : ''));
     else flash('ok', 'Deleted ' + ok + ' item' + (ok === 1 ? '' : 's') + '.');
     list(S.path);
+    for (var m = 0; m < mnt.length; m++) await mountedOffer(mnt[m][0], mnt[m][1]);      // (the message above stays when it can't be offered)
   });
   function pathIn(p) { return S.whole ? '/' + p : p; }                      // a folder path as typed in a box
   function pathOut(v) { return String(v || '').trim().replace(/^\/+/, '').replace(/\/+$/, ''); }
   function stamp() { var d = new Date(), z = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + '-' + z(d.getHours()) + z(d.getMinutes()); }
   // ---------------------------------------------------------------- Compress window: format, level, name, folder
   var CMP_FMT = { zip: 'Opens anywhere: Windows, Mac, phones. Each file is packed on its own.',
-    'tar.gz': 'The Linux standard. Keeps owners and permissions exactly; best for backups of Pi folders.',
+    'tar.gz': 'The Linux standard. Records owners and permissions too, so it\u2019s best for backups of Pi folders.',
     '7z': 'Usually the smallest. Opens with 7-Zip on Windows and Keka or The Unarchiver on a Mac.' };
   var CMP_LV = { store: 'No compression: quickest. Good for photos, videos and files that are already compressed.',
     fast: 'Quick, a little bigger.', normal: 'A good balance of size and speed.', best: 'Smallest, but slowest and uses the most memory.' };
@@ -5719,7 +5797,8 @@
   function backupFolder(p) {
     if (!p && S.whole) { flash('error', 'Open the folder you want to back up first (backing up the whole system from here isn\u2019t supported).'); return; }
     var label = base(p) || 'files', name = label + '-backup-' + stamp();
-    var text = 'Makes a dated archive of ' + show(p) + ', with its permissions, dates and links kept. Free space is checked first.';
+    var text = 'Makes a dated archive of ' + show(p) + ', with its permissions, dates and links kept. Free space is checked first, and anything that can\u2019t be included is listed at the end. '
+      + 'Owners are kept in .tar.gz only. To get them back, unpack it in Terminal with sudo tar -xpzf; Extract here gives everything to the owner of the folder it goes into.';
     if (p) zipItems(parent(p), [base(p)], name, 'Back up "' + label + '"', text);
     else api('list' + q('') + '&hidden=1').then(function (d) {
       if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
@@ -6034,7 +6113,7 @@
         if (!z || z.status >= 500) { if (++misses > 20) return end('err', 'Lost contact with the Pi. It may still finish; check the folder later.'); continue; }
         misses = 0;
         if (z.status === 401) return end('err', 'Signed out.');
-        if (z.status !== 200) return end('err', z.error || 'The Pi lost track of this job (did it restart?). Nothing was saved.');
+        if (z.status !== 200) return end('err', z.error || 'The Pi lost track of this job. Check the folder before you try again.');
         if (z.state === 'scanning') { o.stat.textContent = 'Counting files… ' + z.files + ' so far'; continue; }
         if (z.state === 'zipping' || z.state === 'unzipping' || z.state === 'moving') {
           o.bar.max = z.total || 1; o.bar.value = z.done;
@@ -6107,7 +6186,7 @@
       S.editing = d; S.path = parent(p); setView('edit');
       $('edTitle').textContent = show(p); $('edState').textContent = '';
       $('edWarn').textContent = '';
-      if (!d.writable) $('edWarn').appendChild(el('div', { cls: 'flash error', text: 'You can read this file but not save it' + (S.adminAvailable && !adminLeft() ? ' (unlock admin mode to edit it as root).' : '.') }));
+      if (!d.writable) $('edWarn').appendChild(el('div', { cls: 'flash error', text: 'You can read this file but not save it' + (d.protected ? ': ' + d.protected + ' is protected here, also in admin mode.' : S.adminAvailable && !adminLeft() ? ' (unlock admin mode to edit it as root).' : '.') }));
       $('edText').value = d.content;
       $('edCancel').href = hashOf(parent(p));
       $('edText').focus();
@@ -6121,7 +6200,7 @@
         d.hash = r.hash; $('edState').textContent = 'Saved.';
         if (close) { S.pending = 'Saved "' + base(d.path) + '".'; go(parent(d.path)); }
       } else if (r.status !== 401) { $('edState').textContent = ''; errorFlash(r); }
-    }, function () { $('edState').textContent = 'The Pi did not answer; not saved.'; });
+    }, function () { $('edState').textContent = 'The Pi didn\u2019t answer, so this may not be saved. Press Save again.'; });
   }
   $('edSave').addEventListener('click', function () { save(false); });
   $('edSaveClose').addEventListener('click', function () { save(true); });
@@ -6176,7 +6255,7 @@
   }
   async function send(f, o, dir, overwrite) {
     if (S.maxUpload && f.size > S.maxUpload) throw Object.assign(new Error('Too large: the limit is ' + fmt(S.maxUpload) + '.'), { fatal: true });
-    var d = await upCall(o, 'upload/start', { p: dir, name: f.name, size: f.size, overwrite: overwrite, keep: keepPerm() });
+    var d = await upCall(o, 'upload/start', { p: dir, name: f.name, size: f.size, lm: f.lastModified || 0, overwrite: overwrite, keep: keepPerm() });
     if (d.status !== 200) throw fail(d);
     var id = d.id, off = d.received, CH = d.chunk || 8388608, t0 = Date.now(), start = off; o.id = id;
     if (d.resumed && off > 0) say(o, 'Resuming at ' + fmt(off) + '…');
