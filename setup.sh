@@ -88,6 +88,8 @@ c_b=$'\e[1m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_r=$'\e[31m'; c_0=$'\e[0m'
 [ -t 1 ] || { c_b=; c_g=; c_y=; c_r=; c_0=; }
 say()  { printf '%s\n' "${c_b}==>${c_0} $*"; }
 ok()   { printf '%s\n' "${c_g}  ok${c_0} $*"; }
+CLEANED=(); CLEAN_NOTES=()      # what this run removed from older versions, for the page (written at the end of step 9)
+gone() { ok "removed $*"; CLEANED+=("$*"); TIDIED=1; }
 warn() { printf '%s\n' "${c_y}  warning:${c_0} $*" >&2; }
 die()  { printf '%s\n' "${c_r}  error:${c_0} $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -150,11 +152,11 @@ svc_start() {
     else
         svc_stop
         if [ "${ADMIN:-0}" = 1 ]; then
-            setsid env PYTHONDONTWRITEBYTECODE=1 PFM_CONFIG="$ETC_DIR/config.json" /usr/bin/python3 "$OPT_DIR/filemanager-server.py" --admin \
+            setsid env -C / PYTHONDONTWRITEBYTECODE=1 PFM_CONFIG="$ETC_DIR/config.json" /usr/bin/python3 "$OPT_DIR/filemanager-server.py" --admin \
                 >>/var/log/pi-manager.log 2>&1 < /dev/null &
             echo $! > /run/pi-manager-admin.pid
         fi
-        setsid runuser -u "$SVC_USER" -- env PYTHONDONTWRITEBYTECODE=1 PFM_CONFIG="$ETC_DIR/config.json" /usr/bin/python3 "$OPT_DIR/filemanager-server.py" \
+        setsid runuser -u "$SVC_USER" -- env -C / PYTHONDONTWRITEBYTECODE=1 PFM_CONFIG="$ETC_DIR/config.json" /usr/bin/python3 "$OPT_DIR/filemanager-server.py" \
             >>/var/log/pi-manager.log 2>&1 < /dev/null &
         echo $! > /run/pi-manager.pid
         sleep 2
@@ -884,7 +886,7 @@ ok "python $(python3 -c 'import platform; print(platform.python_version())'), no
 
 # disk tools for the Storage / Partition Manager / Ventoy / SD Imager pages (optional: those tabs say what's missing)
 DISK_PKGS=()
-for pair in parted:parted sfdisk:fdisk mkfs.vfat:dosfstools mkfs.exfat:exfatprogs mkfs.ntfs:ntfs-3g partprobe:parted; do
+for pair in parted:parted mkfs.vfat:dosfstools mkfs.exfat:exfatprogs mkfs.ntfs:ntfs-3g partprobe:parted; do
     cmd="${pair%%:*}"; pkg="${pair#*:}"
     PATH="$PATH:/usr/sbin:/sbin" command -v "$cmd" >/dev/null 2>&1 && continue
     case " ${DISK_PKGS[*]} " in *" $pkg "*) ;; *) apt-cache show "$pkg" >/dev/null 2>&1 && DISK_PKGS+=("$pkg") ;; esac
@@ -896,7 +898,7 @@ if [ "${#DISK_PKGS[@]}" -gt 0 ]; then
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DISK_PKGS[@]}" || warn "Couldn't install all of: ${DISK_PKGS[*]}"
     fi
 else
-    ok "disk tools are installed (parted, sfdisk, mkfs for ext4 / FAT32 / exFAT / NTFS)"
+    ok "disk tools are installed (parted, mkfs for ext4 / FAT32 / exFAT / NTFS)"
 fi
 
 # 7-Zip, for making and extracting .7z files in the Files tab (optional: .zip and .tar.gz need nothing extra)
@@ -1027,7 +1029,8 @@ fi
 install -d -o root -g root -m 0755 "$OPT_DIR" "$OPT_DIR/static" "$OPT_DIR/static/vendor"
 if [ ! "$HERE" -ef "$APP_DIR" ]; then             # (re-running the installed copy: files are already in place)
     install -o root -g root -m 0644 "$HERE/filemanager-server.py" "$OPT_DIR/filemanager-server.py"
-    install -o root -g root -m 0644 "$HERE/static/index.html" "$HERE/static/app.js" "$HERE/static/app.css" "$OPT_DIR/static/"
+    install -o root -g root -m 0644 "$HERE/static/index.html" "$HERE/static/app.js" "$HERE/static/app.css" \
+        "$HERE/static/share.html" "$HERE/static/share.js" "$HERE/static/share.css" "$OPT_DIR/static/"
     install -o root -g root -m 0644 "$HERE/static/vendor/xterm.js" "$HERE/static/vendor/xterm.css" \
         "$HERE/static/vendor/addon-fit.js" "$HERE/static/vendor/addon-webgl.js" "$HERE/static/vendor/LICENSE-xterm.txt" "$OPT_DIR/static/vendor/"
 fi
@@ -1038,16 +1041,6 @@ fi
 install -d -o "$SVC_USER" -g "$SVC_GROUP" -m 0700 "$STATE_DIR"
 chown -R "$SVC_USER:$SVC_GROUP" "$STATE_DIR"
 install -d -o root -g "$SVC_GROUP" -m 0750 "$ETC_DIR"
-# SD Imager no longer comes in the zip (since 2.23.0): it's installed from its own GitHub repo (Versions card or the
-# SD Imager page). A copy installed from an older zip keeps working. If it's still that unchanged copy, remember its
-# checksum so the uninstaller can still tell it's Pi-Manager's; then the old copy in the app folder goes.
-if [ -f "$OPT_DIR/tools/sdimager" ]; then
-    if [ -f /usr/local/sbin/sdimager ] && [ ! -f "$ETC_DIR/sdimager.sha256" ] && cmp -s "$OPT_DIR/tools/sdimager" /usr/local/sbin/sdimager; then
-        sha256sum /usr/local/sbin/sdimager | cut -d' ' -f1 > "$ETC_DIR/sdimager.sha256"
-    fi
-    rm -f "$OPT_DIR/tools/sdimager"
-fi
-rmdir "$OPT_DIR/tools" 2>/dev/null || true
 chgrp "$SVC_GROUP" "$ETC_DIR"; chmod 0750 "$ETC_DIR"
 if [ "$MIGRATE" = 1 ]; then                       # bring the settings and passwords over from /etc
     for f_ in config.json auth.json admin.json; do
@@ -1132,7 +1125,7 @@ chown root:"$SVC_GROUP" "$ETC_DIR"; chmod 0750 "$ETC_DIR"
 for f_ in "$ETC_DIR"/*; do
     [ -f "$f_" ] || continue
     case "$(basename "$f_")" in
-        config.json|auth.json) chown root:"$SVC_GROUP" "$f_"; chmod 0640 "$f_" ;;
+        config.json|auth.json|users.json|settings.json|cleaned.json) chown root:"$SVC_GROUP" "$f_"; chmod 0640 "$f_" ;;
         tls-ca.crt)            chown root:"$SVC_GROUP" "$f_"; chmod 0644 "$f_" ;;     # a public certificate (offered for download)
         install.env)           chown root:root "$f_"; chmod 0640 "$f_" ;;
         *)                     chown root:root "$f_"; chmod 0600 "$f_" ;;     # admin.json, tls-ca.key, and anything else
@@ -1604,11 +1597,11 @@ fi
 # the old /opt + /etc install has been moved into $APP_DIR (copies stay in $BACKUP_DIR)
 if [ "$MIGRATE" = 1 ] || [ -d "$OLD_OPT_DIR" ] || [ -d "$OLD_ETC_DIR" ]; then
     rm -rf -- "$OLD_OPT_DIR" "$OLD_ETC_DIR"
-    ok "removed the old $OLD_OPT_DIR and $OLD_ETC_DIR (copies in $BACKUP_DIR)"
+    gone "the old $OLD_OPT_DIR and $OLD_ETC_DIR (copies in $BACKUP_DIR)"
 fi
 # the "filemanager" names before 2.21: everything now runs from the new places (copies in $BACKUP_DIR)
 if [ -f "$PREV_APP_DIR/filemanager-server.py" ] || [ -f "$PREV_APP_DIR/conf/install.env" ]; then
-    rm -rf -- "$PREV_APP_DIR"; ok "removed the old $PREV_APP_DIR (copy in $BACKUP_DIR/prev-app)"
+    rm -rf -- "$PREV_APP_DIR"; gone "the old $PREV_APP_DIR (copy in $BACKUP_DIR/prev-app)"
 fi
 if [ -d "$PREV_STATE_DIR" ] && [ -d "$STATE_DIR" ]; then rm -rf -- "$PREV_STATE_DIR"; fi
 rm -rf -- /run/pi-filemanager-admin
@@ -1622,8 +1615,58 @@ fi
 say "Checking for leftovers from older versions"
 TIDIED=0
 if [ -d "$STATE_DIR/sessions" ]; then                    # 1.x PHP session files
-    rm -rf -- "${STATE_DIR:?}/sessions"; ok "removed old PHP sessions ($STATE_DIR/sessions)"; TIDIED=1
+    rm -rf -- "${STATE_DIR:?}/sessions"; gone "old PHP sessions ($STATE_DIR/sessions)"
 fi
+# SD Imager is part of Pi-Manager since 2.28.0: it works with parted itself. The separate sdimager program that older
+# versions installed isn't used any more, so it goes, but only if it's still the unchanged copy they put there.
+SDI_=/usr/local/sbin/sdimager
+if [ -f "$SDI_" ]; then
+    SDI_OURS=0
+    for f_ in "$OPT_DIR/tools/sdimager" "$BACKUP_DIR/prev-app/tools/sdimager"; do          # (up to 2.22 it came in the zip)
+        if [ -f "$f_" ] && cmp -s "$f_" "$SDI_"; then SDI_OURS=1; fi
+    done
+    if [ -f "$ETC_DIR/sdimager.sha256" ] && [ "$(sha256sum "$SDI_" | cut -d' ' -f1)" = "$(head -c 64 "$ETC_DIR/sdimager.sha256")" ]; then SDI_OURS=1; fi
+    if [ "$SDI_OURS" = 1 ]; then
+        rm -f "$SDI_"; gone "the separate sdimager program ($SDI_): SD Imager is built in now"
+    else
+        echo "    Kept $SDI_: Pi-Manager didn't install it, or it was changed since. Pi-Manager doesn't use it any more."
+        echo "    To remove it yourself:  sudo rm $SDI_"
+        CLEAN_NOTES+=("$SDI_ is still there: Pi-Manager didn't install it, or it was changed since. Pi-Manager doesn't use it any more. To remove it: sudo rm $SDI_")
+    fi
+    TIDIED=1
+fi
+for f_ in "$ETC_DIR/sdimager.sha256" "$OPT_DIR/tools/sdimager"; do                      # its checksum, and its copy in the app folder
+    if [ -f "$f_" ]; then rm -f "$f_"; gone "$f_ (belonged to the separate sdimager)"; fi
+done
+rmdir "$OPT_DIR/tools" 2>/dev/null || true
+if ! pgrep -f '^([^ ]*/)?((ba)?sh )?([^ ]*/)?sdimager( |$)' >/dev/null 2>&1; then           # what an sdimager that was cut short left behind
+    for f_ in /run/udev/rules.d/99-sdimager-*.rules; do
+        if [ -f "$f_" ]; then rm -f "$f_"; gone "$f_ (left by an SD Imager run that was cut short)"; fi
+    done
+    for d_ in /tmp/sdimager.??????; do
+        if [ -d "$d_" ] && [ ! -L "$d_" ] && [ "$(stat -c %u "$d_")" = 0 ] && ! grep -F " $d_" /proc/self/mountinfo >/dev/null; then
+            rm -rf --one-file-system -- "$d_"; gone "$d_ (left by an SD Imager run that was cut short)"
+        fi
+    done
+fi
+# settings nothing reads any more
+if grep -E '"sdimager_(bin|repo)"' "$ETC_DIR/config.json" >/dev/null 2>&1; then
+    if PFM_C="$ETC_DIR/config.json" python3 -c '
+import json, os
+p = os.environ["PFM_C"]; c = json.load(open(p))
+for k in ("sdimager_bin", "sdimager_repo"): c.pop(k, None)
+open(p, "w").write(json.dumps(c, indent=2) + "\n")'; then gone "the old SD Imager settings from $ETC_DIR/config.json"; fi
+fi
+# half-finished downloads in the folder for updates. The new version may be running from there right now: that one stays.
+UPD_DIR=/var/cache/pi-manager-update
+for f_ in "$UPD_DIR"/x-* "$UPD_DIR"/.part* "$UPD_DIR"/release.json; do
+    [ -e "$f_" ] || continue
+    case "$HERE/" in "$f_"/*) continue ;; esac
+    rm -rf -- "$f_"; gone "an old download ($f_)"
+done
+for f_ in "$OPT_DIR/__pycache__" /var/log/pi-filemanager.log; do
+    if [ -e "$f_" ]; then rm -rf -- "$f_"; gone "$f_"; fi
+done
 # 'pifiles': a system user (2.0) and/or group (1.x) that nothing uses any more
 OLD_ACCT=""
 if [ "$SVC_USER" != pifiles ] && id -u pifiles >/dev/null 2>&1; then OLD_ACCT="user"; fi
@@ -1646,7 +1689,7 @@ if [ -n "$OLD_ACCT" ]; then
             if id -u pifiles >/dev/null 2>&1 || getent group pifiles >/dev/null 2>&1; then
                 warn "could not remove pifiles; remove it later with: sudo userdel pifiles; sudo groupdel pifiles"
             else
-                ok "removed the old 'pifiles' $OLD_ACCT"; PFM_CREATED_USER=0; TIDIED=1
+                PFM_CREATED_USER=0; gone "the old 'pifiles' $OLD_ACCT"
             fi
         fi
     fi
@@ -1681,6 +1724,12 @@ done
 if [ -z "$PHP_PKGS" ] && [ "$OTHER_PHP" = 0 ]; then
     for k_ in php-cgi php-cli; do dpkg -s "$k_" >/dev/null 2>&1 && PHP_PKGS="$PHP_PKGS $k_"; done
 fi
+# gdisk was only for the separate sdimager. Whether anything or anyone else uses it can't be known, so it's never removed here.
+if dpkg -s gdisk 2>/dev/null | grep '^Status: install ok installed' >/dev/null; then
+    echo "    The package gdisk is installed. Older versions offered it for SD Imager; Pi-Manager doesn't use it any more."
+    echo "    If you don't use it yourself:  sudo apt remove gdisk"
+    CLEAN_NOTES+=("The package gdisk was only for the old SD Imager. If you don't use it yourself: sudo apt remove gdisk")
+fi
 if [ -n "$PHP_PKGS" ]; then
     echo "    PHP packages are installed (the old PHP version may have added them):$PHP_PKGS"
     echo "    If none of your sites use PHP:  sudo apt remove$PHP_PKGS && sudo apt autoremove"
@@ -1692,6 +1741,21 @@ if [ -d /var/backups/pi-manager ]; then
     ls -1d /var/backups/pi-manager/[0-9]*-[0-9]* 2>/dev/null | sort -r | tail -n +6 | while IFS= read -r b_; do rm -rf -- "$b_"; done || true
 fi
 [ "$TIDIED" = 1 ] || ok "nothing left over"
+# the page shows this once (Notifications) and in Activity, so it's also seen after an update from the Versions card
+PFM_F="$ETC_DIR/cleaned.json" PFM_V="$VERSION" python3 - "${#CLEANED[@]}" ${CLEANED[@]+"${CLEANED[@]}"} ${CLEAN_NOTES[@]+"${CLEAN_NOTES[@]}"} <<'PY' || warn "couldn't write the list of what was removed for the page"
+import json, os, sys, time
+f, n = os.environ["PFM_F"], int(sys.argv[1])
+removed, notes = sys.argv[2:2 + n], sys.argv[2 + n:]
+try:
+    old = json.load(open(f))
+except (OSError, ValueError):
+    old = {}
+if removed or [x for x in notes if x not in old.get("notes", [])]:
+    with open(f + ".new", "w") as fh:
+        json.dump({"version": os.environ["PFM_V"], "t": int(time.time()), "removed": removed, "notes": notes}, fh)
+    os.replace(f + ".new", f)
+PY
+if [ -f "$ETC_DIR/cleaned.json" ]; then chown root:"$SVC_GROUP" "$ETC_DIR/cleaned.json"; chmod 0640 "$ETC_DIR/cleaned.json"; fi
 printf '%s\n' '#!/bin/sh' '# Change the Pi-Manager password (signs every device out).' \
     '# Add --admin to change the admin password instead.' \
     "exec bash $OPT_DIR/setup.sh --password \"\$@\"" > "$BIN_DIR/pi-manager-passwd"

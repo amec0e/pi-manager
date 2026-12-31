@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="same-origin">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>Shared files</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="share.css">
+</head>
+<body>
+<noscript><p class="center">This page needs JavaScript.</p></noscript>
+
+<main id="gate" class="gate" hidden>
+  <div class="card">
+    <h1>Shared files</h1>
+    <p class="muted" id="gateText"></p>
+    <p class="msg" id="gateMsg" role="alert" hidden></p>
+    <form id="inForm" autocomplete="on">
+      <label>Name<input type="text" id="inName" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32" required></label>
+      <label>Password<input type="password" id="inPw" autocomplete="current-password" maxlength="4096" required></label>
+      <label class="tick"><input type="checkbox" id="inKeep"> <span id="inKeepTxt">Keep me signed in on this device</span></label>
+      <button type="submit" class="btn main" id="inBtn">Sign in</button>
+    </form>
+    <form id="askForm" autocomplete="on" hidden>
+      <label>Name<input type="text" id="askName" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32" required></label>
+      <small>Small letters, numbers, - and _. It has to start with a letter.</small>
+      <label>Password<input type="password" id="askPw" autocomplete="new-password" maxlength="256" required></label>
+      <label>Password again<input type="password" id="askPw2" autocomplete="new-password" maxlength="256" required></label>
+      <button type="submit" class="btn main" id="askBtn">Ask for access</button>
+    </form>
+    <p class="swap" id="swap" hidden><button type="button" class="link" id="swapBtn"></button></p>
+  </div>
+</main>
+
+<div id="files" hidden>
+  <header>
+    <div class="who"><h1 id="title"></h1><small id="whoami"></small></div>
+    <button type="button" class="btn" id="pwBtn">Password</button>
+    <button type="button" class="btn" id="outBtn">Sign out</button>
+  </header>
+  <main class="wrap" id="drop">
+    <nav id="crumbs" aria-label="Folder"></nav>
+    <div class="bar">
+      <button type="button" class="btn main" id="upBtn" hidden>Upload</button>
+      <button type="button" class="btn" id="newBtn" hidden>New file</button>
+      <button type="button" class="btn" id="zipBtn">Download all as zip</button>
+      <select id="sort" aria-label="Order"><option value="new">Newest first</option><option value="old">Oldest first</option><option value="name">Name</option><option value="size">Largest first</option></select>
+      <input type="file" id="pick" multiple hidden>
+    </div>
+    <p class="msg" id="msg" role="status" hidden></p>
+    <ul id="ups" class="list"></ul>
+    <ul id="list" class="list"></ul>
+    <p class="muted" id="foot"></p>
+  </main>
+</div>
+
+<dialog id="dlg"><form id="dlgForm"><h2 id="dlgTitle"></h2><p id="dlgText"></p><div id="dlgBody"></div><p class="msg bad" id="dlgMsg" role="alert" hidden></p>
+  <div class="bar end"><button type="button" class="btn" id="dlgNo">Cancel</button><button type="submit" class="btn main" id="dlgYes"></button></div></form></dialog>
+<script src="share.js"></script>
+</body>
+</html>

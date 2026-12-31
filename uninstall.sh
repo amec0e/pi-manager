@@ -63,13 +63,12 @@ echo "  - lighttpd confs     $CONF_FILE and $GUARD_FILE"
 echo "  - sessions and log   $STATE_DIR"
 echo "  - setup backups      /var/backups/pi-manager"
 echo "  - Ventoy (if added)  /usr/local/lib/pi-manager"
-echo "  - SD Imager          /usr/local/sbin/sdimager (only if it is the unchanged copy Pi-Manager installed)"
 echo "  - ISOImager         /usr/local/sbin/isoimager (only if it is the unchanged copy Pi-Manager installed)"
 echo "  - update downloads   /var/cache/pi-manager-update"
 echo "  - helper commands    $BIN_DIR/pi-manager-{uninstall,passwd}"
 echo "  - network tweak      /etc/sysctl.d/60-pi-manager-net.conf (if present)"
 echo "  (and the same things under the old pi-filemanager names, if an older version left any)"
-echo "Your files are not touched."
+echo "Your files are not touched, and neither are SSH settings changed on the SSH page: you'll be asked about those."
 yesno "Continue?" N || { echo "Nothing changed."; exit 0; }
 
 say "Removing the lighttpd conf"
@@ -133,15 +132,7 @@ if id pifiles >/dev/null 2>&1 || getent group pifiles >/dev/null 2>&1; then
     fi
 fi
 # the app folder goes last; only now is its "never serve these files" guard switched off too
-# SD Imager: only removed if it is the copy Pi-Manager installed, unchanged: its checksum is in conf/sdimager.sha256 (since
-# 2.23.0), or (older installs) it matches the copy that came in the zip
-if [ -f /usr/local/sbin/sdimager ]; then
-    if { [ -f "$APP_DIR/conf/sdimager.sha256" ] && [ "$(sha256sum /usr/local/sbin/sdimager | cut -d' ' -f1)" = "$(head -c 64 "$APP_DIR/conf/sdimager.sha256")" ]; } ||
-       { [ -f "$APP_DIR/tools/sdimager" ] && cmp -s "$APP_DIR/tools/sdimager" /usr/local/sbin/sdimager; }; then
-        rm -f /usr/local/sbin/sdimager
-    fi
-fi
-# ISOImager (since 2.26.0): the same, from conf/isoimager.sha256
+# ISOImager (since 2.26.0): only removed if it is the copy Pi-Manager installed, unchanged: its checksum is in conf/isoimager.sha256
 if [ -f /usr/local/sbin/isoimager ] && [ -f "$APP_DIR/conf/isoimager.sha256" ] &&
    [ "$(sha256sum /usr/local/sbin/isoimager | cut -d' ' -f1)" = "$(head -c 64 "$APP_DIR/conf/isoimager.sha256")" ]; then
     rm -f /usr/local/sbin/isoimager
@@ -153,6 +144,31 @@ rm -rf -- "$OLD_ETC_DIR"
 rm -f "$GUARD_FILE"
 for f in $LEGACY_LIGHTTPD; do case "$f" in *protect*) rm -f "${LIGHTTPD_DIR:?}/$f" ;; esac; done
 if lighttpd -tt -f "$LIGHTTPD_DIR/lighttpd.conf" >/dev/null 2>&1; then restart_lighttpd >/dev/null 2>&1 || true; fi
+# SSH settings made on the SSH page (since 2.28.0) stay unless you say otherwise: taking them back quietly could open up
+# or lock an SSH server that nobody is looking at. Backups of the SSH settings always stay.
+SSH_DROP=/etc/ssh/sshd_config.d/00-pi-manager.conf
+if [ -f "$SSH_DROP" ]; then
+    echo "The SSH settings made with Pi-Manager are still in $SSH_DROP:"
+    grep -v '^#' "$SSH_DROP" | sed 's/^/    /'
+    if yesno "Take them back? (No = SSH stays as it is now)" N; then
+        mv -f "$SSH_DROP" "$SSH_DROP.off"             # sshd only reads names that end in .conf
+        sshd_="$(PATH="$PATH:/usr/sbin:/sbin" command -v sshd || true)"
+        if [ -z "$sshd_" ] || "$sshd_" -t 2>/dev/null; then
+            rm -f "$SSH_DROP.off"
+            if grep -q '^# Added by Pi-Manager: its SSH settings$' /etc/ssh/sshd_config 2>/dev/null; then
+                sed -i '/^# Added by Pi-Manager: its SSH settings$/,+1d' /etc/ssh/sshd_config
+            fi
+            if has_systemd; then systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true; fi
+            echo "  Taken back."
+        else
+            mv -f "$SSH_DROP.off" "$SSH_DROP"
+            warn "sshd doesn't accept its configuration without that file, so it was kept."
+        fi
+    fi
+fi
+if [ -d /var/backups/pi-manager-ssh ]; then
+    echo "Backups of your SSH settings are still in /var/backups/pi-manager-ssh. To delete them: sudo rm -r /var/backups/pi-manager-ssh"
+fi
 if [ -n "$(echo $PFM_INSTALLED_PKGS)" ]; then
     echo "Setup installed these packages; remove them yourself if nothing else needs them:"
     echo "    sudo apt remove $PFM_INSTALLED_PKGS"

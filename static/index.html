@@ -20,12 +20,13 @@
     <p class="muted" id="loginHost">Sign in to manage this Pi</p>
     <div id="loginMsg"></div>
     <form id="loginForm" autocomplete="on">
-      <input type="text" name="username" autocomplete="username" value="pi-manager" class="sr" tabindex="-1" aria-hidden="true">
+      <label class="field one" id="userField"><span>Name</span><input type="text" id="user" name="username" autocomplete="username" value="pi-manager" class="sr" tabindex="-1" aria-hidden="true" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64"></label>
       <label class="field"><span>Password</span><input type="password" id="pw" autocomplete="current-password" required maxlength="4096"></label>
-      <label class="check"><input type="checkbox" id="remember"> Keep me signed in on this device for 30 days</label>
+      <label class="check"><input type="checkbox" id="remember"> <span id="rememberTxt">Keep me signed in on this device for 30 days</span></label>
       <button type="submit" class="btn primary wide" id="loginBtn">Sign in</button>
     </form>
     <p class="hint" id="httpHint" hidden>This connection is not encrypted. Use https:// for this page.</p>
+    <p class="hint cert-hint" id="shareHint" hidden><a href="share">Shared files: sign in as a guest or ask for access</a></p>
     <p class="hint cert-hint" id="certHint" hidden><a href="certificate">Browser warns that the connection isn&rsquo;t private? Install this Pi&rsquo;s certificate</a></p>
   </div>
 </main>
@@ -80,6 +81,9 @@
     <a href="#sdimg" id="tabSd" class="tab" title="SD Imager"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7.5L18 7v13.5H7z"/><path d="M10 3.5v3"/><path d="M12.5 3.5v3"/><path d="M15 4.5v2"/><path d="M10 13h5"/><path d="M10 16.5h5"/></svg><span>SD Imager</span></a>
     <a href="#isoimager" id="tabIso" class="tab" title="ISOImager"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/><path d="M12 6.5a5.5 5.5 0 0 1 5.5 5.5"/></svg><span>ISOImager</span></a>
     <a href="#ventoy" id="tabVentoy" class="tab" title="Ventoy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="9" width="10" height="12.5" rx="2"/><path d="M9 9V3.5h6V9"/><path d="M11 5.5h.01M13 5.5h.01"/></svg><span>Ventoy</span></a>
+    <div class="nav-group">System</div>
+    <a href="#ssh" id="tabSsh" class="tab" title="SSH"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="14.5" r="4"/><path d="M11 11.6l8-8"/><path d="M15.5 7l3 3"/><path d="M18 4.6l2.2 2.2"/></svg><span>SSH</span></a>
+    <a href="#settings" id="tabSet" class="tab" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M18 7h2M4 12h2M11 12h9M4 17h11M20 17h0"/><circle cx="15.5" cy="7" r="2.2"/><circle cx="8.5" cy="12" r="2.2"/><circle cx="17.5" cy="17" r="2.2"/></svg><span>Settings</span><b class="nav-n" id="reqCount" hidden></b></a>
   </nav>
   <div id="navShade" class="nav-shade" hidden></div>
   <main class="content">
@@ -123,11 +127,18 @@
         </article>
         <article class="card">
           <h2>Network</h2>
+          <dl class="kv" id="netKv"></dl>
           <div id="netList" class="netlist"></div>
         </article>
         <article class="card">
           <h2>Disks</h2>
           <div id="diskList" class="disklist"></div>
+        </article>
+        <article class="card wide">
+          <h2>Storage Activity<span class="tip">What each drive is doing right now, and over the last 3 minutes this page was open.
+Active: something is being read or written. Idle: awake with nothing to do. Sleeping: the drive has spun down or switched itself to low power; it wakes up when something needs it.
+Hard disks are asked about once a minute whether they sleep, in a way that doesn't wake them. SD cards and most USB sticks don't say when they rest, so those show as Idle. The graph's height follows the drive's own busiest moment.</span></h2>
+          <div id="ioList" class="iolist"></div>
         </article>
         <article class="card wide">
           <h2>System</h2>
@@ -149,7 +160,10 @@
         <div class="card files alog">
           <div class="files-head">
             <div class="proc-title">
-              <h2 id="alogHead">Activity<span class="tip">Every change made from Pi-Manager, by anyone signed in: files saved, uploaded, moved or deleted, drives, firewall and network changes, services, installs and updates, and every sign-in, wrong password and admin unlock. It's kept on the Pi (in the state folder), so it stays after restarts and updates. The newest 5000 entries are kept. Only admin mode can clear it. An entry from an address outside your local networks is marked from outside, and turns red if it worked: that shouldn't be possible.</span></h2>
+              <h2 id="alogHead">Activity<span class="tip">Everything done on this site: files made, changed, opened, uploaded, downloaded, moved or deleted, drives, network, services, installs, SSH and settings, every sign-in and wrong password, and every command typed in the Terminal here with its time, folder and result. Each kind of entry shows its own details. The same wrong password from one device is one entry with a count.
+What you type inside a program isn't recorded (sudo's password, an editor, an SSH session to another machine). A password or key that is part of a command shows as dots when Pi-Manager can recognise it, which works for the usual programs but can't work for every one: type a space in front of a command to keep all of it out. Then only its time and result are noted.
+Users who may not unlock admin mode see only what they did themselves.
+It's kept on the Pi, so it stays after restarts and updates (the newest 10,000 entries, or 4 MB). Only admin mode can clear it. An entry from outside your local networks is marked, and turns red if it worked: that shouldn't be possible.</span></h2>
               <span class="muted" id="alogSum"></span>
             </div>
             <div class="files-actions">
@@ -158,8 +172,12 @@
               <button type="button" class="btn small danger" id="alogClear" title="Empty the log. Needs admin mode.">Clear log</button>
             </div>
           </div>
+          <div class="alog-tools">
+            <div class="alog-cats" id="alogCats" role="group" aria-label="Kind"></div>
+            <input id="alogQ" type="search" placeholder="Search" aria-label="Search the activity log" autocomplete="off" spellcheck="false">
+          </div>
           <div id="alogList" class="alog-list"></div>
-          <div id="alogEmpty" class="act-empty muted" hidden>Nothing logged yet. Changes made from Pi-Manager show here.</div>
+          <div id="alogEmpty" class="act-empty muted" hidden>Nothing logged yet. What is done on this site shows here.</div>
           <div class="alog-pager" id="alogPager" hidden>
             <button type="button" class="btn small ghost" id="alogFirst" aria-label="First page">&laquo;</button>
             <button type="button" class="btn small ghost" id="alogPrev">Newer</button>
@@ -233,10 +251,10 @@
             <button type="button" class="btn small ghost" id="homeBtn" hidden>Home</button>
             <button type="button" class="btn small" id="selBtn" aria-pressed="false">Select</button>
             <select id="fileSort" aria-label="Sort files by" hidden>
-              <option value="name">Name (A–Z)</option>
-              <option value="name-">Name (Z–A)</option>
               <option value="new">Newest first</option>
               <option value="old">Oldest first</option>
+              <option value="name">Name (A–Z)</option>
+              <option value="name-">Name (Z–A)</option>
               <option value="big">Largest first</option>
               <option value="small">Smallest first</option>
               <option value="type">Type (extension)</option>
@@ -266,7 +284,7 @@
         </div>
         <div class="tablewrap" id="dropzone">
           <table class="ftable">
-            <thead><tr><th>Name</th><th class="num">Size</th><th>Modified</th><th>Permissions</th><th>Owner</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
+            <thead><tr><th>Name</th><th class="num">Size</th><th>Modified</th><th>Permissions</th><th>Owner:Group</th><th class="acts-h"><span class="sr">Actions</span></th></tr></thead>
             <tbody id="rows"></tbody>
           </table>
           <div class="dropnote" aria-hidden="true">Drop files to upload here</div>
@@ -297,6 +315,29 @@
 
 
     <!-- storage -->
+    <section id="ssh" hidden>
+      <div class="sec-head">
+        <div><h2>SSH<span class="tip">SSH is how you sign in to the Pi from another computer or an app. This page shows how that is set up, makes it harder to break into, looks after the keys, and keeps backups of the settings.
+Every change is checked by the SSH server itself before it counts. If the server refuses it, or if nobody could sign in any more, it's undone. A backup is made before every change.</span></h2></div>
+        <button type="button" class="btn small ghost" id="sshRefresh">Refresh</button>
+      </div>
+      <nav class="net-tabs" aria-label="SSH"><a href="#ssh" id="sshTabStatus">Status</a><a href="#ssh/hardening" id="sshTabHard">Hardening</a><a href="#ssh/keys" id="sshTabKeys">Keys</a><a href="#ssh/backups" id="sshTabBack">Backups</a></nav>
+      <div id="sshErr"></div>
+      <div id="sshStatus" hidden></div>
+      <div id="sshHard" hidden></div>
+      <div id="sshKeys" hidden></div>
+      <div id="sshBack" hidden></div>
+    </section>
+
+    <section id="settings" hidden>
+      <div class="sec-head"><div><h2>Settings</h2></div></div>
+      <nav class="net-tabs" aria-label="Settings"><a href="#settings" id="setTabAccount">Account</a><a href="#settings/users" id="setTabUsers">Users</a><a href="#settings/session" id="setTabSession">Session and Display</a></nav>
+      <div id="setErr"></div>
+      <div id="setAccount" hidden></div>
+      <div id="setUsers" hidden></div>
+      <div id="setSession" hidden></div>
+    </section>
+
     <section id="net" hidden>
       <div class="sec-head">
         <div><h2 id="netTitle">Network<span class="tip">Shows who can reach the Pi, and how. It updates every 5 seconds. The Pi can't test itself from the internet, so it looks for the usual ways a Pi ends up reachable from outside: programs listening on every address, no firewall, a public IPv6 address, and ports opened on your router. Changes need admin unlock, and each one shows its command before it runs.</span></h2><p class="muted" id="netSum">Loading…</p></div>
@@ -412,7 +453,7 @@
     <!-- partition manager -->
     <section id="parts" hidden>
       <div class="sec-head">
-        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Like GParted, each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from open with an extra unlock, and the partitions the running system uses always stay locked.</span></h2></div>
+        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from open with an extra unlock, and the partitions the running system uses always stay locked.</span></h2></div>
         <button type="button" class="btn small ghost" id="ptRefresh">Refresh</button>
       </div>
       <div class="card pm-card">
@@ -420,7 +461,9 @@
         <div class="pm-sys" id="ptSys" hidden><span id="ptSysTxt"></span></div>
         <p class="disk-why copy-warn" id="ptCopy" hidden></p>
         <div id="ptInfo" class="pm-info"></div>
+        <div id="ptRoom" class="pm-room" hidden></div>
         <div id="ptBar" class="pbar big" role="listbox" aria-label="Partitions"></div>
+        <div class="pm-legend" id="ptLegend" hidden><span class="lg-used">Used</span><span class="lg-free" id="ptLgFree">Free, inside a partition</span><span class="lg-none">Not partitioned</span></div>
         <table id="ptList" class="ptable2 pm-list" aria-label="Partitions and free space"></table>
         <div id="ptSel" class="pm-sel"></div>
         <div class="pm-disk-actions"><button type="button" class="btn small ghost danger-text" id="ptTable">New partition table…</button></div>
@@ -433,16 +476,13 @@
       </div>
     </section>
 
-    <!-- SD Imager: sdimager (backup / restore / shrink / verify of Raspberry Pi cards) -->
+    <!-- SD Imager: back up / restore / shrink / auto-expand / verify Raspberry Pi cards and images -->
     <section id="sdimg" hidden>
       <div class="sec-head">
-        <div><h2 id="sdH2">SD Imager</h2><span class="tip" id="sdLead" data-at="sdH2" data-title="SD Imager"></span><p class="muted" id="sdSum">Raspberry Pi system images, on SD cards and USB drives alike (sticks, and SSDs or disks in a USB case).</p></div>
+        <div><h2 id="sdH2">SD Imager</h2><span class="tip" id="sdLead" data-at="sdH2" data-title="SD Imager"></span><p class="muted" id="sdSum">Raspberry Pi system images, on SD cards and USB drives alike (sticks, and SSDs or disks in a USB case). Made with parted and resize2fs, the tools GParted uses.</p></div>
       </div>
-      <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/shrink" id="sdTabShrink">Shrink</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
-      <div class="card sd-inst" id="sdInst" hidden>
-        <div><span id="sdInstTitle"><b>SD Imager isn’t installed yet.</b></span> <span class="tip" id="sdInstTxt" data-title="SD Imager">Installing downloads it from its GitHub repository and checks it first.</span><small class="sd-inst-note muted" id="sdInstNote" hidden></small></div>
-        <button type="button" class="btn primary" id="sdInstBtn">Install SD Imager</button>
-      </div>
+      <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/shrink" id="sdTabShrink">Shrink</a><a href="#sdimg/expand" id="sdTabExpand">Auto-expand</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
+      <div class="card sd-inst" id="sdMiss" hidden><div><b>Some tools are missing.</b> <span id="sdMissTxt"></span></div><a class="btn primary" href="#dash">Open the dashboard</a></div>
       <div class="iw-grid" id="sdBackup" hidden>
         <div class="card iw-step">
           <div class="iw-head"><h3><span class="stepn">1</span>Choose the card<span class="tip">Put the card in a USB reader. The backup only reads the card and never changes it. Plugged-in drives are listed. The drive the Pi runs from isn't: to back it up, shut the Pi down and put its card in a USB reader.</span></h3><button type="button" class="btn small ghost" id="sdBkRefresh">Refresh</button></div>
@@ -455,13 +495,17 @@
         </div>
         <div class="card iw-step iw-go">
           <h3><span class="stepn">3</span>Back up</h3>
-          <div class="cmp-set"><span class="cmp-l" id="sdBkExtraL">Free space to leave in the image</span><span class="tip" data-at="sdBkExtraL">How much empty space to keep in the image on top of your data. The shrinking happens to the image file, never the card. If the image is already about that small, it isn't shrunk any further.</span>
-            <div class="cmp-seg" id="sdBkExtra">
+          <div class="cmp-set"><span class="cmp-l" id="sdBkExtraL">Free space to leave in the image</span><span class="tip" data-at="sdBkExtraL">How much empty space the image keeps on top of its data. The size comes out like in GParted: the smallest size its system can have (resize2fs works it out) plus exactly this much. The card itself is never changed.</span>
+            <div class="cmp-seg wrap" id="sdBkExtra">
+              <label><input type="radio" name="sdbkextra" value="0"><span>None</span></label>
               <label><input type="radio" name="sdbkextra" value="512"><span>512 MB</span></label>
               <label><input type="radio" name="sdbkextra" value="1024" checked><span>1 GB</span></label>
               <label><input type="radio" name="sdbkextra" value="2048"><span>2 GB</span></label>
               <label><input type="radio" name="sdbkextra" value="4096"><span>4 GB</span></label>
+              <label><input type="radio" name="sdbkextra" value="custom"><span>Custom</span></label>
             </div>
+            <div class="sd-custom" id="sdBkExtraBox" hidden><input id="sdBkExtraN" inputmode="decimal" autocomplete="off" placeholder="1.5" aria-label="Free space"><div class="cmp-seg" id="sdBkExtraU"><label><input type="radio" name="sdbkextrau" value="1"><span>MB</span></label><label><input type="radio" name="sdbkextrau" value="1024" checked><span>GB</span></label></div></div>
+            <p class="hint sd-extra-note" id="sdBkExtraNote" hidden></p>
           </div>
           <div class="cmp-set"><span class="cmp-l" id="sdBkCompL">Compress</span>
             <div class="cmp-seg" id="sdBkComp">
@@ -501,16 +545,30 @@
         </div>
         <div class="card iw-step iw-go">
           <h3><span class="stepn">2</span>Shrink</h3>
-          <div class="cmp-set"><span class="cmp-l" id="sdShExtraL">Free space to leave in the image</span><span class="tip" data-at="sdShExtraL">How much empty space to keep in the image on top of its data. If the image is already about that small, it isn't shrunk any further.</span>
-            <div class="cmp-seg" id="sdShExtra">
+          <div class="cmp-set"><span class="cmp-l" id="sdShExtraL">Free space to leave in the image</span><span class="tip" data-at="sdShExtraL">How much empty space the image keeps on top of its data. The size comes out like in GParted: the smallest size its system can have (resize2fs works it out) plus exactly this much.</span>
+            <div class="cmp-seg wrap" id="sdShExtra">
+              <label><input type="radio" name="sdshextra" value="0"><span>None</span></label>
               <label><input type="radio" name="sdshextra" value="512"><span>512 MB</span></label>
               <label><input type="radio" name="sdshextra" value="1024" checked><span>1 GB</span></label>
               <label><input type="radio" name="sdshextra" value="2048"><span>2 GB</span></label>
               <label><input type="radio" name="sdshextra" value="4096"><span>4 GB</span></label>
+              <label><input type="radio" name="sdshextra" value="custom"><span>Custom</span></label>
             </div>
+            <div class="sd-custom" id="sdShExtraBox" hidden><input id="sdShExtraN" inputmode="decimal" autocomplete="off" placeholder="1.5" aria-label="Free space"><div class="cmp-seg" id="sdShExtraU"><label><input type="radio" name="sdshextrau" value="1"><span>MB</span></label><label><input type="radio" name="sdshextrau" value="1024" checked><span>GB</span></label></div></div>
+            <p class="hint sd-extra-note" id="sdShExtraNote" hidden></p>
           </div>
           <label class="check"><input type="checkbox" id="sdShAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image: the Pi expands its main partition to use the whole card the first time it starts.</span></span></label>
           <button type="button" class="btn primary" id="sdShGo" disabled>Shrink</button>
+        </div>
+      </div>
+      <div class="iw-grid" id="sdExpand" hidden>
+        <div class="card iw-step">
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">An uncompressed .img of a Raspberry Pi system. It’s changed in place.</span></h3>
+          <div class="iw-file"><input id="sdExImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdExBrowse">Browse…</button></div>
+        </div>
+        <div class="card iw-step iw-go">
+          <h3><span class="stepn">2</span>Add auto-expand<span class="tip">Adds a small script that runs once, the first time a Pi starts from this image: it grows the main partition and its file system to fill the card, then removes itself. Nothing else in the image changes: not its size, its partitions or their IDs.</span></h3>
+          <button type="button" class="btn primary" id="sdExGo" disabled>Add auto-expand</button>
         </div>
       </div>
       <div class="iw-grid" id="sdVerify" hidden>
@@ -529,8 +587,10 @@
       </div>
       <div class="card sd-job" id="sdJob" hidden>
         <div class="iw-phase"><strong id="sdPhase"></strong><span id="sdTime" class="muted"></span></div>
+        <div class="bar sd-bar" id="sdBar" hidden><span id="sdBarN"></span></div>
         <div id="sdStats" class="muted iw-stats"></div>
-        <details class="vt-log" id="sdLogBox"><summary>SD Imager’s output</summary><pre id="sdLog"></pre></details>
+        <div id="sdResult" hidden></div>
+        <details class="vt-log" id="sdLogBox"><summary>What it did</summary><pre id="sdLog"></pre></details>
         <div class="iw-job-btns"><button type="button" class="btn small ghost" id="sdCancel">Stop</button></div>
       </div>
     </section>

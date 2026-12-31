@@ -4,6 +4,75 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.28.0 (SD Imager built in, sharing with guests, SSH, Settings, a fuller Activity log)
+
+**SD Imager and Partition Manager**
+
+- SD Imager is part of Pi-Manager now and no longer a separate download. It does the steps you'd do in GParted, with
+  the same tools (parted for the partitions, resize2fs for the file system). A backup comes out at the size GParted
+  gives: the smallest size its system can have plus exactly the free space you ask for, with nothing added on top.
+- The free space to leave can be none, one of a few sizes, or any amount you type.
+- New **Auto-expand** tab: adds "grow to fill the card on first boot" to an image and changes nothing else in it.
+- SD Imager is gone from the Versions card, and so is gdisk, which only it needed.
+- Partition Manager works out and changes partitions with parted only. It shows the free space of each Linux and
+  FAT32 partition large and in numbers, also when it isn't mounted.
+
+**Dashboard**
+
+- The network card shows the same as Network > Connections > Interfaces, with the real addresses (it always said "no
+  IPv4 address"), plus whether the firewall (ufw) is on, off or not installed, SSH, the router and open ports.
+- New **Storage Activity** card: a live graph of what each drive reads and writes, and whether it's active, idle or
+  sleeping.
+- The package lists are refreshed when the dashboard opens, at most every half hour, so updates like the one for
+  ntfs-3g show up right after installing.
+- **Install all** and **Update all** do the downloads from GitHub first, one at a time, and then the apt packages
+  together. A part that fails doesn't stop the others any more.
+
+**Activity**
+
+- Everything done on the site is in the log now: opening and editing files, uploads, downloads, drives, services, and
+  every command typed in the Terminal with its time, folder and result. Commands typed inside another program, such as
+  an SSH session to another machine, aren't recorded.
+- Each kind of entry has its own title and details. A new folder says "Directory Added", with its name, where it is,
+  the system user it belongs to and when, instead of the device's name under every line.
+- The same wrong password from one device is one entry with a count. The log can be filtered by kind and searched.
+- Passwords and keys in commands show as dots where they can be recognised. A space in front of a command keeps all of
+  it out of the log.
+
+**New pages**
+
+- **SSH**: how SSH is set up and who can sign in, hardening with a recommended set, keys, and backups of the settings.
+  Every change is checked by the SSH server first, backed up, and undone if nobody could sign in any more.
+- **Settings**: change your password, add people with their own name and password and choose what they may do, set the
+  automatic sign-out (or turn it off), and choose whether a phone's screen stays on.
+
+**Sharing files with others**
+
+- A separate page for guests at `/pi-manager/share`, linked from the sign-in page. It shows only the folder you gave
+  them and nothing else of Pi-Manager.
+- People can ask for access there with a name and password of their own. Nothing is made until you approve it under
+  Settings > Users, where you also choose the folder. You can add guests yourself, or turn asking off.
+- Guests can look, download, and, if you allow it, upload files, create new ones and delete files. They can't edit,
+  replace, rename or move anything, or change permissions. All of it is in Activity, with their name.
+- Their logins only work on that page. They aren't Linux users and can't be used for SSH, the Terminal or admin mode.
+
+**Setup**
+
+- Setup cleans up what older versions installed and this one doesn't use: the separate sdimager program (if it's the
+  unchanged copy Pi-Manager installed) with its checksum, settings and temporary files, and old unfinished downloads.
+  It says what it removed. Your files, backups, images and packages stay.
+
+**Files, uploads and phones**
+
+- Files lists the newest first. On phones, each file and folder shows its owner and group with the permissions.
+- A file or folder you don't have permission to change can't be downloaded, zipped, compressed, extracted or copied
+  either, until you unlock admin mode. The page asks for the admin password when you try. In a folder you do have, such
+  files are left out and named. You can still open them to read.
+- An iPhone or iPad is asked for the original photo, so a PNG stays a PNG.
+- Uploads no longer hold up the Terminal: files go up in smaller pieces, smaller still while the Terminal is open.
+- While you're signed in on a phone or tablet, its screen stays on.
+- Fixed: opening or downloading a named pipe in Files waited forever. It says now that it isn't a regular file.
+
 ## 2.27.7 (Update all)
 
 - When several updates are available, the Versions card has an **Update all** button (on the dashboard and in the

@@ -17,15 +17,20 @@
 #  Password: setup.sh stores only a salted
 #  PBKDF2-SHA256 hash in /var/www/html/pi-manager/conf/auth.json (change it: sudo pi-manager-passwd).
 #  A correct password gets a random session token (HttpOnly cookie; 12 h, or 30 days with
-#  "remember me"). Only token hashes are kept on disk, and changing the password signs every
-#  device out.
+#  "remember me"; the times can be changed under Settings). Only token hashes are kept on disk, and
+#  changing the password signs every other device out. More people can be added under Settings: each
+#  has a name, a password hash (conf/users.json) and rights (unlock admin mode, use the Terminal), or is a guest:
+#  a guest only gets the sharing page (static/share.html) and the one folder chosen for them.
+#  They are Pi-Manager's own accounts: the files and commands of all of them are the service user's.
 #
 #  Every file operation walks the path one folder at a time with O_NOFOLLOW, so a symbolic
 #  link can never lead outside (or around) the managed folder, even if it appears mid-request.
 #
 #  API (under <prefix>/api/):
-#    GET  state                         {auth, csrf?, version, maxUpload}
-#    POST login   {password, remember}  sets the session cookie
+#    GET  state                         {auth, csrf?, version, maxUpload, names, user, mayAdmin, mayTerm}
+#    POST login   {user, password, remember}   sets the session cookie (user: only once people were added)
+#    POST signup  {user, password}      the sharing page: ask for access (waits until someone approves it under Settings)
+#                                       A guest's session can only use GUEST_GET, GUEST_POST and GUEST_WRITE, in one folder
 #    POST logout
 #    GET  list?p=                       folder listing
 #    GET  download?p=                   the file (attachment, Range supported)
@@ -43,10 +48,15 @@
 #    POST term/write {id, data}   term/resize {id, cols, rows}   term/close {id}
 #    GET  net[?fresh=1]                  Network tab: ports, connections, firewall, warnings, fixes (with commands)
 #    GET  net/upnp                      ports programs opened on the router (UPnP)
+#    GET  activity?page=&limit=&cat=&q= the activity log (without the right to admin mode: only your own part)
+#    GET  settings   POST settings/password {current, new}   and with admin mode settings/session, settings/users/add,
+#                                       /approve, /decline, /delete, /password, /rights;  GET requests   accounts asked for
+#    GET  ssh        with admin mode: POST ssh/apply {set}, ssh/reset, ssh/key/add, /delete, ssh/backup/make, /restore, /delete
+#    GET  storage/power                 which hard disks sleep;  POST versions/autorefresh   refresh apt's lists if they're old
 #    POST net/fix {id, sig}   GET net/job   run one fix (admin; refused if its commands changed); POST net/job {dismiss: id}
 #  Writes need the X-PFM-CSRF header (returned at login and by /state).
 # =============================================================================
-import base64, errno, fcntl, grp, html, hashlib, hmac, http.client, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
+import base64, ctypes, errno, fcntl, fnmatch, grp, html, hashlib, hmac, http.client, io, json, os, pwd, re, secrets, select, signal, socket, stat, struct, subprocess, sys, termios, threading, time
 import urllib.parse
 import tarfile
 import tempfile
@@ -55,20 +65,22 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.27.7"
+VERSION = "2.28.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
 # a one-change unlock ends as soon as one of these has started its job (the job carries on to the end)
-ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "isoimager/start", "disk/apply", "versions/sdimager", "versions/isoimager",
+ONCE_ENDS = ("ventoy/start", "ventoy/download", "sdimg/start", "isoimager/start", "disk/apply", "versions/isoimager",
              "versions/install", "versions/update", "versions/ventoy", "versions/self", "versions/refresh")
 ONCE_SECONDS = 300      # a pop-up's one-change unlock: the page locks it as soon as the change is done; this is the backstop
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
 
 CHUNK = 8 << 20                    # upload piece size
+SYNC_EVERY = 32 << 20              # an upload is written out to the disk at least this often
 SPARE = 256 << 20                  # always leave this much free
 PART_RE = re.compile(r"^\..*\.pfm-part-[0-9a-f]{16}\Z", re.S)
+BIDI = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 NAME_BAD = re.compile(r"[\x00-\x1f\x7f/\\]")
 
 
@@ -104,6 +116,15 @@ if not os.path.isdir(ROOT):
 WHOLE = ROOT == "/"                         # whole filesystem: some system folders get extra protection
 NO_GO = {"proc", "sys", "dev"}              # never opened (kernel files; reading some can hang)
 NO_WRITE = NO_GO | {"boot", "run"}          # never changed
+SHARE_NEVER = {"etc", "usr", "bin", "sbin", "lib", "lib32", "lib64", "libx32", "root", "lost+found"}     # never a guest's folder
+EDIT_NEW_MAX = 1 << 20             # text given along with a new file
+GUEST_SPARE = 1 << 30              # a guest's uploads always leave this much of the disk free
+# What a guest of the sharing page may ask for. Everything that isn't here is refused, so anything new is too.
+GUEST_GET = {"list", "download", "zipdl"}
+GUEST_POST = {"logout", "settings/password", "zipdl/prepare"}
+# They can look, download, upload, make a file and delete a file. Never: change, replace, rename or move what is there,
+# folders, permissions, owners.
+GUEST_WRITE = {"mkfile", "delete", "upload/start", "upload/chunk", "upload/finish", "upload/cancel"}
 STATE = CFG["state_dir"]
 TOKEN_FILE = os.path.join(STATE, "sessions.json")
 lock = threading.RLock()
@@ -139,6 +160,200 @@ def _hash_rec(path):
 
 def auth_rec():
     return _hash_rec(CFG["auth_file"])
+
+
+# More people than one: the main account (auth.json) signs in without a name; the users added under Settings > Users have
+# a name and their own password hash in users.json. Both files and settings.json (the automatic sign-out) are written by
+# the root helper only; the signed-in service can read them. None of these are Linux accounts: everyone's files, folders
+# and terminals belong to the Linux user Pi-Manager runs as.
+CONF_DIR = os.path.dirname(CONFIG_FILE)
+USERS_FILE = os.path.join(CONF_DIR, "users.json")
+SETTINGS_FILE = os.path.join(CONF_DIR, "settings.json")
+USER_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}\Z")
+USER_TAKEN = ("pi-manager", "main", "admin", "root", "administrator")
+USERS_MAX = 50
+PW_MIN = 10
+_confs = {}
+
+
+def _conf_json(path):
+    """A small JSON object from the conf folder ({} when missing or damaged), read again only when it changed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        _confs.pop(path, None)
+        return {}
+    c = _confs.get(path)
+    key = (st.st_mtime_ns, st.st_ino, st.st_size)
+    if not c or c[0] != key:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            d = {}
+        c = _confs[path] = (key, d if isinstance(d, dict) else {})
+    return c[1]
+
+
+def users():
+    """name -> {salt, hash, iter, admin, terminal, created}: the users added under Settings."""
+    return {k: v for k, v in _conf_json(USERS_FILE).items()
+            if USER_RE.match(k) and isinstance(v, dict) and v.get("algo") == "pbkdf2_sha256" and v.get("salt") and v.get("hash")}
+
+
+def account(name):
+    return users().get(name) if name else auth_rec()
+
+
+def may(sess, what):
+    """what: "admin" (may unlock admin mode with the admin password) or "terminal". The main account may do both, a
+    guest of the sharing page neither."""
+    n = (sess or {}).get("user") or ""
+    if not n:
+        return True
+    u = users().get(n) or {}
+    return "folder" not in u and u.get(what) is True
+
+
+def guest(sess):
+    """None for someone who uses Pi-Manager itself. For a guest of the sharing page: {"parts": the one folder they get
+    (None if there is something wrong with it: then nothing is allowed), "write": may add and delete files}."""
+    n = (sess or {}).get("user") or ""
+    u = users().get(n) if n else None
+    if n and u is None:                                  # (their account is gone or can't be read)
+        return {"parts": None, "write": False}
+    if u is None or "folder" not in u:
+        return None
+    try:
+        parts = _clean_rel(u["folder"] if isinstance(u["folder"], str) else "..")
+        share_ok(parts)
+    except Fail:
+        parts = None
+    return {"parts": parts, "write": u.get("write") is True}
+
+
+def sess_cfg():
+    """-> (idle seconds or 0 for never, session hours, days a remembered device stays signed in)."""
+    d = _conf_json(SETTINGS_FILE)
+
+    def pick(k, dflt, lo, hi):
+        v = d.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else dflt
+    idle = 0 if d.get("idle") == 0 else pick("idle", CFG["idle_timeout"], 60, 7 * 86400)
+    return idle, pick("hours", CFG["session_hours"], 1, 24 * 30), pick("days", CFG["remember_days"], 1, 365)
+
+
+def new_hash(pw):
+    it = int((auth_rec() or {}).get("iter") or 600000)
+    salt = secrets.token_bytes(16)
+    return {"algo": "pbkdf2_sha256", "iter": it, "salt": salt.hex(), "hash": hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, it).hex()}
+
+
+# Asking for access on the sharing page (Settings > Users can turn it off). A request is only a name and a password
+# hash in the service's own folder: nobody can sign in with it until someone who may unlock admin mode approves it, and the
+# root helper then copies it into users.json. Anyone who reaches the page can ask, so: a few tries per device, a cap on how
+# many wait, and the same answer whether a name is taken or not.
+REQ_FILE = os.path.join(STATE, "requests.json")
+REQ_MAX, REQ_MAX_IP, REQ_DAYS = 20, 3, 14
+REQ_TRIES, REQ_TRIES_ALL = 5, 30                     # per hour: from one device, from everyone
+req_tries = []                                       # [when, ip]
+req_lock = threading.Lock()
+
+
+def signup_on():
+    return _conf_json(SETTINGS_FILE).get("signup") is not False and bool(auth_rec()) and os.path.exists(CFG["admin_socket"])
+
+
+def cleaned():
+    """What the last setup removed that older versions had left behind (setup writes it, also when it's run by an update
+    from the Versions card). The first time it's seen it goes into the activity log. -> dict or None"""
+    c = _conf_json(os.path.join(os.path.dirname(CONFIG_FILE), "cleaned.json"))
+    try:
+        t = int(c["t"])
+        d = {"t": t, "version": str(c["version"])[:20], "removed": [str(x)[:300] for x in c["removed"]][:40], "notes": [str(x)[:300] for x in c["notes"]][:10]}
+    except (KeyError, TypeError, ValueError):
+        return None
+    mark = os.path.join(STATE, "cleaned-seen")
+    with cleaned_lock:
+        try:
+            with open(mark) as fh:
+                seen = fh.read(20).strip() == str(t)
+        except OSError:
+            seen = False
+        if not seen:
+            try:
+                with open(mark, "w") as fh:
+                    fh.write(str(t))
+            except OSError:
+                return d
+            act_add("Setup %s removed what older versions left behind" % d["version"] if d["removed"] else "Setup %s found things it doesn't use any more" % d["version"],
+                    kind="", cat="versions", title="Cleaned Up", facts=[["Removed", x] for x in d["removed"]] + [["Still there", x] for x in d["notes"]], sys="root", net="local")
+    return d if time.time() - t < 14 * 86400 else None
+
+
+cleaned_lock = threading.Lock()
+
+
+def req_load():
+    """The requests waiting for an answer, oldest first. (Also read by the root helper, so nothing in it is trusted.)"""
+    try:
+        fd = os.open(REQ_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            d = json.loads(fh.read(1 << 20))
+    except (OSError, ValueError):
+        return []
+    now, res = time.time(), []
+    for r in d if isinstance(d, list) else []:
+        if (isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("id", "name", "salt", "hash", "ip", "dev")) and isinstance(r.get("iter"), int)
+                and re.match(r"^[0-9a-f]{16}\Z", r["id"]) and USER_RE.match(r["name"]) and re.match(r"^[0-9a-f]{32}\Z", r["salt"])
+                and re.match(r"^[0-9a-f]{64}\Z", r["hash"]) and 10000 <= r["iter"] <= 5000000
+                and isinstance(r.get("t"), (int, float)) and now - REQ_DAYS * 86400 < r["t"] < now + 86400):
+            res.append(r)
+    return res[:REQ_MAX]
+
+
+def req_save(rs):
+    tmp = REQ_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(rs, fh)
+    os.replace(tmp, REQ_FILE)
+
+
+def req_drop(i):
+    with req_lock:
+        rs = req_load()
+        left = [r for r in rs if r["id"] != i]
+        if len(left) != len(rs):
+            req_save(left)
+        return len(left) != len(rs)
+
+
+def pw_check(pw):
+    if not isinstance(pw, str) or len(pw) < PW_MIN:
+        raise Fail(400, "The password needs at least %d characters." % PW_MIN)
+    if len(pw) > 1024 or re.search(r"[\x00-\x1f\x7f]", pw):
+        raise Fail(400, "The password can't hold control characters, or more than 1024 characters.")
+
+
+def conf_write(path, d):
+    """Write a conf file the service may read but not change (root helper only)."""
+    tmp = path + ".new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        uid = int(CFG["svc_uid"])
+        if uid > 0:
+            os.fchown(fd, 0, pwd.getpwuid(uid).pw_gid)
+        os.fchmod(fd, 0o640)
+        os.fsync(fd)
+    os.replace(tmp, path)
 
 
 def password_ok(pw, rec=None):
@@ -326,30 +541,61 @@ def save_sessions():
 
 
 # ----------------------------------------------------------------------------- activity log
-# Every change made through the page (and every sign-in, wrong password and admin unlock): who, what, when.
+# What was done through the page, and what was typed in its terminals: every change, download and opened file, every
+# command with its time, and every sign-in, wrong password and admin unlock. Each entry says what kind it is (cat, title)
+# and has its own facts (since 2.28.0), so a new folder shows its name, place and owner, and a sign-in shows the device.
 # Kept in the state folder, so it survives restarts and reloads; only admin mode can clear it.
 ACT_FILE = os.path.join(STATE, "activity.jsonl")
-ACT_MAX = 5000                                   # entries kept (the oldest go first)
+ACT_MAX = 10000                                  # entries kept (the oldest go first)
+ACT_BYTES = 4 << 20                              # and at most this much on the Pi (trimmed to 3/4 of it)
 act_lock = threading.Lock()
 ACT_SKIP = {"upload/start", "upload/chunk", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick", "net/rule/preview",
-            "admin/lock", "term/write", "term/resize", "term/close", "term/read", "activity/clear"}
-ACT_VERB = {
-    "save": "Saved", "mkdir": "Made the folder", "mkfile": "Made the file", "delete": "Deleted", "rename": "Renamed",
-    "chmod": "Changed the permissions of", "chown": "Changed the owner of", "upload/finish": "Uploaded",
-    "upload/cancel": "Cancelled an upload", "zip/start": "Compressed", "zipdl/prepare": "Downloaded as a zip:", "zip/cancel": "Cancelled a compress or extract",
-    "unzip/start": "Extracted", "procs/signal": "Sent a signal to a process", "services/action": "Service",
-    "storage/mount": "Mounted", "storage/unmount": "Unmounted", "storage/eject": "Ejected",
-    "storage/bootfix": "Mounted the boot files from the drive the Pi runs from",
-    "disk/table": "New partition table on", "disk/create": "New partition on", "disk/delete": "Deleted a partition on",
-    "disk/format": "Formatted a partition on", "disk/flag": "Changed a partition flag on", "disk/resize": "Resized a partition on",
-    "disk/apply": "Applied partition changes to", "image/cancel": "Stopped writing an image",
-    "ventoy/download": "Downloaded Ventoy", "ventoy/start": "Set up a Ventoy USB on", "sdimg/start": "SD Imager",
-    "isoimager/start": "ISOImager",
-    "versions/refresh": "Refreshed the package lists", "versions/update": "Updated", "versions/install": "Installed",
-    "versions/sdimager": "Installed SD Imager", "versions/isoimager": "Installed ISOImager", "versions/ventoy": "Updated Ventoy to", "versions/self": "Updated Pi-Manager to",
-    "net/fix": "Network change", "net/rule": "Firewall change", "login": "Successful sign-in", "logout": "Signed out",
-    "admin/unlock": "Unlocked admin mode", "term/spawn": "Opened a terminal",
+            "admin/lock", "term/write", "term/resize", "activity/clear", "versions/autorefresh", "zip/cancel", "unzip/info"}
+ACT_GET = {"download", "read", "ssh/backup/get"}                   # looked at rather than changed: logged too
+ACT_CATS = (("files", "File Changes"), ("transfers", "Uploads and Downloads"), ("terminal", "Terminal"), ("signin", "Sign-ins and Admin"),
+            ("services", "Services and Processes"), ("network", "Network"), ("ssh", "SSH"), ("drives", "Drives and Images"),
+            ("versions", "Installs and Updates"), ("settings", "Settings"))
+# request -> (kind, the short title under the line, the line's first words)
+ACT_KIND = {
+    "save": ("files", "File Edited", "Saved"), "mkdir": ("files", "Directory Added", "Made the folder"),
+    "mkfile": ("files", "File Added", "Made the file"), "delete": ("files", "Deleted", "Deleted"), "rename": ("files", "Renamed", "Renamed"),
+    "chmod": ("files", "Permissions Changed", "Changed the permissions of"), "chown": ("files", "Owner Changed", "Changed the owner of"),
+    "move": ("files", "Moved", "Moved"), "zip/start": ("files", "Archive Made", "Compressed"),
+    "unzip/start": ("files", "Archive Extracted", "Extracted"),
+    "upload/finish": ("transfers", "File Uploaded", "Uploaded"), "upload/cancel": ("transfers", "Upload Cancelled", "Cancelled an upload"),
+    "zipdl/prepare": ("transfers", "Downloaded as a Zip", "Downloaded as a zip:"), "download": ("transfers", "File Downloaded", "Downloaded"),
+    "read": ("files", "File Opened", "Opened"),
+    "procs/signal": ("services", "Process Stopped", "Sent a signal to a process"), "services/action": ("services", "Service Changed", "Service"),
+    "storage/mount": ("drives", "Drive Mounted", "Mounted"), "storage/unmount": ("drives", "Drive Unmounted", "Unmounted"),
+    "storage/eject": ("drives", "Drive Ejected", "Ejected"),
+    "storage/bootfix": ("drives", "Boot Files Moved", "Mounted the boot files from the drive the Pi runs from"),
+    "disk/table": ("drives", "New Partition Table", "New partition table on"), "disk/create": ("drives", "Partition Added", "New partition on"),
+    "disk/delete": ("drives", "Partition Deleted", "Deleted a partition on"), "disk/format": ("drives", "Partition Formatted", "Formatted a partition on"),
+    "disk/flag": ("drives", "Partition Flag Changed", "Changed a partition flag on"), "disk/resize": ("drives", "Partition Resized", "Resized a partition on"),
+    "disk/apply": ("drives", "Partitions Changed", "Applied partition changes to"), "image/cancel": ("drives", "Job Stopped", "Stopped a drive job"),
+    "ventoy/download": ("versions", "Ventoy Downloaded", "Downloaded Ventoy"), "ventoy/start": ("drives", "Ventoy", "Set up a Ventoy USB on"),
+    "sdimg/start": ("drives", "SD Imager", "SD Imager"), "isoimager/start": ("drives", "ISOImager", "ISOImager"),
+    "versions/refresh": ("versions", "Package Lists Refreshed", "Refreshed the package lists"), "versions/update": ("versions", "Updated", "Updated"),
+    "versions/install": ("versions", "Installed", "Installed"), "versions/isoimager": ("versions", "Installed", "Installed ISOImager"),
+    "versions/ventoy": ("versions", "Updated", "Updated Ventoy to"), "versions/self": ("versions", "Updated", "Updated Pi-Manager to"),
+    "net/fix": ("network", "Network Changed", "Network change"), "net/rule": ("network", "Firewall Changed", "Firewall change"),
+    "login": ("signin", "Signed In", "Successful sign-in"), "logout": ("signin", "Signed Out", "Signed out"),
+    "admin/unlock": ("signin", "Admin Unlocked", "Unlocked admin mode"), "term/open": ("terminal", "Terminal Opened", "Opened a terminal"),
+    "term/close": ("terminal", "Terminal Closed", "Closed a terminal"),
+    "settings/password": ("settings", "Password Changed", "Changed the sign-in password"),
+    "signup": ("signin", "Access Requested", "Asked for access to shared files:"),
+    "settings/users/approve": ("settings", "Guest Approved", "Gave access to"),
+    "settings/users/decline": ("settings", "Request Declined", "Declined the request of"),
+    "settings/users/add": ("settings", "User Added", "Added the user"), "settings/users/delete": ("settings", "User Removed", "Removed the user"),
+    "settings/users/password": ("settings", "Password Changed", "Changed the password of"),
+    "settings/users/rights": ("settings", "User Changed", "Changed what this user may do:"),
+    "settings/session": ("settings", "Settings Changed", "Changed the automatic sign-out"),
+    "ssh/apply": ("ssh", "SSH Hardening", "Changed the SSH settings"), "ssh/reset": ("ssh", "SSH Hardening", "Removed Pi-Manager's SSH settings"),
+    "ssh/key/add": ("ssh", "SSH Key Added", "Added an SSH key for"), "ssh/key/delete": ("ssh", "SSH Key Removed", "Removed an SSH key from"),
+    "ssh/backup/make": ("ssh", "SSH Backup Made", "Backed up the SSH settings"), "ssh/backup/restore": ("ssh", "SSH Backup Restored", "Restored the SSH settings from"),
+    "ssh/backup/delete": ("ssh", "SSH Backup Deleted", "Deleted the SSH backup"), "ssh/backup/get": ("ssh", "SSH Backup Downloaded", "Downloaded the SSH backup"),
 }
+ACT_VERB = {k: v[2] for k, v in ACT_KIND.items()}
 
 
 def _act_path(p, name=None):
@@ -359,7 +605,7 @@ def _act_path(p, name=None):
     return ("/" + p) if WHOLE else (p or "the top folder")
 
 
-def act_describe(ep, d, resp):
+def act_describe(ep, d, resp, note=None):
     """A line for the activity log from the request and its answer (for the requests without their own)."""
     d = d if isinstance(d, dict) else {}
     resp = resp if isinstance(resp, dict) else {}
@@ -378,13 +624,27 @@ def act_describe(ep, d, resp):
         bits.append(", ".join(names[:3]) + (" and %d more" % (len(names) - 3) if len(names) > 3 else ""))
         bits.append("to " + _act_path(d.get("p"), d.get("name")))
         return (verb + " " + " ".join(b for b in bits if b)).strip()[:300]
+    if ep == "settings/session" and isinstance(d.get("signup"), bool) and "idle" not in d:
+        return "Asking for access on the sharing page: turned " + ("on" if d["signup"] else "off")
+    if ep.startswith("settings/users/") or ep == "signup" or ep == "ssh/key/add" or ep == "ssh/key/delete":
+        return ("%s %s" % (verb, str(d.get("name") or d.get("user") or "")[:40])).strip()
+    if ep.startswith("ssh/backup/") and d.get("name"):
+        return ("%s %s" % (verb, str(d.get("name"))[:80])).strip()
+    if ep == "term/open":
+        return "Opened a root terminal" if d.get("root") else verb
+    if ep == "services/action":
+        w = {"start": "Started", "stop": "Stopped", "restart": "Restarted"}.get(str(d.get("action")), "Changed")
+        return "%s the service %s" % (w, str(d.get("unit") or d.get("name") or "")[:120])
+    if ep == "procs/signal":
+        return "%s %s" % ("Ended the process" if (d.get("sig") or "term") == "term" else "Killed the process",
+                          (note or {}).get("name") or ("with PID %s" % str(d.get("pid"))[:12]))
     if items:
         names = [str(x.get("name") if isinstance(x, dict) else x) for x in items]
         bits.append(", ".join(names[:5]) + (" and %d more" % (len(names) - 5) if len(names) > 5 else ""))
         if d.get("p") is not None and not isinstance(d.get("p"), list):
-            bits.append("in " + _act_path(d.get("p")))
+            bits.append(("from " if ep in ("move", "zipdl/prepare", "zip/start") else "in ") + _act_path(d.get("p")))
     elif "p" in d and ep not in ("procs/signal",):
-        bits.append(_act_path(d.get("p"), d.get("name") if ep in ("save", "mkdir", "mkfile") else None))
+        bits.append(_act_path(d.get("p"), d.get("name") if ep in ("mkdir", "mkfile") else None))
     if d.get("dest") is not None and ep in ("move", "zip/start"):
         bits.append("to " + _act_path(d.get("dest")))
     if ep in ("chmod",) and d.get("mode") is not None:
@@ -392,24 +652,24 @@ def act_describe(ep, d, resp):
     if ep in ("chown",) and (d.get("owner") or d.get("group")):
         bits.append("(%s)" % ":".join(str(x) for x in (d.get("owner") or "", d.get("group") or "")))
     for k in ("dev", "disk"):
-        if d.get(k):
+        if d.get(k) and ep not in ("sdimg/start", "isoimager/start"):
             bits.append("/dev/" + str(d[k]).replace("/dev/", "")[:40])
             break
-    if ep == "procs/signal":
-        bits.append("(%s to %s)" % (d.get("sig") or "term", resp.get("name") or ("PID %s" % d.get("pid"))))
-    if ep == "services/action":
-        bits.append("%s %s" % (d.get("action") or "", d.get("unit") or d.get("name") or ""))
     if ep in ("sdimg/start", "isoimager/start"):
-        bits.append(str(d.get("op") or ""))
+        op = str(d.get("op") or "")
+        bits = [": " + {"backup": "back up", "expand": "add growing on the first start to"}.get(op, op)]
+        bits.append(str(resp.get("src") or d.get("img") or d.get("dev") or ""))
+        if resp.get("dest"):
+            bits.append("to " + str(resp["dest"]))
     if ep in ("versions/update", "versions/install") and isinstance(d.get("pkgs"), list):
         names = [str(x) for x in d["pkgs"][:8]]
         if ep == "versions/install":                    # the GitHub tools come as flags, not package names
-            names += (["SD Imager"] if d.get("sdimager") is True else []) + (["ISOImager"] if d.get("isoimager") is True else [])
+            names += ["ISOImager"] if d.get("isoimager") is True else []
         else:                                           # Update all: the other parts come as versions
-            names += ["%s %s" % (n, str(d[k])[:12]) for k, n in (("ventoy", "Ventoy"), ("sdimager", "SD Imager"), ("isoimager", "ISOImager"), ("self", "Pi-Manager"))
+            names += ["%s %s" % (n, str(d[k])[:12]) for k, n in (("ventoy", "Ventoy"), ("isoimager", "ISOImager"), ("self", "Pi-Manager"))
                       if isinstance(d.get(k), str)]
         bits.append(", ".join(names))
-    if ep in ("versions/ventoy", "versions/self", "versions/sdimager", "versions/isoimager") and d.get("version"):
+    if ep in ("versions/ventoy", "versions/self", "versions/isoimager") and d.get("version"):
         bits.append(str(d["version"]))
     if ep in ("net/fix", "net/rule"):
         job = resp.get("job") if isinstance(resp.get("job"), dict) else {}
@@ -417,11 +677,251 @@ def act_describe(ep, d, resp):
         if title:
             bits.append(": " + str(title))
     if ep == "disk/apply" and isinstance(d.get("ops"), list):
-        bits.append("(%d changes)" % len(d["ops"]))
-    if ep == "term/spawn":
-        bits.append("(root)" if d.get("root") else "")
+        bits.append("(%d change%s)" % (len(d["ops"]), "" if len(d["ops"]) == 1 else "s"))
     txt = (verb + " " + " ".join(b for b in bits if b)).replace(" : ", ": ").strip()
     return txt[:300]
+
+
+def _act_mode(m):
+    try:
+        m = int(str(m), 8)
+    except ValueError:
+        return str(m)[:12]
+    return "%s (%s)" % (stat.filemode(m)[1:], "%04o" % m)
+
+
+def act_facts(ep, d, resp, note=None):
+    """-> (kind, title, [[label, value], ...]): what the entry's card shows, in words that fit this kind of entry."""
+    d = d if isinstance(d, dict) else {}
+    resp = resp if isinstance(resp, dict) else {}
+    note = note if isinstance(note, dict) else {}
+    cat, title, _v = ACT_KIND.get(ep) or ("settings", "Change", "")
+    f = []
+
+    def add(label, value):
+        if value not in (None, "", []):
+            f.append([label, str(value)[:600]])
+
+    def where(p, label):
+        """A file or folder: its name, the folder it's in, and the full path."""
+        p = str(p or "").strip("/")
+        head, _s, tail = p.rpartition("/")
+        add(label, tail or "/")
+        add("Where", _act_path(head) if tail else "")
+        add("Full path", _act_path(p))
+    items = d.get("items") if isinstance(d.get("items"), list) else None
+    names = [str(x.get("name") if isinstance(x, dict) else x) for x in items or []]
+    many = ", ".join(names[:30]) + (" and %d more" % (len(names) - 30) if len(names) > 30 else "")
+    isdir = note.get("dir")
+    if ep in ("mkdir", "mkfile"):
+        where((str(d.get("p") or "") + "/" + str(d.get("name") or "")), "Folder" if ep == "mkdir" else "File")
+        add("Owner", note.get("owner"))
+        add("Permissions", _act_mode(note["mode"]) if note.get("mode") else None)
+    elif ep in ("save", "read", "download"):
+        where(d.get("p"), "File")
+        add("Size", _hsize(note["size"]) if isinstance(note.get("size"), int) else None)
+        if ep == "save" and isinstance(note.get("was"), int):
+            add("Size before", _hsize(note["was"]))
+    elif ep in ("upload/finish", "upload/cancel"):
+        if note.get("p"):
+            where(note.get("p"), "File")
+        add("Size", _hsize(note["size"]) if isinstance(note.get("size"), int) else None)
+        add("Replaced a file", "Yes" if note.get("replaced") else None)
+    elif ep == "delete":
+        if isdir is not None:
+            title = "Directory Deleted" if isdir else "File Deleted"
+        where(d.get("p"), "Folder" if isdir else "File")
+        add("Inside it", "%d files and folders, deleted too" % note["n"] if note.get("n") else None)
+        add("Owner", note.get("owner"))
+        add("Size", _hsize(note["size"]) if isinstance(note.get("size"), int) and not isdir else None)
+    elif ep == "rename":
+        new = str(d.get("to") or "")
+        old = str(d.get("p") or "").strip("/")
+        if "/" in new and new.strip("/").rpartition("/")[0] != old.rpartition("/")[0]:
+            title = "Moved"
+        add("Old name", _act_path(old))
+        add("New name", _act_path(new if "/" in new else (old.rpartition("/")[0] + "/" + new)))
+    elif ep in ("chmod", "chown"):
+        where(d.get("p"), "Folder" if isdir else "File")
+        if ep == "chmod":
+            add("New permissions", _act_mode(d.get("mode")))
+            add("Before", _act_mode(note["mode"]) if note.get("mode") else None)
+        else:
+            add("New owner", d.get("owner"))
+            add("New group", d.get("group"))
+            add("Before", note.get("owner"))
+            add("Changed", "%d items" % resp["changed"] if int(resp.get("changed") or 0) > 1 else None)
+    elif ep == "move":
+        title = "Copied" if d.get("copy") else "Moved"
+        add("Items" if len(names) != 1 else "Item", many)
+        add("From", _act_path(d.get("p")))
+        add("To", _act_path(d.get("dest")))
+    elif ep == "zip/start":
+        add("Archive", d.get("name"))
+        add("Saved in", _act_path(d.get("dest") if d.get("dest") is not None else d.get("p")))
+        add("Holds", many)
+        add("From", _act_path(d.get("p")))
+        add("Password", "Yes" if d.get("password") else None)
+    elif ep == "unzip/start":
+        where(d.get("p"), "Archive")
+        add("Extracted to", _act_path(d.get("dest")) if d.get("dest") is not None else None)
+    elif ep == "zipdl/prepare":
+        add("Zip file", resp.get("name"))
+        add("Holds", many)
+        add("From", _act_path(d.get("p")))
+    elif ep == "services/action":
+        title = {"start": "Service Started", "stop": "Service Stopped", "restart": "Service Restarted"}.get(str(d.get("action")), title)
+        add("Service", d.get("unit") or d.get("name"))
+        add("Result", resp.get("message"))
+    elif ep == "procs/signal":
+        add("Process", note.get("name"))
+        add("PID", d.get("pid"))
+        add("How", "Asked to end (SIGTERM)" if (d.get("sig") or "term") == "term" else "Ended by force (SIGKILL)")
+    elif ep == "term/open":
+        title = "Root Terminal Opened" if d.get("root") else title
+        add("Terminal", resp.get("n"))
+        add("Folder", _act_path(d.get("p")) if isinstance(d.get("p"), str) else None)
+        add("Commands", "Not recorded: that needs bash, and this shell is " + note["shell"] if note.get("shell") else None)
+    elif ep == "term/close":
+        add("Terminal", note.get("n"))
+        add("Was open for", _took(note["open"]) if note.get("open") else None)
+    elif ep in ("sdimg/start", "isoimager/start"):
+        op = str(d.get("op") or "")
+        title = title + ": " + {"backup": "Back Up", "expand": "Grow on First Start"}.get(op, op.capitalize())
+        add("From" if resp.get("dest") else "Image", resp.get("src"))
+        add("To", resp.get("dest"))
+        if op in ("backup", "shrink") and ep.startswith("sd"):
+            add("Free space left in it", (_hsize(int(d.get("extra", 1024)) << 20) if int(d.get("extra", 1024)) else "None") if str(d.get("extra", 1024)).isdigit() else None)
+        add("Compressed", d.get("compress"))
+    elif cat == "drives":
+        dev = d.get("dev") or d.get("disk") or resp.get("dev")
+        add("Drive", "/dev/" + str(dev).replace("/dev/", "") if dev else None)
+        add("Partition", d.get("partn"))
+        add("Mounted at", resp.get("mountpoint"))
+        add("File system", d.get("fs"))
+        add("Table", {"gpt": "GPT", "msdos": "MBR"}.get(str(d.get("table") or "")))
+        add("Flag", "%s %s" % (d["flag"], "on" if d.get("on") else "off") if d.get("flag") else None)
+        if ep == "disk/apply" and isinstance(d.get("ops"), list):
+            for i, o in enumerate(d["ops"][:12]):
+                if isinstance(o, dict):
+                    add("Change %d" % (i + 1), " ".join(str(x) for x in (PM_OPS.get(o.get("op"), o.get("op")), "partition %s" % o["partn"] if o.get("partn") else "",
+                                                                       o.get("fs") or "", _hsize(o["size"]) if isinstance(o.get("size"), int) else "") if x))
+    elif ep in ("versions/update", "versions/install"):
+        add("Packages", ", ".join(str(x) for x in (d.get("pkgs") or [])[:40]))
+        for k, n in (("ventoy", "Ventoy"), ("isoimager", "ISOImager"), ("self", "Pi-Manager")):
+            add(n, (d[k] if isinstance(d.get(k), str) else "the newest") if d.get(k) else None)
+    elif cat == "versions":
+        add("Version", d.get("version"))
+    elif cat == "network":
+        job = resp.get("job") if isinstance(resp.get("job"), dict) else {}
+        add("Change", resp.get("title") or job.get("title"))
+        for i, c in enumerate((job.get("cmds") or job.get("commands") or [])[:12]):
+            add("Command" if i == 0 else "Then", c if isinstance(c, str) else " ".join(str(x) for x in c) if isinstance(c, list) else None)
+    elif ep == "signup":
+        add("Name", d.get("name"))
+        add("Can sign in", "Not until it's approved under Settings, Users")
+    elif ep.startswith("settings/users"):
+        add("User", d.get("name"))
+        if d.get("folder"):
+            add("Guest of the folder", "/" + str(d["folder"]).strip("/"))
+            add("May add and delete files", "Yes" if d.get("write") else "No")
+        if "admin" in d:
+            add("May unlock admin mode", "Yes" if d.get("admin") else "No")
+        if "terminal" in d:
+            add("May use the Terminal", "Yes" if d.get("terminal") else "No")
+    elif ep == "settings/session":
+        if isinstance(d.get("signup"), bool):
+            add("People can ask for access", "Yes" if d["signup"] else "No")
+        for k, n in (("idle", "Signed out when idle for"), ("hours", "Signed out at the latest after"), ("days", "Remembered devices stay signed in")):
+            if d.get(k) is not None:
+                add(n, _span(d[k] * {"idle": 1, "hours": 3600, "days": 86400}[k]) if isinstance(d[k], int) and d[k] else "Never")
+    elif ep == "ssh/apply" and isinstance(d.get("set"), dict):
+        for k, v in list(d["set"].items())[:16]:
+            add(SSH_NAMES.get(k, k), ", ".join(str(x) for x in v) or "Everyone" if isinstance(v, list) else v)
+    elif ep.startswith("ssh/key"):
+        add("Account", d.get("user"))
+        add("Key", resp.get("fp") or d.get("fp"))
+        add("Name", resp.get("comment"))
+    elif ep.startswith("ssh/backup"):
+        add("Backup", resp.get("name") or d.get("name"))
+    return cat, title, f
+
+
+ACT_JOBS = {"sdimg/start", "isoimager/start", "ventoy/start", "ventoy/download", "versions/update", "versions/install", "versions/self",
+            "versions/ventoy", "versions/isoimager", "versions/refresh", "zip/start", "unzip/start", "net/fix", "net/rule"}
+
+
+def _took(s):
+    s = int(round(s))
+    return "%d s" % s if s < 60 else "%d min %d s" % (s // 60, s % 60) if s < 3600 else "%d h %d min" % (s // 3600, s % 3600 // 60)
+
+
+def _span(s):
+    s = int(s)
+    for n, w in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if s >= n and s % n == 0:
+            return "%d %s%s" % (s // n, w, "" if s == n else "s")
+    return "%d seconds" % s
+
+
+# Commands typed in a terminal can hold passwords and keys. The ones that can be recognised (by their name, by the option
+# of a well-known program, or by their shape) are replaced with dots before anything is written to the log. Where it's a
+# guess, it hides too much rather than too little. It can't know every program: a space in front keeps a command out.
+_RED = "\u2022\u2022\u2022"
+_V = r"""(?:\$?"(?:[^"\\]|\\.)*"|\$?'[^']*'|(?:[^\s"'|;&<>\\]|\\.)+)"""      # one value: "quoted", 'quoted' or bare
+_VQ = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'|;&,<>]+)"""                      # the same inside other text: stops at a comma too
+_SEC = (r"(?:pass(?:w(?:or)?d|phrase|wd|code)?|pwd|psk|(?<![a-z])(?:pin|otp|sid)|secret|token|bearer|credentials?|cookie|authorization|session[_-]?id|"
+        r"(?:api|auth|access|private|secret|account|encryption|master|license|preshared|pre-shared|signing)[_-]?key)")
+ACT_RED = [(re.compile(p, re.I | re.S), r) for p, r in (
+    # what's put in from here-documents and here-strings
+    (r"(<<-?[ \t]*(['\"]?)([\w.-]+)\2[^\n]*\n).*?(\n[ \t]*\3[ \t]*(?=\n|$)|$)", r"\1" + _RED + r"\4"),
+    (r"(<<<\s*)" + _V, r"\1" + _RED),
+    # a header: Authorization, Cookie and X-...-Key/Token, to the end of its quotes
+    (r"((?:authorization|cookie|key|token|secret|auth)\s*:\s*)[^\"'\n]+(?=[\"'])", r"\1" + _RED),
+    # NAME=value for shell variables whose name says it (DB_PASS, API_KEY, PW, GITHUB_TOKEN...)
+    (r"((?:PASS|PWD|PW|PSK|SECRET|TOKEN|KEY|CREDENTIAL|AUTH)\w*=)" + _V, r"\1" + _RED),
+    # password=x, "token": "x", pass=x, --auth-key=x, ?key=x&sig=x
+    (r"(" + _SEC + r"[\w-]*[\"']?\s*[=:]\s*)" + _VQ, r"\1" + _RED),
+    (r"([?&](?:key|sig|signature|auth|code|access|k|p|pw)=)[^&\s\"']+", r"\1" + _RED),
+    (r"(\b(?:pass|env|stdin|psk):)(?=\S)" + _VQ, r"\1" + _RED),
+    # --password x, password x (nmcli, rclone, aws configure set aws_secret_access_key x...)
+    (r"(--?[\w-]{0,40}" + _SEC + r"[\w-]*\s+)(?!-)" + _V, r"\1" + _RED),
+    (r"((?<![\w./-])(?:password|passphrase|pass|psk|secret|token|wep-key\d?|[\w.-]{0,40}_(?:key|token|secret|password))\s+)(?![-|;&<>])" + _V, r"\1" + _RED),
+    # the options of well-known programs
+    (r"(\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-\w+)\b[^|;&\n]*?\s-p)(?=\S)" + _V, r"\1" + _RED),
+    (r"(\bsshpass\s+(?:-\w+\s+)*?-p\s*)" + _V, r"\1" + _RED),
+    (r"(\b(?:7z|7za|7zz|7zr|rar|unrar)\b[^|;&\n]*?\s-h?p)(?=\S)" + _V, r"\1" + _RED),
+    (r"(\b(?:zip|unzip|zipcloak|mosquitto_pub|mosquitto_sub|mosquitto_rr|ipmitool|sqlcmd|rpcclient)\b[^|;&\n]*?\s-P\s*)" + _V, r"\1" + _RED),
+    (r"(\b(?:useradd|usermod|adduser)\b[^|;&\n]*?\s-p\s*)" + _V, r"\1" + _RED),
+    (r"(\b(?:docker|podman|helm|nerdctl|buildah|skopeo|oc|az|npm|pnpm|yarn|heroku|doctl)\b[^|;&\n]*?\blogin\b[^|;&\n]*?\s-p\s*)" + _V, r"\1" + _RED),
+    (r"(\b(?:redis-cli|ldapsearch|ldapadd|ldapmodify|ldappasswd)\b[^|;&\n]*?\s-[aws]\s*)" + _V, r"\1" + _RED),
+    (r"(\bopenssl\b[^|;&\n]*?\s-(?:k|K|passin|passout|pass|hmac)\s+)" + _V, r"\1" + _RED),
+    (r"(\b(?:curl|wget|lftp|http|https|xh)\b[^|;&\n]*?\s(?:-u|--user|--proxy-user|-U|-a|--auth)\s*(?:=\s*)?[\"']?[^\s:,\"']+[:,])[^\"'\n]*?(?=[\"']|\s|$)", r"\1" + _RED),
+    (r"(\bcurl\b[^|;&\n]*?\s(?:-b|--cookie)\s*)" + _V, r"\1" + _RED),
+    (r"(\s(?:-U|--user)[ =]?[\"']?[^\s%\"']+%)[^\s\"']+", r"\1" + _RED),                 # smbclient -U name%password
+    (r"(\bhtpasswd\b[^|;&\n]*?\s-\w*b\w*\s(?:[^|;&\n]*\s)?)" + _V + r"(?=\s*(?:$|[|;&\n]))", r"\1" + _RED),
+    (r"(\bwpa_passphrase\s+" + _V + r"\s+)" + _V, r"\1" + _RED),
+    (r"(\b(?:vault|bw|op|gh|glab|tailscale|cloudflared|ngrok|rclone|wrangler|hcloud|pi-manager-passwd|chpasswd|smbpasswd|mkpasswd|grub-mkpasswd-pbkdf2|vncpasswd|htdigest)"
+     r"\s+(?:login|unlock|authtoken|add-authtoken|config add-authtoken|obscure)?\s*)(?!-|login|unlock|up|down|status|config|copy|sync|ls|auth)(?=[^\s|;&]*[\d.$])" + _V, r"\1" + _RED),
+    # a password sent into a program that asks for one
+    (r"(\b(?:echo|printf)\s+)[^|\n]+(\|[^\n]*?\b(?:sudo\s+(?:-\w+\s+)*-\w*S|chpasswd|passwd|openssl|smbpasswd|cryptsetup|gpg|kinit|su|docker|podman|helm|gh|vncpasswd|ssh-keygen|ssh-add|base64|faillock|"
+     r"pass|age|restic|borg|htpasswd|mkpasswd|wpa_passphrase)\b)", r"\1" + _RED + r" \2"),
+    # user:password@ and token@ in an address
+    (r"(\b[a-z][a-z0-9+.-]*://[^\s/:@\"']*:)[^\s/@\"']+(@)", r"\1" + _RED + r"\2"),
+    (r"(\bhttps?://)[^\s/:@\"']{16,}(@)", r"\1" + _RED + r"\2"),
+    (r"(\b(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1" + _RED),
+    # keys known by their shape
+    (r"\b(?:gh[oprsu]_|github_pat_|glpat-|xox[a-z]-|sk-|sk_live_|sk_test_|rk_live_|pk_live_|AIza|ya29\.|hf_|npm_|pypi-|dop_v1_|tskey-|hvs\.|eyJ[\w-]+\.eyJ|SG\.|shpat_|AGE-SECRET-KEY-)[\w.=-]{8,}", _RED),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", _RED),
+    (r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*-----|$)", _RED),
+)]
+
+
+def act_redact(cmd):
+    cmd = cmd[:8000]                                     # (what's kept is 4,000)
+    for rx, to in ACT_RED:
+        cmd = rx.sub(to, cmd)
+    return cmd
 
 
 def _act_device(ua):
@@ -525,38 +1025,125 @@ def ip_scope(ip):
     return "outside"
 
 
-def act_add(what, ip="", ua="", who="", ok=True, admin=False, unlock=None, upd=None, kind=""):
+act_running = set()                              # ids of commands that are still going on
+
+
+def _act_tail(size=256 << 10):
+    """-> (offset, [lines as bytes]) of the last part of the log (act_lock held)."""
+    with open(ACT_FILE, "rb") as fh:
+        n = fh.seek(0, 2)
+        off = max(0, n - size)
+        fh.seek(off)
+        b = fh.read()
+    if off:
+        cut = b.find(b"\n") + 1
+        off, b = off + cut, b[cut:]
+    return off, b.splitlines(True)
+
+
+def _act_retail(off, lines, i, new=None):
+    """Take line i out (or put `new` in its place), writing only from there on (act_lock held)."""
+    with open(ACT_FILE, "r+b") as fh:
+        fh.seek(off + sum(len(l) for l in lines[:i]))
+        fh.write((new or b"") + b"".join(lines[i + 1:]))
+        fh.truncate()
+
+
+def act_write(e, merge=None, window=0, stop=None, count=True, weak=False):
+    """Add an entry. merge: it takes the place of the entry with the same key less than `window` seconds old, with a count
+    (n) and the first time (t0); stop: a key whose newer entry ends that (a sign-in that worked, for wrong passwords).
+    count False: the same thing seen twice (a browser asks for one download several times), so no count; weak: it never
+    takes the place of one that isn't (a stopped download, of the one that finished)."""
+    if merge:
+        e["mk"] = merge
+    if stop:
+        e["sk"] = stop
+    if weak:
+        e["weak"] = True
+    with act_lock:
+        try:
+            if merge and os.path.exists(ACT_FILE):
+                off, lines = _act_tail()
+                for i in range(len(lines) - 1, -1, -1):
+                    if merge.encode() not in lines[i]:
+                        continue
+                    try:
+                        o = json.loads(lines[i])
+                    except ValueError:
+                        continue
+                    if stop and o.get("sk") == stop and o.get("ok"):
+                        break
+                    if o.get("mk") == merge:
+                        if 0 <= e["t"] - float(o.get("t") or 0) <= window:
+                            if weak and not o.get("weak"):
+                                return
+                            if count:
+                                e["n"], e["t0"] = int(o.get("n") or 1) + 1, o.get("t0") or o.get("t")
+                            _act_retail(off, lines, i)
+                        break
+            fd = os.open(ACT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a") as fh:
+                fh.write(json.dumps(e) + "\n")
+            if os.path.getsize(ACT_FILE) > ACT_BYTES:
+                with open(ACT_FILE, encoding="utf-8", errors="replace") as fh:
+                    keep = fh.readlines()[-ACT_MAX:]
+                size, cut = sum(len(l) for l in keep), 0
+                while cut < len(keep) and size > ACT_BYTES * 3 // 4:
+                    size -= len(keep[cut])
+                    cut += 1
+                tmp = ACT_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.writelines(keep[cut:])
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, ACT_FILE)
+        except OSError as x:
+            log("activity log:", os_msg(x))
+
+
+def act_update(eid, **kv):
+    """Fill in an entry that was written while it was still going on (a command that ran for a while)."""
+    with act_lock:
+        try:
+            off, lines = _act_tail(ACT_BYTES * 2)
+            for i in range(len(lines) - 1, -1, -1):
+                if eid.encode() in lines[i]:
+                    o = json.loads(lines[i])
+                    if o.get("id") == eid:
+                        o.update(kv)
+                        _act_retail(off, lines, i, (json.dumps({k: v for k, v in o.items() if v is not None}) + "\n").encode())
+                        return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def act_add(what, ip="", ua="", who="", ok=True, admin=False, unlock=None, upd=None, kind="", merge=None, window=0, stop=None, count=True, weak=False, **x):
     """unlock: how admin mode was on ("once" or "system": the admin password was accepted for this one change;
     "timed": unlocked for 10 minutes). Only that the password was accepted, never the password. upd: an update
-    whose changelog the page can open ({"what": "self", "sdimager" or "isoimager", "version"})."""
-    scope = ip_scope(ip)
+    whose changelog the page can open ({"what": "self" or "isoimager", "version"}). x: cat, title, facts, sys (the system
+    user it was done as), user (who was signed in) and whatever else this kind of entry has."""
+    scope = x.pop("net", None) or ip_scope(ip)             # (net="local": the Pi itself did it, there is no address)
     # an outside address gets no host name: a reverse lookup would ask a name server its owner may run
-    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip) if scope == "local" else "",
+    e = {"t": round(time.time(), 1), "what": str(what)[:300], "ip": ip, "host": act_host(ip) if ip and scope == "local" else "",
          "dev": _act_device(ua), "who": who, "ok": bool(ok), "admin": bool(admin), "kind": kind or _act_kind(ua), "net": scope}
     if admin and unlock in ("once", "system", "timed"):
         e["unlock"] = unlock
     if isinstance(upd, dict):
         e["upd"] = upd
-    line = json.dumps(e) + "\n"
-    with act_lock:
-        try:
-            fd = os.open(ACT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a") as fh:
-                fh.write(line)
-            if os.path.getsize(ACT_FILE) > 1 << 20:          # past 1 MB (about 6000 entries): keep the newest ACT_MAX
-                with open(ACT_FILE, encoding="utf-8", errors="replace") as fh:
-                    keep = fh.readlines()[-ACT_MAX:]
-                tmp = ACT_FILE + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.writelines(keep)
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, ACT_FILE)
-        except OSError as e:
-            log("activity log:", os_msg(e))
+    e.update({k: v for k, v in x.items() if v not in (None, "", [])})
+    act_write(e, merge, window, stop, count, weak)
 
 
-def act_read(offset=0, limit=25):
-    """One page of the log, newest first, with the total count and the size of the file on the Pi."""
+ACT_OLD = (("terminal", r"^Opened a terminal"), ("signin", r"sign-in|Signed (in|out)|admin (mode|password)|system drive for one|Unlocked"),
+           ("transfers", r"^(Uploaded|Downloaded as|Cancelled an upload)"), ("network", r"^(Network|Firewall) change"),
+           ("services", r"^(Service|Sent a signal)"), ("versions", r"^(Refreshed|Updated|Installed|Downloaded Ventoy)"),
+           ("drives", r"/dev/|^(SD Imager|ISOImager|Mounted|Unmounted|Ejected|Stopped writing|Applied|New partition|Set up a Ventoy)"),
+           ("settings", r"^Cleared"), ("files", r"."))
+
+
+def act_read(offset=0, limit=25, cat="", q="", user=None):
+    """One page of the log, newest first, with the total count and the size of the file on the Pi. cat, q: only this kind,
+    only entries that hold this text; user: only this user's."""
     with act_lock:
         try:
             with open(ACT_FILE, encoding="utf-8", errors="replace") as fh:
@@ -565,25 +1152,46 @@ def act_read(offset=0, limit=25):
         except OSError:
             lines, size = [], 0
     lines.reverse()
-    out = []
-    for l in lines[offset:offset + limit]:
+
+    def fix(l):
         try:
             e = json.loads(l)
         except ValueError:
-            continue
+            return None
         if not isinstance(e, dict):
-            continue
+            return None
         if e.get("net") not in ("local", "outside"):     # logged before 2.25.0: worked out from its address now
             e["net"] = ip_scope(e.get("ip"))
+        if not e.get("cat"):                             # logged before 2.28.0: from its line
+            e["cat"] = next(c for c, rx in ACT_OLD if re.search(rx, str(e.get("what") or "?")))
+            e["old"] = True
+        if e.get("run") and e.get("id") not in act_running:      # Pi-Manager was restarted while it ran
+            e.pop("run")
+            e["lost"] = True
+        for k in ("mk", "sk", "weak"):
+            e.pop(k, None)
+        return e
+    if not cat and not q and user is None:
+        return [e for e in map(fix, lines[offset:offset + limit]) if e], len(lines), size
+    q = q.lower()
+    out = []
+    for l in lines:
+        e = fix(l)
+        if not e or (cat and e["cat"] != cat) or (user is not None and e.get("user") != user):
+            continue
+        if q and q not in " ".join([str(e.get(k) or "") for k in ("what", "title", "cmd", "ip", "host", "user", "cwd")] +
+                                   [str(v) for _k, v in e.get("facts") or []]).lower():
+            continue
         out.append(e)
-    return out, len(lines), size
+    return out[offset:offset + limit], len(out), size
 
 
-def new_session(remember):
+def new_session(remember, user=""):
     t = secrets.token_urlsafe(32)
     now = time.time()
-    exp = now + (CFG["remember_days"] * 86400 if remember else CFG["session_hours"] * 3600)
-    s = {"exp": exp, "last": now, "ver": auth_rec()["salt"], "csrf": secrets.token_urlsafe(24), "remember": bool(remember), "app": VERSION}
+    _idle, hours, days = sess_cfg()
+    exp = now + (days * 86400 if remember else hours * 3600)
+    s = {"exp": exp, "last": now, "user": user, "ver": account(user)["salt"], "csrf": secrets.token_urlsafe(24), "remember": bool(remember), "app": VERSION}
     with lock:
         sessions[_th(t)] = s
     save_sessions()
@@ -593,17 +1201,18 @@ def new_session(remember):
 def get_session(t, touch=True):
     if not t:
         return None
-    rec = auth_rec()
-    if not rec:
-        return None
     k = _th(t)
     now = time.time()
+    idle = sess_cfg()[0]
     with lock:
         s = sessions.get(k)
         if not s:
             return None
-        idle_ok = s.get("remember") or now - s.get("last", 0) <= CFG["idle_timeout"]
-        if s["exp"] <= now or s.get("ver") != rec["salt"] or not idle_ok:
+        idle_ok = s.get("remember") or not idle or now - s.get("last", 0) <= idle
+        rec = account(s.get("user") or "")
+        if rec and s.get("ver") != rec["salt"] and s.get("elev_grace", 0) > now:
+            s["ver"] = rec["salt"]                       # this very sign-in is changing its own password: it stays signed in
+        if not rec or s["exp"] <= now or s.get("ver") != rec["salt"] or not idle_ok:
             sessions.pop(k, None)
             return None
         touched = touch and now - s.get("last", 0) > 60
@@ -624,7 +1233,8 @@ def end_session(t):
 # ----------------------------------------------------------------------------- admin unlock (root helper side)
 elev_tokens = {}                 # sha256(token) -> expiry
 sys_tokens = set()               # sha256(token) of admin unlocks that also opened the system drives
-REQ = threading.local()          # per request (root side): .sys = system drives unlocked for this request
+REQ = threading.local()          # per request. Root side: .sys = system drives unlocked for this request.
+#                                  Service side: .low = signed in without the right to unlock admin mode
 admin_fails, admin_recent = {}, []
 admin_glock = [0.0]
 
@@ -672,7 +1282,39 @@ class Fail(Exception):
         self.code, self.msg, self.extra = code, msg, extra
 
 
+def _private():
+    """Where Pi-Manager keeps its own files (the activity log, who is signed in, the password hashes), as parts of a path."""
+    res = []
+    for p in (STATE, os.path.dirname(CONFIG_FILE)):
+        for q in {os.path.abspath(p), os.path.realpath(p)}:
+            r = os.path.relpath(q, ROOT)
+            if r != "." and not r.startswith(".."):
+                res.append(r.split("/"))
+    return res
+
+
+def guard_private(parts, whole=False):
+    """Someone signed in without the right to unlock admin mode can't open or change those through Files. whole: the
+    request is about everything in the folder too (a zip, a move, a delete), so a folder above them is refused as well."""
+    if getattr(REQ, "low", False) and any(parts[:len(p)] == p or (whole and p[:len(parts)] == parts) for p in PRIVATE):
+        raise Fail(403, "That's where Pi-Manager keeps its own files, like the activity log and the passwords. Only a user "
+                        "who may unlock admin mode can open it.", noAdmin=True)
+
+
 def clean_rel(rel):
+    """A path from a request -> its parts. A guest's paths start at their own folder, whatever they look like: there is
+    no way to write one that leads out of it (".." is refused, and a symbolic link is never followed)."""
+    out = _clean_rel(rel)
+    j = getattr(REQ, "jail", None)
+    if j is not None:
+        if not j or any(x.startswith(".") for x in out):
+            raise Fail(403, "You can't open that.")
+        out = j + out
+    guard_private(out)
+    return out
+
+
+def _clean_rel(rel):
     rel = str(rel or "")
     if len(rel) > 4096 or re.search(r"[\x00-\x1f\x7f]", rel):
         raise Fail(400, "Invalid path.")
@@ -690,6 +1332,10 @@ def clean_rel(rel):
 
 def clean_name(name):
     name = str(name or "").strip()
+    if getattr(REQ, "jail", None) is not None and name.startswith("."):
+        raise Fail(400, "A name can't start with a dot here.")
+    if getattr(REQ, "jail", None) is not None and BIDI.search(name):
+        raise Fail(400, "That name holds hidden characters that turn text around, so it could pass for another name.")
     if (not name or name in (".", "..") or len(name.encode("utf-8", "surrogateescape")) > 255
             or NAME_BAD.search(name) or PART_RE.match(name)):
         raise Fail(400, "Invalid name: it can't be empty, \".\" or \"..\", contain / or \\ or control characters, or be over 255 bytes.")
@@ -699,6 +1345,34 @@ def clean_name(name):
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
+PRIVATE = _private()
+
+
+def share_ok(parts):
+    """May this folder be handed to guests? Not the top, not the system's folders, nothing hidden, and nothing that holds
+    Pi-Manager's own files or the home folder with the keys and start-up files of the user it runs as."""
+    p = "/" + rel_str(parts)
+    if not parts or (WHOLE and len(parts) < 2):
+        raise Fail(400, "Choose a folder further down than %s: a guest gets everything inside it." % (p if parts else "the top"))
+    if WHOLE and parts[0] in SHARE_NEVER | NO_WRITE:
+        raise Fail(400, "/%s belongs to the system and can't be shared." % parts[0])
+    if any(x.startswith(".") for x in parts):
+        raise Fail(400, "A hidden folder can't be shared.")
+    try:
+        home = os.path.relpath(os.path.realpath(pwd.getpwuid(int(CFG.get("svc_uid") or os.getuid())).pw_dir), ROOT).split("/")
+    except (KeyError, ValueError):
+        home = None
+    if home and home[:len(parts)] == parts:
+        raise Fail(400, "%s holds the settings and keys of the user Pi-Manager runs as. Choose or make a folder inside it." % p)
+    if any(parts[:len(x)] == x or x[:len(parts)] == parts for x in PRIVATE):
+        raise Fail(400, "%s holds Pi-Manager's own files, so it can't be shared." % p)
+
+
+def in_jail(parts):
+    j = getattr(REQ, "jail", None)
+    return j is None or (len(j) > 0 and parts[:len(j)] == j)
+
+
 def guard_write(parts):
     if WHOLE and parts and parts[0] in NO_WRITE:
         raise Fail(403, "/%s is protected and can't be changed from here." % parts[0])
@@ -706,9 +1380,12 @@ def guard_write(parts):
 
 def guard_remove(parts):
     guard_write(parts)
+    guard_private(parts, True)
+    if getattr(REQ, "jail", None) is not None and len(parts) <= len(REQ.jail):
+        raise Fail(403, "The shared folder itself can't be deleted or renamed.")
     if WHOLE and len(parts) <= 1:
         raise Fail(403, "Top-level folders like /%s can't be deleted, moved or renamed from here." % parts[0])
-    if parts == clean_rel(CFG["home"]):
+    if parts == _clean_rel(CFG["home"]):
         raise Fail(403, "Your home folder can't be deleted, moved or renamed from here.")
 
 
@@ -723,6 +1400,8 @@ def open_dir(parts):
     """Open ROOT/parts as a directory fd, one component at a time, never following a symlink."""
     if WHOLE and parts and parts[0] in NO_GO:
         raise Fail(403, "/%s holds kernel files and is off limits here." % parts[0])
+    if not in_jail(parts) and list(parts) != REQ.jail[:-1]:        # (its parent only to look up the folder's own name)
+        raise Fail(403, "You can't open that.")
     fd = os.open(ROOT, O_DIR)
     try:
         for seg in parts:
@@ -750,6 +1429,8 @@ class Entry(object):
     def __init__(self, parts):
         if not parts:
             raise Fail(400, "The top folder cannot be changed.")
+        if not in_jail(parts):
+            raise Fail(403, "You can't open that.")
         self.parts = parts
         self.name = parts[-1]
         self.dfd = open_dir(parts[:-1])
@@ -934,6 +1615,36 @@ def zip_public(j):
     return {k: j.get(k) for k in keys}
 
 
+NOT_YOURS = "you don't have permission to change it, so copying it out needs admin mode"
+
+
+def may_take(dfd, name, st):
+    """Getting a file out (download, zip, compress, copy, extract, move to another drive) takes the same right as changing
+    it: being able to read it isn't enough. Admin mode may take everything, and a guest what is in the shared folder.
+    st: the file's own lstat, never a link's target."""
+    if ADMIN or getattr(REQ, "jail", None) is not None or st.st_uid == os.geteuid():      # (its owner can always make it writable)
+        return True
+    try:
+        if os.access(name, os.W_OK, dir_fd=dfd):
+            return True
+        if not os.fstatvfs(dfd).f_flag & os.ST_RDONLY:
+            return False
+    except OSError:
+        return False
+    # A drive nobody can write to at the moment (a disc, a card with its lock on): go by the file's permissions. Discs
+    # give nobody the right to write; those files are free to copy.
+    m = stat.S_IMODE(st.st_mode)
+    return not m & 0o222 or bool(m & 0o002) or bool(m & 0o020 and (st.st_gid == os.getegid() or st.st_gid in os.getgroups()))
+
+
+def need_take(dfd, name, what):
+    """Refuse before anything starts when a chosen file or folder isn't the user's to take."""
+    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISLNK(st.st_mode) and not may_take(dfd, name, st):
+        raise Fail(403, 'You don\'t have permission to change "%s", so you can\'t %s it either. %s' % (
+            name, what, "That takes admin mode, which your user isn't allowed to unlock." if getattr(REQ, "low", False) else "Unlock admin mode first."))
+
+
 def _zip_walk(dfd, name, arc, j, visit):
     """Walk name inside dfd without following links. visit(kind, dfd, name, arc, st) for each entry."""
     if j["cancel"]:
@@ -949,6 +1660,8 @@ def _zip_walk(dfd, name, arc, j, visit):
     if stat.S_ISLNK(st.st_mode):
         return visit("link", dfd, name, arc, st)
     if stat.S_ISREG(st.st_mode):
+        if not may_take(dfd, name, st):
+            return _zip_skip(j, arc, None, NOT_YOURS)
         return visit("file", dfd, name, arc, st)
     if not stat.S_ISDIR(st.st_mode):                          # sockets, pipes, devices: never read (a pipe would hang)
         return _zip_skip(j, arc, None, "not a regular file")
@@ -1160,7 +1873,11 @@ def zipdl_write(zf, src, items, skipped):
     what's in them. Links, special files and what can't be read are left out and listed in skipped."""
     j = {"cancel": False, "phase": "scan", "skipped": [], "skippedN": 0, "skippedSome": False}
 
+    jail = getattr(REQ, "jail", None) is not None         # a guest: hidden files aren't there for them, nor are links
+
     def add(kind, dfd, name, arc, st):
+        if jail and (kind == "link" or arc.startswith(".") or "/." in arc):
+            return
         if kind == "link":
             skipped.append("%s (a symbolic link, which isn't followed)" % arc)
             return
@@ -1512,6 +2229,8 @@ def _copy_tree(j, sdfd, sname, ddfd, dname, top_dev, arc):
         j["links"] += 1
         return True
     if stat.S_ISREG(st.st_mode):
+        if not may_take(sdfd, sname, st):
+            return _move_skip(j, arc, NOT_YOURS)
         try:
             src = os.open(sname, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=sdfd)
         except OSError as e:
@@ -1881,7 +2600,6 @@ def _7z_env():
 
 
 try:
-    import ctypes
     _libc = ctypes.CDLL(None, use_errno=True)
 except (ImportError, OSError):
     _libc = None
@@ -2974,7 +3692,7 @@ _ver_cache = {"t": 0, "v": None, "key": None}
 def _ver_key():
     """Changes when a package is installed or upgraded, or a Ventoy version is added or removed."""
     k = []
-    for f in ("/var/lib/dpkg/status", VENTOY_HOME, SDIMG_BIN, ISOIMG_BIN):
+    for f in ("/var/lib/dpkg/status", VENTOY_HOME, ISOIMG_BIN):
         try:
             k.append(os.stat(f).st_mtime_ns)
         except OSError:
@@ -3002,7 +3720,7 @@ def versions():
     v = {"fileManager": VERSION, "lighttpd": m.group(1) if m else None, "ventoy": vt["version"] if vt else None,
          "python": platform.python_version(), "sevenZip": (_7z.get("ver") or "installed") if z else None,
          "sevenZipKind": ("p7zip" if _7z.get("p7zip") else "7-Zip") if z else None,
-         "sdimager": tool_installed("sdimager"), "isoimager": tool_installed("isoimager")}
+         "isoimager": tool_installed("isoimager")}
     _ver_cache.update(t=now, v=v, key=key)
     return dict(v)
 
@@ -3018,18 +3736,17 @@ COMPONENTS = [  # (package, label, what it's for)
     ("7zip", "7-Zip", "making and opening .7z files"),
     ("p7zip-full", "7-Zip (p7zip)", "making and opening .7z files"),
     ("curl", "curl", "downloading Ventoy"),
-    ("parted", "parted", "Partition Manager"),
-    ("fdisk", "fdisk", "partition tables (sfdisk)"),
-    ("util-linux", "util-linux", "lsblk, mount, partx"),
-    ("e2fsprogs", "e2fsprogs", "ext4 (format, resize, check)"),
+    ("parted", "parted", "Partition Manager and SD Imager"),
+    ("util-linux", "util-linux", "listing and mounting drives"),
+    ("e2fsprogs", "e2fsprogs", "ext4 in Partition Manager and SD Imager"),
     ("dosfstools", "dosfstools", "FAT32"),
     ("exfatprogs", "exfatprogs", "exFAT"),
     ("ntfs-3g", "ntfs-3g", "NTFS"),
     ("udisks2", "udisks2", "safely removing drives (optional)"),
     ("ufw", "ufw", "the firewall (Network \u2192 Firewall and Rules)"),
     ("miniupnpc", "miniupnpc (upnpc)", "the router check (Network \u2192 Firewall \u2192 Router (UPnP))"),
-    ("gdisk", "gdisk", "GPT cards in SD Imager"),
     ("zstd", "zstd", "zstd-compressed backups in SD Imager"),
+    ("xz-utils", "xz", "xz-compressed backups in SD Imager"),
     ("wimtools", "wimtools", "Windows ISOs on USB sticks in ISOImager"),
     ("xorriso", "xorriso", "making ISOs in ISOImager"),
     ("mtools", "mtools", "UEFI-bootable ISOs in ISOImager"),
@@ -3038,7 +3755,7 @@ COMPONENTS = [  # (package, label, what it's for)
     ("gnupg", "GnuPG", "checking signatures in ISOImager"),
     ("gddrescue", "GNU ddrescue", "scratched discs in ISOImager (rescue mode)"),
 ]
-OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "gdisk", "zstd",
+OPTIONAL = {"lighttpd-mod-openssl", "p7zip-full", "7zip", "udisks2", "exfatprogs", "ntfs-3g", "dosfstools", "curl", "ufw", "miniupnpc", "zstd", "xz-utils",
             "wimtools", "xorriso", "mtools", "isolinux", "genisoimage", "gnupg", "gddrescue"}
 VENTOY_SRC = {"latest_api": "https://api.github.com/repos/ventoy/Ventoy/releases/latest",
               "latest_page": "https://github.com/ventoy/Ventoy/releases/latest",
@@ -3333,7 +4050,7 @@ def apt_lists_time():
 #    what it would add, dependencies included, in a simulated install (apt-get -s: no root needed, nothing changes):
 #    one for everything missing, so a dependency two add-ons share counts once in the total, and each add-on's own
 #    share is what it needs out of that. Sizes are apt's Installed-Size (approximate, as apt says) and download Size.
-#    SD Imager and ISOImager: the size of their script on GitHub (one plain-file question an hour, not the API).
+#    ISOImager: the size of its script on GitHub (one plain-file question an hour, not the API).
 #    Worked out in the background and kept until dpkg or apt's package lists change.
 _size_state = {"key": None, "v": None, "busy": False, "tools": {}}
 
@@ -3499,7 +4216,7 @@ upd_job = {}          # the one package / Ventoy update job (root helper)
 
 
 # Each update job says where it is, for Notifications and for its row on the Versions card (since 2.27.0):
-#   item  which row it's working on: "self", "ventoy", "sdimager", "isoimager" or "apt" (the packages in pkgs)
+#   item  which row it's working on: "self", "ventoy", "isoimager" or "apt" (the packages in pkgs)
 #   step  check, download, verify, install or restart; phase is the same in words, as it happens
 #   pct   a real percentage when one is known (apt's own, bytes of a download whose size the server sent, files
 #         checked), else None; done/total: bytes downloaded and the download's size (total None when not sent)
@@ -3512,9 +4229,34 @@ def _upd_step(j, step, phase, item=None, pct=None):
     j["step"], j["phase"], j["pct"], j["done"], j["total"] = step, phase, pct, None, None
 
 
+def _upd_each(j, steps):
+    """Run several parts of one job, one after the other: [(row, name, function)]. The downloads from GitHub come first,
+    one at a time, and the apt packages after them, all together. A part that fails doesn't stop the others; the job
+    then ends saying which ones did. -> True if everything worked."""
+    j["fails"], logs = [], []
+    for key, name, fn in steps:
+        _upd_step(j, "check", "Starting with %s\u2026" % name, item=key)
+        j["log"] = ""
+        try:
+            fn(j)
+        except Fail as e:
+            j["fails"].append({"item": key, "name": name, "error": e.msg})
+            _jlog(j, "  " + e.msg)
+        logs.append("== %s\n%s" % (name, (j.get("log") or "").strip()))
+        j["log"] = "\n".join(logs)[-12000:]
+    bad = {f["item"] for f in j["fails"]}
+    j["itemsDone"] = [k for k in j.get("itemsDone", []) if k not in bad]
+    return not bad
+
+
 def _upd_run(j, fn):
     try:
         fn(j)
+        bad = j.get("fails") or []
+        if bad:
+            ok = [k for k in j.get("items") or [] if k not in {f["item"] for f in bad} and (k in j["itemsDone"] or k == j.get("item"))]
+            j["itemsDone"] = ok
+            raise Fail(500, " ".join("%s: %s" % (f["name"], f["error"].rstrip(".") + ".") for f in bad) + (" The rest worked." if ok else ""))
         j["state"] = "done"
         if j.get("item") and j["item"] not in j.setdefault("itemsDone", []):
             j["itemsDone"].append(j["item"])
@@ -3593,13 +4335,34 @@ def _apt(j, argv, what, timeout, verb=None):
                                           if busy else "%s failed: %s" % (what, out.strip().splitlines()[-1][:300] if out.strip() else "exit code %d" % p.returncode)))
 
 
+apt_fresh = {"t": 0}                     # when this helper last refreshed the package lists
+
+
 def apt_refresh_run(j):
     j["items"] = []
     _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
+    apt_fresh["t"] = time.time()
+
+
+def _apt_lists(j):
+    """Refresh the package lists before installing, unless that was just done. Installing from old lists gets an older
+    build of a package, and its update then shows up right away (ntfs-3g 2022.10.3 has had several builds of the same
+    version). No internet or a broken source isn't a reason to stop: apt says so itself if it matters."""
+    if time.time() - apt_fresh["t"] < 600:
+        return
+    try:
+        _upd_step(j, "check", "Refreshing the package lists\u2026", item="apt")
+        _apt(j, ["apt-get", "update", "-q"], "apt update", 600)
+        apt_fresh["t"] = time.time()
+    except Fail as e:
+        if e.code in (409, 501):
+            raise
+        log("apt update before installing failed:", e.msg)
 
 
 def apt_upgrade_run(j, pkgs=None):
     j.setdefault("items", ["apt"])
+    _apt_lists(j)
     _apt(j, ["apt-get", "install", "-y", "-q", "--only-upgrade", "--no-install-recommends",
              "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Updating")
 
@@ -3607,6 +4370,7 @@ def apt_upgrade_run(j, pkgs=None):
 def apt_install_run(j, pkgs=None):
     """Install add-ons that aren't there yet (from the dashboard's Versions card)."""
     j.setdefault("items", ["apt"])
+    _apt_lists(j)
     _apt(j, ["apt-get", "install", "-y", "-q", "--no-install-recommends",
              "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"] + (pkgs or j["pkgs"]), "apt", 1800, "Installing")
 
@@ -3716,6 +4480,39 @@ def self_update_status():
         return st if isinstance(st, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _dir_in_use(d):
+    """True while any running program works from inside this folder."""
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                c = os.readlink("/proc/%s/cwd" % p)
+            except OSError:
+                continue
+            if c == d or c.startswith(d + "/"):
+                return True
+    return False
+
+
+def self_update_tidy():
+    """The update that installed this version ran from an unpacked copy in SELF_DIR. Once its setup has ended, that goes.
+    Only what was there when this helper started, so never the copy of an update started later, and never a folder that
+    a running program still works from."""
+    try:
+        old = [os.path.join(SELF_DIR, n) for n in os.listdir(SELF_DIR) if n.startswith("x-")]
+    except OSError:
+        return
+    for _ in range(120):
+        if (self_update_status() or {}).get("state") != "running":
+            busy = [d for d in old if _dir_in_use(d)]
+            for d in old:
+                if d not in busy:
+                    shutil_rmtree(d)
+            old = busy
+        if not old:
+            return
+        time.sleep(5)
 
 
 def _self_status(**kv):
@@ -4042,6 +4839,119 @@ THROTTLE_BITS = [(0, "under_voltage"), (1, "freq_capped"), (2, "throttled"), (3,
                  (16, "under_voltage_seen"), (17, "freq_capped_seen"), (18, "throttled_seen"), (19, "temp_limit_seen")]
 
 
+def ipv4_addrs():
+    """interface -> its IPv4 addresses, asked from the kernel directly. (The `ip` command needs netlink sockets, which this
+    service's sandbox doesn't let it open, so the dashboard always said there was no IPv4 address.)"""
+    res = {}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            n = 256 * 40
+            buf = bytearray(n)
+            addr = (ctypes.c_char * n).from_buffer(buf)
+            ln = struct.unpack("iP", fcntl.ioctl(sk.fileno(), 0x8912, struct.pack("iP", n, ctypes.addressof(addr))))[0]     # SIOCGIFCONF
+        size = 16 + max(struct.calcsize("P") * 2 + 8, 16)            # struct ifreq: the name, then a union with a struct ifmap
+        for o in range(0, min(ln, n) - 23, size):
+            name = bytes(buf[o:o + 16]).split(b"\0", 1)[0].decode("utf-8", "replace").split(":")[0]
+            ip = socket.inet_ntoa(bytes(buf[o + 20:o + 24]))
+            if name != "lo" and ip != "0.0.0.0" and ip not in res.setdefault(name, []):
+                res[name].append(ip)
+    except (OSError, struct.error, ValueError):
+        pass
+    return res
+
+
+def disk_io():
+    """Every drive with what it has read and written since the Pi started, for the dashboard's Storage Activity."""
+    res = []
+    sysd = set()
+    for kn, mnt, _fs, _src in mounts():
+        if kn and mnt in ("/", "/boot", "/boot/firmware", "/usr", "/var"):
+            sysd |= parent_disks(kn)
+    for line in _read("/proc/diskstats").splitlines():
+        f = line.split()
+        if len(f) < 14 or not DISK_RE.match(f[2]) or f[2].startswith("loop"):
+            continue
+        n = f[2]
+        b = "/sys/block/" + n
+        size = _sys(b + "/size", "0")
+        if not size.isdigit() or int(size) == 0:                     # an empty card reader
+            continue
+        usb = "/usb" in os.path.realpath(b)
+        kind = ("nvme" if n.startswith("nvme") else "sd" if n.startswith("mmcblk") else
+                "hdd" if _sys(b + "/queue/rotational") == "1" and not n.startswith(("vd", "xvd")) else "usb" if usb else "ssd")
+        res.append({"name": n, "model": (_sys(b + "/device/model") or _sys(b + "/device/name"))[:60], "size": int(size) * 512, "kind": kind, "usb": usb,
+                    "system": n in sysd, "read": int(f[5]) * 512, "write": int(f[9]) * 512, "busy": int(f[12]), "now": int(f[11]),
+                    "asleep": _sys(b + "/device/power/runtime_status") == "suspended"})
+    return sorted(res, key=lambda d: (not d["system"], d["name"]))
+
+
+# Is a hard disk spun down? The ATA command CHECK POWER MODE answers that without waking it (what hdparm -C does), also
+# through most USB enclosures. Asked only by the root helper, only for hard disks the system doesn't run from, and only
+# when nothing was read or written since the last time; a drive that doesn't know the command isn't asked again.
+POWER_PY = r"""
+import ctypes, fcntl, os, sys
+class H(ctypes.Structure):
+    _fields_ = [("iid", ctypes.c_int), ("dir", ctypes.c_int), ("cl", ctypes.c_ubyte), ("ml", ctypes.c_ubyte), ("iov", ctypes.c_ushort),
+                ("dl", ctypes.c_uint), ("dp", ctypes.c_void_p), ("cp", ctypes.c_void_p), ("sp", ctypes.c_void_p), ("to", ctypes.c_uint),
+                ("fl", ctypes.c_uint), ("pid", ctypes.c_int), ("up", ctypes.c_void_p), ("st", ctypes.c_ubyte), ("ms", ctypes.c_ubyte),
+                ("mg", ctypes.c_ubyte), ("sl", ctypes.c_ubyte), ("hs", ctypes.c_ushort), ("ds", ctypes.c_ushort), ("rs", ctypes.c_int),
+                ("du", ctypes.c_uint), ("inf", ctypes.c_uint)]
+def ask(dev):
+    cdb = (ctypes.c_ubyte * 16)(0x85, 3 << 1, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xE5, 0)
+    sb = (ctypes.c_ubyte * 32)()
+    h = H(iid=ord("S"), dir=-1, cl=16, ml=32, cp=ctypes.addressof(cdb), sp=ctypes.addressof(sb), to=5000)
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, 0x2285, h)
+    finally:
+        os.close(fd)
+    b = bytes(sb)
+    if b[0] & 0x7f in (0x72, 0x73) and b[7] >= 14 and b[8] == 9 and not b[21] & 1:
+        c = b[13]
+    elif b[0] & 0x7f in (0x70, 0x71) and b[12] == 0 and b[13] == 0x1d and not b[4] & 1:
+        c = b[6]
+    else:
+        return "?"
+    return "sleeping" if c in (0, 1, 0x40) else "awake"
+for n in sys.argv[1:]:
+    try:
+        print(n, ask("/dev/" + n))
+    except Exception:
+        print(n, "?")
+"""
+_power = {"t": 0.0, "v": {}, "io": {}, "no": {}}
+
+
+def disk_power():
+    now = time.time()
+    with lock:
+        if now - _power["t"] < 45:
+            return _power["v"]
+        _power["t"] = now
+    want, io_, v = [], {}, {}
+    for d in disk_io():
+        n = d["name"]
+        io_[n] = (d["read"], d["write"])
+        if d["kind"] != "hdd" or d["system"] or _power["no"].get(n, 0) >= 2:
+            continue
+        if _power["io"].get(n) not in (None, io_[n]) or n in disk_busy:
+            v[n] = "awake"
+        else:
+            want.append(n)
+    if want:
+        code, out = run_root([sys.executable or "/usr/bin/python3", "-I", "-c", POWER_PY] + want, timeout=30, ok=None)
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) == 2 and f[0] in want:
+                if f[1] == "?":
+                    _power["no"][f[0]] = _power["no"].get(f[0], 0) + 1
+                else:
+                    v[f[0]] = f[1]
+                    _power["no"].pop(f[0], None)
+    _power["io"], _power["v"] = io_, v
+    return v
+
+
 def sysinfo():
     now = time.time()
     d = {"time": int(now), "hostname": socket.gethostname()}
@@ -4158,12 +5068,7 @@ def sysinfo():
         pnet, pt = _prev["net"], _prev["t"]
         _prev["net"], _prev["t"] = net, now
     ifs = []
-    ips = {}
-    out = _cmd(["ip", "-o", "-4", "addr", "show"], 30) or ""
-    for line in out.splitlines():
-        f = line.split()
-        if len(f) > 3 and f[2] == "inet":
-            ips.setdefault(f[1], []).append(f[3].split("/")[0])
+    ips = ipv4_addrs()
     for name, (rx, tx) in sorted(net.items()):
         e = {"name": name, "rx": rx, "tx": tx, "ips": ips.get(name, [])}
         if pnet and name in pnet and now > pt:
@@ -4171,6 +5076,7 @@ def sysinfo():
             e["txRate"] = max(0, (tx - pnet[name][1]) / (now - pt))
         ifs.append(e)
     d["net"] = ifs
+    d["io"], d["ioT"] = disk_io(), time.monotonic()
 
     failed = _cmd(["systemctl", "--failed", "--no-legend", "--plain"], 30)
     d["failedUnits"] = [l.split()[0] for l in failed.splitlines() if l.strip()] if failed is not None else None
@@ -4686,8 +5592,8 @@ def pm_op(disk, d):
         before = {p["partn"] for p in info["parts"]}
         name = _label(fs or "ext4", d.get("label")) or "data"
         hint = {"ext4": "ext4", "fat32": "fat32", "exfat": "ntfs", "ntfs": "ntfs"}.get(fs, "ext4")
-        run_root(["parted", "-s", disk["path"], "unit", "B", "mkpart"] +
-                 (['"%s"' % name] if info["table"] == "gpt" else ["primary"]) + [hint, str(s), str(e)])   # quoted: names may have spaces
+        parted_run(disk["path"], ["unit", "B", "mkpart"] + (['"%s"' % name] if info["table"] == "gpt" else ["primary"]) +
+                   [hint, str(s), str(e)])                      # quoted: names may have spaces
         new = [p["partn"] for p in parted_info(disk["path"])["parts"] if p["partn"] not in before]
         if not new:
             raise Fail(500, "The partition wasn't created.")
@@ -4696,14 +5602,14 @@ def pm_op(disk, d):
         _wait_parts(disk["name"], len(before) + 1)
         dev = part_path(disk["name"], n)
         if fs:
-            set_part_type(disk, n, fs)
             make_fs(dev, fs, d.get("label"))
+            set_part_type(disk, n, fs)                         # (after it: older parteds go by the file system they find)
         return {"partn": n, "path": dev}
     p = pm_part(disk, d)
     if op == "delete":
         _free_to_change(disk, p, "deleted")
         run_root(["wipefs", "-a", p["path"]], ok=None)
-        run_root(["parted", "-s", disk["path"], "rm", str(p["partn"])])
+        parted_run(disk["path"], ["rm", p["partn"]])
         _reread(disk)
         _wait_parts(disk["name"], len(disk["parts"]) - 1)
         return {}
@@ -4712,8 +5618,8 @@ def pm_op(disk, d):
         if fs not in FS_TOOLS:
             raise Fail(400, "Choose a file system.")
         _free_to_change(disk, p, "formatted")
-        set_part_type(disk, p["partn"], fs)
         make_fs(p["path"], fs, d.get("label"))
+        set_part_type(disk, p["partn"], fs)
         return {}
     if op == "flag":
         flag, on = d.get("flag"), bool(d.get("on"))
@@ -4721,7 +5627,7 @@ def pm_op(disk, d):
         if flag not in FLAGS[table]:
             raise Fail(400, "That flag doesn't exist on %s drives." % ("GPT" if table == "gpt" else "MBR"))
         _free_to_change(disk, p, "changed")
-        run_root(["parted", "-s", disk["path"], "set", str(p["partn"]), flag, "on" if on else "off"])
+        parted_run(disk["path"], ["set", p["partn"], flag, "on" if on else "off"])
         return {}
     if op == "resize":
         try:
@@ -4739,8 +5645,6 @@ def pm_resize(disk, p, want):
     if fs not in ("ext4", "ext3", "ext2", "ntfs"):
         raise Fail(400, "Resizing works for ext4 and NTFS partitions%s." %
                    (" (this one is %s)" % fs if fs else " (this one has no file system)"))
-    if not tool("sfdisk"):
-        raise Fail(501, "sfdisk isn't installed. Re-run setup to add the disk tools.")
     info = parted_info(disk["path"])
     cur = [x for x in info["parts"] if x["partn"] == p["partn"]][0]
     new_end = (cur["start"] + want) // MIB * MIB - 1
@@ -4760,7 +5664,6 @@ def pm_resize(disk, p, want):
         limit = (_gpt_end(disk["size"], disk["logsec"]) if info["table"] == "gpt" else disk["size"]) - 1
         if new_end > limit:
             raise Fail(400, "That's past the end of the drive.")
-    sectors = new_size // disk["logsec"]
     if fs.startswith("ext"):
         run_root(["e2fsck", "-f", "-y", p["path"]], ok=(0, 1), timeout=7200)
         if not grow:
@@ -4768,10 +5671,10 @@ def pm_resize(disk, p, want):
             m = re.search(r"minimum size of the filesystem:\s*(\d+)", out, re.I)
             bs = run_root(["dumpe2fs", "-h", p["path"]], ok=None)[1]
             b = re.search(r"Block size:\s*(\d+)", bs)
-            if m and b and int(m.group(1)) * int(b.group(1)) * 1.05 > new_size:
-                raise Fail(400, "The files on it need at least %s. Choose a bigger size." % _hsize(int(int(m.group(1)) * int(b.group(1)) * 1.05)))
+            if m and b and int(m.group(1)) * int(b.group(1)) > new_size:
+                raise Fail(400, "The files on it need at least %s. Choose a bigger size." % _hsize(-(-int(m.group(1)) * int(b.group(1)) // MIB) * MIB))
             run_root(["resize2fs", p["path"], "%dK" % (new_size // 1024)], timeout=7200)
-        run_root(["sfdisk", "--no-reread", "-N", str(p["partn"]), disk["path"]], input=(",%d\n" % sectors).encode())
+        parted_resize(disk["path"], p["partn"], new_end, info)
         _reread(disk)
         _wait_parts(disk["name"])
         if grow:
@@ -4787,7 +5690,7 @@ def pm_resize(disk, p, want):
                 raise Fail(400, "The files on it need at least %s. Choose a bigger size." % _hsize(int(m.group(1))) if m
                            else "NTFS can't be shrunk to that size: " + out.strip()[-200:])
             run_root(["ntfsresize", "-f", "-f", "-P", "-s", str(new_size), p["path"]], timeout=7200, input=b"y\n")
-        run_root(["sfdisk", "--no-reread", "-N", str(p["partn"]), disk["path"]], input=(",%d\n" % sectors).encode())
+        parted_resize(disk["path"], p["partn"], new_end, info)
         _reread(disk)
         _wait_parts(disk["name"])
         if grow:
@@ -4797,6 +5700,49 @@ def pm_resize(disk, p, want):
 
 def _gpt_end(size, logsec=512):
     return size - 34 * logsec            # the backup GPT lives in the last 33 sectors
+
+
+def fs_room(path, fs):
+    """How full a partition that isn't mounted is, from its file system's own first block: {total, used, avail} or None."""
+    try:
+        if fs in ("ext2", "ext3", "ext4"):
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                b = os.pread(fd, 1024, 1024)
+            finally:
+                os.close(fd)
+            if len(b) < 1024 or b[56:58] != b"\x53\xef":
+                return None
+
+            def u32(o):
+                return struct.unpack_from("<I", b, o)[0]
+            hi = u32(0x60) & 0x80                        # 64bit: the counts have a second half
+            bs = 1024 << min(u32(24), 6)
+            blocks = u32(4) | (u32(0x150) << 32 if hi else 0)
+            resv = u32(8) | (u32(0x154) << 32 if hi else 0)
+            free = u32(12) | (u32(0x158) << 32 if hi else 0)
+            total = blocks - min(u32(0x248), blocks // 4)      # (without what the file system keeps for itself, like df)
+            if not 0 < total or free > total:
+                return None
+            return {"total": total * bs, "used": (total - free) * bs, "avail": max(0, free - resv) * bs}
+        if fs == "vfat":
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                b = os.pread(fd, 512, 0)
+                sec, spc, rsv, nf = struct.unpack_from("<HBHB", b, 11)
+                if len(b) < 512 or b[510:] != b"\x55\xaa" or sec not in (512, 1024, 2048, 4096) or not spc or struct.unpack_from("<H", b, 22)[0]:
+                    return None                          # (FAT12 and FAT16 keep no count of free clusters)
+                info = os.pread(fd, 512, struct.unpack_from("<H", b, 48)[0] * sec)
+            finally:
+                os.close(fd)
+            clusters = (struct.unpack_from("<I", b, 32)[0] - rsv - nf * struct.unpack_from("<I", b, 36)[0]) // spc
+            free = struct.unpack_from("<I", info, 488)[0]
+            if info[:4] != b"RRaA" or free > clusters or clusters <= 0:
+                return None
+            return {"total": clusters * spc * sec, "used": (clusters - free) * spc * sec, "avail": free * spc * sec}
+    except (OSError, struct.error):
+        pass
+    return None
 
 
 def disks():
@@ -4855,6 +5801,8 @@ def disks():
                     p["used"] = (st.f_blocks - st.f_bfree) * st.f_frsize
                 except OSError:
                     pass
+            else:
+                p["room"] = fs_room(p["path"], p.get("fstype"))
             parts.append(p)
         parts.sort(key=lambda p: p["start"])
         disk["parts"] = parts
@@ -4993,13 +5941,13 @@ def _reread(disk):
     run_root(["blockdev", "--rereadpt", disk["path"]], ok=None)
     if tool("partprobe"):
         run_root(["partprobe", disk["path"]], ok=None)
-    if tool("partx") and (not tool("partprobe") or any(p.get("inUse") for p in disk.get("parts") or [])):
-        run_root(["partx", "-u", disk["path"]], ok=None)       # a drive in use: the kernel takes changes partition by partition
 
 
-def parted_info(path):
-    """parted's view: table type, sector size, partitions with flags, and free regions (bytes)."""
-    code, out = run_root(["parted", "-s", "-m", path, "unit", "B", "print", "free"], ok=None)
+def parted_info(path, direct=False):
+    """parted's view: table type, sector size, partitions with flags, and free regions (bytes). direct: in a job's own
+    process, so without a unit for it."""
+    argv = ["parted", "-s", "-m", path, "unit", "B", "print", "free"]
+    code, out = _sd_run(argv, ok=None, quiet=True) if direct else run_root(argv, ok=None)
     info = {"table": None, "parts": [], "free": []}
     lines = [l.rstrip(";") for l in out.splitlines()]
     for l in lines:
@@ -5056,12 +6004,39 @@ def make_fs(dev, fs, label):
 
 
 def set_part_type(disk, partn, fs):
-    if not tool("sfdisk"):
+    """The partition's type, to match its new file system, set with parted: its "type" command (parted 3.6), and on
+    older ones the flag that means the same on GPT, or the entry made again with the same start and end on MBR."""
+    table = "gpt" if disk.get("pttype") == "gpt" else "msdos" if disk.get("pttype") in ("dos", "msdos") else None
+    t = GPT_TYPE.get(fs) if table == "gpt" else MSDOS_TYPE.get(fs) if table else None
+    if not t:
         return
-    table = disk.get("pttype")
-    t = GPT_TYPE.get(fs) if table == "gpt" else MSDOS_TYPE.get(fs) if table in ("dos", "msdos") else None
-    if t:
-        run_root(["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", disk["path"], str(partn), t], ok=None)
+    path, n = disk["path"], str(partn)
+    try:
+        with keep_disk_id(path):
+            code, out = run_root(["parted", "-s", path, "type", n, t if table == "gpt" else "0x%02x" % int(t, 16)], ok=None)
+            if code == 0:
+                return
+            if table == "gpt":
+                cur = next((p for p in parted_info(path)["parts"] if p["partn"] == int(n)), None)
+                for f in (cur or {}).get("flags", []):
+                    if f in ("esp", "boot", "bios_grub", "msftres", "swap", "lvm", "raid", "diag", "msftdata"):
+                        run_root(["parted", "-s", path, "set", n, f, "off"], ok=None)
+                if fs != "ext4":
+                    run_root(["parted", "-s", path, "set", n, "msftdata", "on"], ok=None)
+                return
+            info = parted_info(path)
+            cur = next((p for p in info["parts"] if p["partn"] == int(n)), None)
+            nums = {p["partn"] for p in info["parts"]}
+            if not cur or int(n) > 4 or any(x not in nums for x in range(1, int(n))):
+                return                                   # (made again it would get another number; the type is only a hint)
+            hint = {"ext4": "ext4", "fat32": "fat32"}.get(fs, "ntfs")
+            run_root(["parted", "-s", "-a", "none", path, "unit", "B", "rm", n, "mkpart", "primary", hint, "%dB" % cur["start"], "%dB" % cur["end"]])
+            for f in cur["flags"]:
+                if f == "boot":
+                    run_root(["parted", "-s", path, "set", n, "boot", "on"], ok=None)
+    finally:
+        _reread(disk)
+        _wait_parts(disk["name"])
 
 
 def mount_options(fs):
@@ -5095,7 +6070,7 @@ def mount_point_for(p):
 def image_job_public(j):
     return {k: j.get(k) for k in ("id", "kind", "dev", "src", "state", "phase", "done", "total", "written", "speed", "error",
                                   "verify", "sha256", "started", "ended", "mode", "version", "before", "gpt", "secure", "log", "dismissed",
-                                  "op", "dev2", "steps", "warnings", "dest", "pct", "speedText", "boots", "rescue")}
+                                  "op", "dev2", "steps", "warnings", "dest", "pct", "speedText", "boots", "rescue", "size", "result", "nostop")}
 
 
 # ----------------------------------------------------------------------------- Ventoy (multi-ISO boot USB sticks)
@@ -5401,21 +6376,1303 @@ def ventoy_run(j):
         j["state"] = end
 
 
-# ----------------------------------------------------------------------------- SD Imager (sdimager)
-#  sdimager is a separate bash tool from its own repo (SDIMG_REPO), installed from GitHub from the dashboard's
-#  Versions card or the SD Imager page to /usr/local/sbin (since 2.23.0 it no longer comes in Pi-Manager's zip). It backs up a Pi card from a USB reader to a small image of just the used space, writes an
-#  image back (optionally growing it to fill the card), shrinks a full-size .img and verifies images. Here it
-#  always runs with --yes (the page asks first: typing the drive name for a restore). The drive the Pi starts from,
-#  and every protected drive, is refused before it starts, for a backup too (never --allow-mounted: a live copy of a
-#  running system can be inconsistent).
-SDIMG_BIN = CFG.get("sdimager_bin") or "/usr/local/sbin/sdimager"
-SDIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "sdimager.sha256")   # SHA-256 of the copy Pi-Manager installed (root-only; the uninstaller checks it)
-SDIMG_OPS = ("backup", "restore", "shrink", "verify")
+# ----------------------------------------------------------------------------- SD Imager (built in since 2.28.0)
+#  Does what you'd do by hand with GParted, with the same tools GParted runs: parted for the partition table, resize2fs
+#  for the file system (its own minimum, the one GParted shows, plus the free space you ask for: nothing hidden on top),
+#  e2image to copy only the used blocks and e2fsck to check. GParted itself is a desktop program, so a web page can't
+#  drive it. The card is never changed by a backup: it's only read, and the image file is what gets shrunk.
+#  Every job runs in a process of its own ("--sdimg-job" of this file, as its own systemd unit, in its own mount
+#  namespace), which prints its progress; Stop sends it SIGTERM and it cleans up (mounts, loop devices, a half-made file).
+SDIMG_OPS = ("backup", "restore", "shrink", "expand", "verify")
 SDIMG_IMG_EXT = (".img", ".img.gz", ".img.xz", ".img.zst")
+SD_COMP = {"gz": ("gzip", ".gz"), "xz": ("xz", ".xz"), "zstd": ("zstd", ".zst")}
+SD_EXTRA_MAX = 1 << 20                      # MiB of free space to leave: at most 1 TB
+SD_TOOLS = (("parted", "parted"), ("resize2fs", "e2fsprogs"), ("e2fsck", "e2fsprogs"), ("e2image", "e2fsprogs"), ("losetup", "mount"))
+SD_SPARSE_FS = ("ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "tmpfs", "overlay", "fuseblk", "ntfs3", "nfs", "nfs4")
+
+# What "Grow to fill the card on first boot" adds to an image: a small service that runs once and removes itself.
+SD_EXP_NAME = "pi-manager-expand"
+SD_EXP_SCRIPT = r"""#!/bin/sh
+# Grows the main partition and its file system to fill the card, once, on the first start. Added by Pi-Manager to
+# this image; it removes itself (this file, its service and the link to it) when it's done.
+T="${1:-/}"
+E="${T%/}/etc"
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+finish() {
+    rm -f "$E/systemd/system/sysinit.target.wants/pi-manager-expand.service" \
+          "$E/systemd/system/pi-manager-expand.service" "$E/pi-manager-expand"
+    sync
+    echo "pi-manager-expand: $1"
+    exit 0
+}
+dev=$(findmnt -nro MAJ:MIN "$T" | head -n 1)
+sys=$(readlink -f "/sys/dev/block/$dev")
+name=${sys##*/}
+[ -r "$sys/partition" ] || finish "the system isn't on a partition, nothing to grow"
+num=$(cat "$sys/partition")
+up=${sys%/*}
+disk=${up##*/}
+start=$(cat "$sys/start")
+end=$((start + $(cat "$sys/size")))
+total=$(cat "$up/size")
+for p in "$up"/"$disk"*/start; do
+    [ "$(cat "$p")" -gt "$start" ] && finish "another partition comes after $name, nothing to grow"
+done
+if [ $((total - end)) -gt 4096 ]; then
+    if command -v sfdisk >/dev/null; then
+        echo ',+' | sfdisk --no-reread --force -N "$num" "/dev/$disk"
+        partx -u --nr "$num" "/dev/$disk"
+    fi
+    now=$((start + $(cat "$sys/size")))
+    if [ "$now" -le "$end" ] && command -v parted >/dev/null; then
+        # parted can change the card's ID, which the system is found by, so it's put back afterwards
+        id=$(mktemp)
+        dd if="/dev/$disk" of="$id" bs=1 skip=440 count=6 status=none
+        kind=$(blkid -p -s PTTYPE -o value "/dev/$disk")
+        printf 'Yes\nFix\nYes\nFix\nYes\nFix\nYes\n' | timeout 120 parted ---pretend-input-tty "/dev/$disk" resizepart "$num" 100%
+        [ "$kind" = dos ] && dd if="$id" of="/dev/$disk" bs=1 seek=440 conv=notrunc,fsync status=none
+        rm -f "$id"
+        now=$((start + $(cat "$sys/size")))
+    fi
+    if [ "$now" -le "$end" ]; then
+        echo "pi-manager-expand: the partition didn't grow; trying again on the next start"
+        exit 1
+    fi
+fi
+resize2fs "/dev/$name" || { echo "pi-manager-expand: resize2fs failed; trying again on the next start"; exit 1; }
+finish "$name now fills the card"
+"""
+SD_EXP_UNIT = """[Unit]
+Description=Grow the main partition to fill the card (once, added by Pi-Manager)
+DefaultDependencies=no
+After=systemd-remount-fs.service systemd-udevd.service
+Before=sysinit.target shutdown.target cloud-init-local.service cloud-init.service cloud-init-main.service
+Conflicts=shutdown.target
+ConditionPathIsReadWrite=/
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /etc/pi-manager-expand
+TimeoutStartSec=30min
+StandardOutput=journal+console
+
+[Install]
+WantedBy=sysinit.target
+"""
 
 
+class SdStop(BaseException):
+    """SIGTERM: Stop was pressed (or the Pi is shutting down)."""
+
+
+def _sd_say(line):
+    sys.stdout.write(str(line) + "\n")
+    sys.stdout.flush()
+
+
+def _sd_step(text):
+    _sd_say("== " + text)
+
+
+_sd_pt = [0.0]
+
+
+def _sd_prog(done, total, force=False):
+    """Progress of the step that's running: the helper turns it into a percentage and a speed."""
+    t = time.time()
+    if force or t - _sd_pt[0] >= 0.5 or done >= total:
+        _sd_pt[0] = t
+        _sd_say("#P %d %d" % (done, max(total, 1)))
+
+
+def _sd_nostop(on):
+    """Changing a file system in place must not be cut off half-way: Stop waits until it's done."""
+    _sd_say("#N %d" % (1 if on else 0))
+
+
+def _sd_run(argv, ok=(0,), input=None, watch=None, pass_fds=(), stdin=None, stdout=None, quiet=False):
+    """Run a tool in the job -> (code, output). watch(text) gets the output as it comes (progress)."""
+    exe = tool(argv[0]) if not argv[0].startswith("/") else argv[0]
+    if not exe:
+        raise Fail(501, "%s isn't installed on the Pi. Re-run setup to add the disk tools." % argv[0])
+    if not quiet:
+        _sd_say("$ " + " ".join(a if re.match(r"^[\w@%+=:,./-]+$", a) else "'" + a.replace("'", "'\\''") + "'" for a in argv))
+    p = subprocess.Popen([exe] + list(argv[1:]), stdin=stdin if stdin is not None else subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                         stdout=stdout if stdout is not None else subprocess.PIPE, stderr=subprocess.PIPE if stdout is not None else subprocess.STDOUT,
+                         env={"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C"}, pass_fds=pass_fds, preexec_fn=_die_with_parent)
+    out = b""
+    try:
+        if input is not None:
+            p.stdin.write(input)
+            p.stdin.close()
+        fd = (p.stderr if stdout is not None else p.stdout).fileno()
+        while True:
+            r, _w, _x = select.select([fd], [], [], 0.5)
+            b = os.read(fd, 65536) if r else None
+            if b == b"":
+                break
+            if b:
+                out = (out + b)[-200000:]
+            if watch:
+                watch(out)
+        p.wait()
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    text = out.decode("utf-8", "replace")
+    if ok is not None and p.returncode not in ok:
+        lines = [l.strip() for l in re.split(r"[\r\n\x08]+", text) if l.strip()]
+        for l in lines[-6:]:
+            _sd_say("  " + l[:300])
+        if "No space left" in text:
+            raise Fail(507, "%s ran out of space. Free some, or save to a bigger drive." % argv[0])
+        raise Fail(500, "%s failed: %s" % (os.path.basename(argv[0]), (lines[-1][:300] if lines else "exit code %d" % p.returncode)))
+    return p.returncode, text
+
+
+def _parted_answer(text):
+    """What to answer parted's question (the last thing it printed), or None if it isn't asking anything."""
+    t = text.rstrip(" ")
+    m = re.search(r"([A-Za-z]+(?:/[A-Za-z]+)+)\?$", t)
+    if not m:
+        return None
+    ways, q = m.group(1).split("/"), t[:m.start()].strip().splitlines()
+    q = " ".join(x.strip() for x in q[-4:])
+    if "Fix" in ways:
+        return "Fix"                                  # the GPT's second copy isn't at the end of the drive
+    if "Yes" in ways and re.search(r"Shrinking a partition|being used", q):
+        return "Yes"                                  # the file system was made smaller first
+    if "OK" in ways and "backup GPT" in q:
+        return "OK"
+    if "Ignore" in ways and "Retry" not in ways and re.search(r"inform the kernel|properly aligned", q):
+        return "Ignore"                               # (the kernel is told right after)
+    for w in ("Cancel", "No", "Abort"):
+        if w in ways:
+            return w
+    return ways[-1]
+
+
+class keep_disk_id:
+    """parted gives an MBR drive a new disk ID when its first sector has no boot code (it writes that sector anew), and
+    a Raspberry Pi finds its system by that ID (root=PARTUUID=...), so it wouldn't start any more. This puts the ID back
+    after every change parted makes to an existing table."""
+
+    def __init__(self, path, direct=False):
+        self.path, self.direct, self.old = path, direct, None
+
+    def read(self):
+        try:
+            with open(self.path, "rb", buffering=0) as fh:
+                try:
+                    os.posix_fadvise(fh.fileno(), 0, 4096, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+                b = fh.read(512)
+        except OSError:
+            return None
+        return b if len(b) == 512 and b[510:] == b"\x55\xaa" and 0xee not in (b[450], b[466], b[482], b[498]) else None
+
+    def __enter__(self):
+        b = self.read()
+        self.old = b[440:446] if b and any(b[440:444]) else None
+        return self
+
+    def __exit__(self, *a):
+        b = self.read() if self.old else None
+        if b and b[440:446] != self.old:
+            argv = ["dd", "of=" + self.path, "bs=1", "seek=440", "conv=notrunc,fsync", "status=none"]
+            if self.direct:
+                _sd_run(argv, input=self.old, quiet=True)
+            else:
+                run_root(argv, input=self.old)
+        return False
+
+
+def parted_run(path, args):
+    """parted for an ordinary change to an existing table (script mode), keeping the drive's ID."""
+    with keep_disk_id(path):
+        return run_root(["parted", "-s", path] + [str(a) for a in args])
+
+
+def parted_change(path, args, direct=False):
+    """parted for a change it asks a question about (making a partition smaller), which its script mode refuses.
+    direct: already in a job's own process, so no unit of its own is needed."""
+    with keep_disk_id(path, direct):
+        return _parted_talk(path, args, direct)
+
+
+def _parted_talk(path, args, direct):
+    argv = [tool("parted") or "parted", "---pretend-input-tty", "-a", "none", path] + [str(a) for a in args]
+    if not tool("parted"):
+        raise Fail(501, "parted isn't installed on the Pi. Re-run setup to add the disk tools.")
+    if direct:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env={"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C"}, preexec_fn=_die_with_parent)
+    else:
+        p = popen_root(argv, stdin=True)
+    out, seen, end, n = "", 0, time.time() + 300, 0
+    fd = p.stdout.fileno()
+    try:
+        while True:
+            r, _w, _x = select.select([fd], [], [], 1)
+            if time.time() > end or n > 20:
+                p.kill()
+                raise Fail(504, "parted took too long.")
+            if not r:
+                continue
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            out += b.decode("utf-8", "replace").replace("\r", "")
+            a = _parted_answer(out[seen:])
+            if a:
+                seen, n = len(out), n + 1
+                try:
+                    p.stdin.write((a + "\n").encode())
+                    p.stdin.flush()
+                except OSError:
+                    pass
+        p.wait()
+    finally:
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    lines = [re.sub(r"\s+", " ", l).strip() for l in out.splitlines() if l.strip()]
+    errs = [l for l in lines if l.startswith("Error:")]
+    if p.returncode or errs:
+        raise Fail(500, "parted failed: %s" % ((errs or lines or ["exit code %s" % p.returncode])[-1][:300]))
+    return out
+
+
+def parted_resize(path, partn, end, info=None, direct=False):
+    """Move the end of a partition with parted (last byte: end), then check that parted really did it. A logical
+    partition's extended partition is made to fit too (bigger first, smaller after)."""
+    info = info or parted_info(path, direct)
+    cur = next((x for x in info["parts"] if x["partn"] == partn), None)
+    if not cur:
+        raise Fail(404, "Partition %s isn't in the partition table." % partn)
+    box = None
+    if info["table"] == "msdos" and partn > 4:
+        box = next((x for x in info["parts"] if x["partn"] <= 4 and x["start"] <= cur["start"] and x["end"] >= cur["end"]), None)
+    if box and end > box["end"]:
+        parted_change(path, ["unit", "B", "resizepart", box["partn"], "%dB" % end], direct)
+    if end != cur["end"]:
+        parted_change(path, ["unit", "B", "resizepart", partn, "%dB" % end], direct)
+    last = max(x["end"] for x in info["parts"] if x["partn"] > 4 and x["partn"] != partn) if box and any(
+        x["partn"] > 4 and x["partn"] != partn for x in info["parts"]) else 0
+    if box and max(end, last) < box["end"]:
+        parted_change(path, ["unit", "B", "resizepart", box["partn"], "%dB" % max(end, last)], direct)
+    now = next((x for x in parted_info(path, direct)["parts"] if x["partn"] == partn), None)
+    if not now or now["start"] != cur["start"] or now["end"] != end:
+        raise Fail(500, "parted didn't move the end of partition %d to where it should be." % partn)
+
+
+def gpt_fit(fd, total, ss=512):
+    """Put a GPT table's second copy at the end of a drive or image of `total` bytes (parted can't do it when the end
+    was cut off). Nothing else in the table changes. -> False if there's no GPT."""
+    h = bytearray(os.pread(fd, ss, ss))
+    if h[:8] != b"EFI PART":
+        return False
+    hs = struct.unpack_from("<I", h, 12)[0]
+    if not 92 <= hs <= ss:
+        raise Fail(400, "The partition table is damaged.")
+    crc = struct.unpack_from("<I", h, 16)[0]
+    chk = bytearray(h[:hs])
+    chk[16:20] = b"\0\0\0\0"
+    if zlib.crc32(bytes(chk)) & 0xffffffff != crc:
+        raise Fail(400, "The partition table is damaged (its checksum is wrong).")
+    old_alt, elba = struct.unpack_from("<Q", h, 32)[0], struct.unpack_from("<Q", h, 72)[0]
+    num, esz, ecrc = struct.unpack_from("<III", h, 80)
+    if not 1 <= num <= 1024 or not 128 <= esz <= 4096:
+        raise Fail(400, "The partition table is damaged.")
+    ents = os.pread(fd, num * esz, elba * ss)
+    if zlib.crc32(ents) & 0xffffffff != ecrc:
+        raise Fail(400, "The partition table is damaged (its checksum is wrong).")
+    esec = -(-num * esz // ss)
+    last = total // ss - 1
+    used = max([struct.unpack_from("<Q", ents, i * esz + 40)[0] for i in range(num) if ents[i * esz:i * esz + 16] != b"\0" * 16] or [0])
+    if last - esec - 1 < used:
+        raise Fail(500, "There's no room for the second copy of the partition table.")
+
+    def head(me, alt, at):
+        x = bytearray(h)
+        struct.pack_into("<QQ", x, 24, me, alt)
+        struct.pack_into("<Q", x, 48, last - esec - 1)
+        struct.pack_into("<Q", x, 72, at)
+        x[16:20] = b"\0\0\0\0"
+        struct.pack_into("<I", x, 16, zlib.crc32(bytes(x[:hs])) & 0xffffffff)
+        return bytes(x)
+    os.pwrite(fd, ents.ljust(esec * ss, b"\0"), (last - esec) * ss)
+    os.pwrite(fd, head(last, 1, last - esec), last * ss)
+    os.pwrite(fd, head(1, last, elba), ss)
+    if old_alt < last and old_alt > used and os.pread(fd, 8, old_alt * ss) == b"EFI PART" and old_alt < last - esec:
+        os.pwrite(fd, b"\0" * ss, old_alt * ss)       # the old copy, now in the middle of the free space
+    m = bytearray(os.pread(fd, ss, 0))
+    if m[510:512] == b"\x55\xaa" and m[446 + 4] == 0xee:
+        struct.pack_into("<I", m, 446 + 12, min(last, 0xffffffff))
+        os.pwrite(fd, bytes(m), 0)
+    os.fsync(fd)
+    return True
+
+
+class SdJob:
+    """One SD Imager job, in its own process."""
+
+    def __init__(self, spec):
+        self.s = spec
+        self.loops, self.mnts, self.fds = [], [], []
+        self.work = tempfile.mkdtemp(prefix="pi-manager-sd-", dir="/run" if os.access("/run", os.W_OK) else None)
+        self.part = None                              # (folder fd, name) of a half-made file to remove
+        self.warned = []
+
+    def warn(self, msg):
+        self.warned.append(msg)
+        _sd_say("WARNING: " + msg)
+
+    # -- loop devices, mounts
+    def loop(self, fd, start=0, size=0, ro=False):
+        argv = ["losetup", "--find", "--show"] + (["--read-only"] if ro else [])
+        if start:
+            argv += ["--offset", str(start)]
+        if size:
+            argv += ["--sizelimit", str(size)]
+        _c, out = _sd_run(argv + ["/proc/%d/fd/%d" % (os.getpid(), fd)], quiet=True)
+        dev = out.strip().splitlines()[-1].strip()
+        self.loops.append(dev)
+        return dev
+
+    def unloop(self, dev):
+        if dev in self.loops:
+            for n in range(25):                       # (the kernel may still be letting go of it)
+                code, _o = _sd_run(["losetup", "-d", dev], ok=None, quiet=True)
+                if code == 0 or n == 24:
+                    break
+                time.sleep(0.2)
+            self.loops.remove(dev)
+
+    def mount(self, dev, opts, fs="ext4"):
+        d = tempfile.mkdtemp(prefix="m-", dir=self.work)
+        _sd_run(["mount", "-t", fs, "-o", opts + ",nosuid,nodev,noexec", dev, d], quiet=True)
+        self.mnts.append(d)
+        return d
+
+    def umount(self, d):
+        if d in self.mnts:
+            for n in range(25):
+                code, out = _sd_run(["umount", d], ok=None, quiet=True)
+                if code == 0:
+                    break
+                time.sleep(0.2)
+            else:
+                raise Fail(500, "Couldn't unmount the image: " + out.strip()[-200:])
+            self.mnts.remove(d)
+
+    def cleanup(self):
+        for d in list(self.mnts):
+            try:
+                _sd_run(["umount", "-l", d], ok=None, quiet=True)
+            except Exception:  # noqa
+                pass
+        for dev in list(self.loops):
+            try:
+                self.unloop(dev)
+            except Exception:  # noqa
+                pass
+        if self.part:
+            try:
+                os.unlink(self.part[1], dir_fd=self.part[0])
+            except OSError:
+                pass
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for d in os.listdir(self.work):
+            try:
+                os.rmdir(os.path.join(self.work, d))
+            except OSError:
+                pass
+        try:
+            os.rmdir(self.work)
+        except OSError:
+            pass
+
+    # -- files
+    def folder(self, parts):
+        fd = open_dir(parts)
+        self.fds.append(fd)
+        return fd
+
+    def open_img(self, parts, write=False):
+        d = self.folder(parts[:-1])
+        fd = os.open(parts[-1], (os.O_RDWR if write else os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=d)
+        self.fds.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Fail(400, "That isn't a regular file.")
+        return d, fd
+
+    def new_part(self, d, name):
+        """An empty file to work in, next to where the result goes; it gets its real name when everything worked."""
+        part = name + ".partial"
+        try:
+            st = os.stat(part, dir_fd=d, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(part, dir_fd=d)             # left behind by a power cut
+        except FileNotFoundError:
+            pass
+        fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
+        self.fds.append(fd)
+        self.part = (d, part)
+        return fd
+
+    def own(self, fd):
+        if self.s.get("uid") is not None:
+            try:
+                os.fchown(fd, int(self.s["uid"]), int(self.s["gid"]))
+            except OSError:
+                pass                                  # (FAT and exFAT have no owners)
+
+    def hash(self, fd, text):
+        _sd_step(text)
+        total, pos, h = os.fstat(fd).st_size, 0, hashlib.sha256()
+        while True:
+            b = os.pread(fd, 4 << 20, pos)
+            if not b:
+                break
+            h.update(b)
+            pos += len(b)
+            _sd_prog(pos, total)
+        return h.hexdigest()
+
+    def sidecar(self, d, name):
+        """The SHA-256 in name.sha256, if that file is there."""
+        try:
+            fd = os.open(name + ".sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=d)
+        except OSError:
+            return None
+        try:
+            t = os.read(fd, 4096).decode("utf-8", "replace")
+        finally:
+            os.close(fd)
+        m = re.match(r"\s*([0-9a-fA-F]{64})\b", t)
+        return m.group(1).lower() if m else None
+
+    def write_sidecar(self, d, name, digest):
+        n = name + ".sha256"
+        try:
+            os.unlink(n, dir_fd=d)
+        except OSError:
+            pass
+        if digest:
+            fd = os.open(n, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
+            try:
+                write_all(fd, ("%s  %s\n" % (digest, name)).encode("utf-8", "surrogateescape"))
+                self.own(fd)
+            finally:
+                os.close(fd)
+
+    # -- copying
+    def copy(self, src, dst, at, n, base=0, total=None, sparse=True):
+        """n bytes at `at` from src to dst (the same place), skipping empty stretches."""
+        total, zero, done = total or n, bytes(1 << 20), 0
+        while done < n:
+            b = os.pread(src, min(1 << 20, n - done), at + done)
+            if not b:
+                raise Fail(500, "The card stopped answering at %s. It may be failing: check it, or try another reader." % _hsize(at + done))
+            if not sparse or b != zero[:len(b)]:
+                o = 0
+                while o < len(b):
+                    o += os.pwrite(dst, b[o:], at + done + o)
+            done += len(b)
+            _sd_prog(base + done, total)
+
+    def layout(self, path):
+        info = parted_info(path, True)
+        if not info["table"] or not info["parts"]:
+            raise Fail(400, "There's no partition table on it, so it isn't a Raspberry Pi system.")
+        return info
+
+    def last_part(self, info):
+        """The partition that comes last, leaving out an extended one that only holds others."""
+        ps = info["parts"]
+        real = [p for p in ps if not (info["table"] == "msdos" and p["partn"] <= 4 and any(
+            q["partn"] > 4 and p["start"] <= q["start"] and q["end"] <= p["end"] for q in ps))]
+        return max(real, key=lambda p: p["end"])
+
+    def ext_head(self, dev):
+        code, out = _sd_run(["dumpe2fs", "-h", dev], ok=None, quiet=True)
+        g = lambda k: (re.search(r"^%s:\s*(.+?)\s*$" % k, out, re.M) or [None, ""])[1]
+        if code or not g("Block count").isdigit():
+            return None
+        return {"blocks": int(g("Block count")), "free": int(g("Free blocks") or 0), "bs": int(g("Block size")),
+                "clean": g("Filesystem state") == "clean" and "needs_recovery" not in g("Filesystem features").split()}
+
+    def fsck(self, dev, fix, text=None):
+        """e2fsck -> True if the file system is fine (or was repaired)."""
+        if text:
+            _sd_step(text)
+
+        def watch(out):
+            m = re.findall(rb"^(\d) (\d+) (\d+) ", out[-4000:], re.M)
+            if m:
+                a, b, c = (int(x) for x in m[-1])
+                if c:
+                    _sd_prog(int(((a - 1) + min(b / float(c), 1)) * 200), 1000)
+        code, out = _sd_run(["e2fsck", "-f", "-y" if fix else "-n", "-C", "1", dev], ok=None, watch=watch)
+        lines = [l for l in re.split(r"[\r\n]+", out) if l.strip() and not re.match(r"^\d+ \d+ \d+ ", l)]
+        if re.search(r"unsupported feature|get a newer version", out, re.I):
+            raise Fail(500, "This file system was made by a newer system than the one on this Pi, and its tools (e2fsprogs) can't work "
+                            "with it. Update this Pi, or do this on a Pi with the same or a newer Raspberry Pi OS.")
+        for l in lines[-3:]:
+            _sd_say("  " + l[:300])
+        if code & 0x7c or code < 0:
+            return False
+        return code == 0 or fix
+
+    def shrink_fs(self, fd, info, p, extra, auto):
+        """Make the last ext partition of the image as small as resize2fs allows, plus `extra` bytes. Steps and numbers as
+        in GParted: check, resize the file system, then move the partition's end. -> the image's new end (bytes)."""
+        dev = self.loop(fd, p["start"], p["size"])
+        if not self.fsck(dev, True, "Checking the file system in the image"):
+            raise Fail(500, "The file system in the image has errors that e2fsck couldn't repair.")
+        if auto:
+            self.add_expand(dev)
+        _sd_step("Working out the smallest size")
+        bs = self.ext_head(dev)["bs"]
+        _c, out = _sd_run(["resize2fs", "-P", dev])
+        m = re.search(r"minimum size of the filesystem:\s*(\d+)", out, re.I)
+        if not m:
+            raise Fail(500, "resize2fs didn't say how small the file system can be.")
+        need = int(m.group(1)) * bs
+        end = -(-(p["start"] + need + extra) // MIB) * MIB           # GParted rounds to a whole MiB too
+        size = end - p["start"]
+        _sd_say("  smallest size (resize2fs): %d blocks of %d = %s" % (int(m.group(1)), bs, _hsize(need)))
+        _sd_say("  plus free space: %s" % _hsize(extra))
+        if size >= p["size"]:
+            _sd_say("  that's no smaller than it is now (%s), so it stays as it is" % _hsize(p["size"]))
+            self.unloop(dev)
+            return p["end"] + 1, need, False
+
+        def watch(out):
+            t = out.rsplit(b"Begin pass", 1)[-1]
+            x, d = t.count(b"X"), t.rsplit(b"\n", 1)[-1].count(b"-")
+            if x:
+                _sd_prog(min(x, 40), max(x + d, 40))
+        _sd_step("Shrinking the file system to %s" % _hsize(size))
+        _sd_nostop(1)
+        _sd_run(["resize2fs", "-p", dev, "%dK" % (size // 1024)], watch=watch)
+        if not self.fsck(dev, True, "Checking the smaller file system"):
+            raise Fail(500, "The file system has errors after shrinking.")
+        self.unloop(dev)
+        _sd_step("Moving the partition's end (parted)")
+        img = self.loop(fd)
+        _sd_say("$ parted IMAGE unit s resizepart %d %ds" % (p["partn"], end // 512 - 1))
+        parted_resize(img, p["partn"], end - 1, info, True)
+        os.fsync(fd)
+        self.unloop(img)
+        return end, need, True
+
+    def cut(self, fd, info, end):
+        """Cut the image off right after its last partition (a GPT table keeps 1 MiB for its second copy)."""
+        total = end + MIB if info["table"] == "gpt" else end
+        total = min(total, os.fstat(fd).st_size)
+        if total < os.fstat(fd).st_size:
+            os.ftruncate(fd, total)
+        if info["table"] == "gpt":
+            gpt_fit(fd, total)
+        os.fsync(fd)
+        _sd_nostop(0)
+        return total
+
+    def report(self, fd, need=None, extra=None):
+        """The numbers GParted would show, to compare."""
+        dev = self.loop(fd, ro=True)
+        info = parted_info(dev, True)
+        self.unloop(dev)
+        for p in info["parts"]:
+            _sd_say("  partition %d: start %d, end %d, %d sectors (%s)" % (p["partn"], p["start"] // 512, p["end"] // 512, p["size"] // 512, _hsize(p["size"])))
+        size = os.fstat(fd).st_size
+        _sd_say("  image: %d sectors (%s)" % (size // 512, _hsize(size)))
+        _sd_say("#R " + json.dumps({"size": size, "min": need, "extra": extra, "parts": [
+            {"n": p["partn"], "start": p["start"] // 512, "end": p["end"] // 512, "size": p["size"]} for p in info["parts"]]}))
+
+    # -- growing on the first start
+    def add_expand(self, dev, only=False):
+        _sd_step("Adding the first-start growing")
+        m = self.mount(dev, "rw")
+
+        def at(parts, make=False):                    # one folder at a time, never through a link: it's someone's system
+            fd = os.open(m, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for x in parts:
+                try:
+                    if make:
+                        try:
+                            os.mkdir(x, 0o755, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                    n = os.open(x, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                except OSError:
+                    os.close(fd)
+                    return None
+                os.close(fd)
+                fd = n
+            return fd
+
+        def put(d, name, text, mode):
+            tmp = "." + name + ".new"
+            try:
+                os.unlink(tmp, dir_fd=d)
+            except OSError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=d)
+            try:
+                write_all(fd, text.encode())
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(tmp, name, src_dir_fd=d, dst_dir_fd=d)
+        fds = []
+        try:
+            sysd = None
+            for x in (["usr", "lib", "systemd"], ["lib", "systemd"]):
+                sysd = at(x)
+                if sysd is not None:
+                    fds.append(sysd)
+                    break
+            etc, unit = at(["etc"]), at(["etc", "systemd", "system"])
+            fds += [x for x in (etc, unit) if x is not None]
+            if sysd is None or etc is None or unit is None:
+                msg = "The last partition doesn't hold a Raspberry Pi OS system (or another one with systemd), so it can't be made to grow on the first start."
+                if only:
+                    raise Fail(400, msg)
+                self.warn(msg)
+                return
+            wants = at(["etc", "systemd", "system", "sysinit.target.wants"], True)
+            if wants is None:
+                raise Fail(500, "Couldn't add the service to the image.")
+            fds.append(wants)
+            put(etc, SD_EXP_NAME, SD_EXP_SCRIPT, 0o755)
+            put(unit, SD_EXP_NAME + ".service", SD_EXP_UNIT, 0o644)
+            try:
+                os.unlink(SD_EXP_NAME + ".service", dir_fd=wants)
+            except OSError:
+                pass
+            os.symlink("/etc/systemd/system/%s.service" % SD_EXP_NAME, SD_EXP_NAME + ".service", dir_fd=wants)
+            _sd_say("  added /etc/%s and %s.service" % (SD_EXP_NAME, SD_EXP_NAME))
+        finally:
+            for x in fds:
+                os.close(x)
+            self.umount(m)
+
+    # -- comparing
+    def compare_trees(self, a, b, total):
+        """Every file, folder and link of the card (a) against the image (b): kind, owner, rights, size, time, contents."""
+        bad, done, count, seen = [], 0, 0, {}
+        ours = {"/etc/" + SD_EXP_NAME, "/etc/systemd/system/%s.service" % SD_EXP_NAME, "/etc/systemd/system/sysinit.target.wants",
+                "/etc/systemd/system/sysinit.target.wants/%s.service" % SD_EXP_NAME} if self.s.get("autoexpand") else set()
+
+        def xa(p):
+            try:
+                return {n: os.getxattr(p, n, follow_symlinks=False) for n in os.listxattr(p, follow_symlinks=False)}
+            except OSError:
+                return {}
+        stack = [b""]
+        A, B = os.fsencode(a), os.fsencode(b)
+        while stack and len(bad) < 20:
+            rel = stack.pop()
+            na, nb = set(os.listdir(A + rel or b"/")), set(os.listdir(B + rel or b"/"))
+            if not rel:
+                na.discard(b"lost+found")
+                nb.discard(b"lost+found")
+            for n in sorted(na ^ nb):
+                q = os.fsdecode(rel + b"/" + n)
+                if q not in ours:
+                    bad.append(q + (" isn't in the image" if n in na else " isn't on the card"))
+            for n in sorted(na & nb):
+                q = rel + b"/" + n
+                name = os.fsdecode(q)
+                if name in ours and n != b"sysinit.target.wants":
+                    continue
+                sa, sb = os.lstat(A + q), os.lstat(B + q)
+                count += 1
+                if (sa.st_mode, sa.st_uid, sa.st_gid, sa.st_rdev) != (sb.st_mode, sb.st_uid, sb.st_gid, sb.st_rdev):
+                    bad.append(name + " has another owner or other rights")
+                    continue
+                if xa(A + q) != xa(B + q):
+                    bad.append(name + " has other attributes")
+                if stat.S_ISDIR(sa.st_mode):
+                    stack.append(q)
+                elif stat.S_ISLNK(sa.st_mode):
+                    if os.readlink(A + q) != os.readlink(B + q):
+                        bad.append(name + " points somewhere else")
+                elif stat.S_ISREG(sa.st_mode):
+                    if sa.st_size != sb.st_size or sa.st_mtime_ns != sb.st_mtime_ns:
+                        bad.append(name + " has another size or time")
+                        continue
+                    if sa.st_nlink > 1:
+                        if seen.get(sa.st_ino) == sb.st_ino:
+                            continue
+                        seen[sa.st_ino] = sb.st_ino
+                    with open(A + q, "rb") as fa, open(B + q, "rb") as fb:
+                        while True:
+                            x, y = fa.read(1 << 20), fb.read(1 << 20)
+                            done += len(x)
+                            if x != y:
+                                bad.append(name + " has other contents")
+                                break
+                            if not x:
+                                break
+                            _sd_prog(min(done, total), total)
+        if bad:
+            for l in bad:
+                _sd_say("  " + l)
+            raise Fail(500, "The backup doesn't match the card: %s%s. The backup wasn't kept." % (bad[0], " (and %d more)" % (len(bad) - 1) if len(bad) > 1 else ""))
+        _sd_say("  %d files, folders and links are the same" % count)
+
+    def compare_bytes(self, a, b, at, n, base, total):
+        done = 0
+        while done < n:
+            k = min(1 << 20, n - done)
+            if os.pread(a, k, at + done) != os.pread(b, k, at + done):
+                return at + done
+            done += k
+            _sd_prog(base + done, total)
+        return None
+
+    # -- the jobs
+    def disk(self):
+        d = find_disk(self.s["dev"])
+        if not d or d["fp"] != self.s["fp"]:
+            raise Fail(409, "The drive changed or was unplugged.")
+        if d["protect"]:
+            raise Fail(403, "%s can't be used here: %s." % (d["name"], d["protect"]))
+        return d
+
+    def backup(self):
+        s, disk = self.s, self.disk()
+        d = self.folder(s["out"][:-1])
+        name = s["out"][-1]
+        comp = SD_COMP.get(s.get("compress") or "")
+        final = name + (comp[1] if comp else "")
+        for n in {name, final}:
+            try:
+                st = os.stat(n, dir_fd=d, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if n == final and not s.get("overwrite"):
+                raise Fail(409, "%s is already there. Choose another name, or tick Replace." % n)
+            if n == final and not stat.S_ISREG(st.st_mode):
+                raise Fail(409, "%s is already there and isn't a file." % n)
+        _sd_step("Reading the card's partitions")
+        info = self.layout(disk["path"])
+        p = self.last_part(info)
+        node = next((x["path"] for x in disk["parts"] if x["partn"] == p["partn"]), None)
+        ext = self.ext_head(node) if node and p["fs"] in ("ext2", "ext3", "ext4") else None
+        whole = p["end"] + 1
+        for x in info["parts"]:
+            _sd_say("  partition %d: %s, start %d, end %d, %d sectors" % (x["partn"], x["fs"] or "no file system", x["start"] // 512, x["end"] // 512, x["size"] // 512))
+        used, smart = None, False
+        if ext:
+            smart = ext["clean"] and self.fsck(node, False, "Checking the card's file system (only reading)")
+            if smart:
+                used = (ext["blocks"] - ext["free"]) * ext["bs"]
+            else:
+                self.warn("The card wasn't shut down cleanly, or its file system has errors, so all of it was copied (not just the used "
+                          "part) and repaired in the image. The card itself wasn't changed.")
+        else:
+            self.warn("The card's last partition isn't ext4, so the image can't be made smaller than the card.")
+        # room where it goes
+        vfs = os.fstatvfs(d)
+        free, fst = vfs.f_bavail * vfs.f_frsize, self.fstype(d)
+        need = p["start"] + (used if smart else p["size"])
+        if fst not in SD_SPARSE_FS:
+            need = whole
+            if fst in ("vfat", "msdos") and whole >= 4 << 30:
+                raise Fail(400, "The drive you save to is FAT32, which can't hold files over 4 GB. Save to an ext4, NTFS or exFAT drive.")
+        if (smart or fst not in SD_SPARSE_FS) and need + (64 << 20) > free:
+            raise Fail(507, "There isn't enough room to save it: it needs about %s and %s is free.%s" % (
+                _hsize(need + (64 << 20)), _hsize(free), "" if fst in SD_SPARSE_FS else " (On this kind of drive, %s, the image is as big as the card "
+                "until it's shrunk. An ext4 or NTFS drive needs only the used space.)" % (fst or "unknown")))
+        fd = self.new_part(d, name)
+        full = whole + (MIB if info["table"] == "gpt" else 0)
+        os.ftruncate(fd, full)
+        src = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC)
+        self.fds.append(src)
+        _sd_step("Copying the boot files")
+        self.copy(src, fd, 0, p["start"])
+        if smart:
+            _sd_step("Copying the system (the used space)")
+
+            def watch(out):
+                m = re.findall(rb"(\d+) / (\d+) blocks", out[-2000:])
+                if m:
+                    _sd_prog(int(m[-1][0]) * ext["bs"], int(m[-1][1]) * ext["bs"])
+            _sd_run(["e2image", "-r", "-a", "-p", "-O", str(p["start"]), node, "/proc/%d/fd/%d" % (os.getpid(), fd)], watch=watch)
+            os.ftruncate(fd, full)                    # (e2image cuts the file off after the last block it wrote)
+        else:
+            _sd_step("Copying the system (all of it)")
+            self.copy(src, fd, p["start"], p["size"])
+        os.fsync(fd)
+        if info["table"] == "gpt":
+            gpt_fit(fd, os.fstat(fd).st_size)         # (its second copy wasn't copied from the end of the card)
+        extra, need_fs, end = s["extra"] * MIB, None, whole
+        if ext:
+            end, need_fs, _ch = self.shrink_fs(fd, info, p, extra, bool(s.get("autoexpand")))
+        elif s.get("autoexpand"):
+            self.warn("Growing on the first start wasn't added: it needs an ext4 system.")
+        self.cut(fd, info, end)
+        self.report(fd, need_fs, extra)
+        if s.get("compare", True):
+            _sd_step("Comparing the backup with the card")
+            others = [x for x in info["parts"] if x["partn"] != p["partn"] and x["end"] < p["start"]]
+            tot = sum(x["size"] for x in others)
+            base = 0
+            for x in others:
+                if self.compare_bytes(src, fd, x["start"], x["size"], base, tot) is not None:
+                    raise Fail(500, "The backup doesn't match the card (partition %d is different). The backup wasn't kept." % x["partn"])
+                base += x["size"]
+            if ext and smart:
+                a = self.mount(node, "ro,noload")
+                img = self.loop(fd, p["start"], end - p["start"], ro=True)
+                b = self.mount(img, "ro,noload")
+                self.compare_trees(a, b, used)
+                self.umount(b)
+                self.umount(a)
+                self.unloop(img)
+            elif ext:
+                self.warn("The files weren't compared one by one, because the image was repaired and the card wasn't.")
+            else:
+                if self.compare_bytes(src, fd, p["start"], p["size"], 0, p["size"]) is not None:
+                    raise Fail(500, "The backup doesn't match the card. The backup wasn't kept.")
+        digest = None
+        if comp:
+            _sd_step("Compressing (%s)" % comp[0])
+            self.compress(d, name, final, fd, comp[0])
+            fd = self.fds[-1]
+        if s.get("compare", True):
+            digest = self.hash(fd, "Working out the checksum")
+        self.own(fd)
+        os.fsync(fd)
+        os.rename(self.part[1], final, src_dir_fd=d, dst_dir_fd=d)
+        self.part = None
+        self.write_sidecar(d, final, digest)
+        os.fsync(d)
+        size = os.fstat(fd).st_size
+        _sd_say("#S %d" % size)
+        _sd_say("Saved %s (%s)" % (final, _hsize(size)))
+
+    def fstype(self, dirfd):
+        st, best = os.fstat(dirfd), ""
+        want = "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
+        for line in _sys("/proc/self/mountinfo").splitlines():
+            a = line.split(" - ")
+            if len(a) == 2 and a[0].split()[2] == want:
+                best = a[1].split()[0]
+        if not best:
+            code, out = _sd_run(["stat", "-f", "-c", "%T", "/proc/%d/fd/%d" % (os.getpid(), dirfd)], ok=None, quiet=True)
+            best = {"ext2/ext3": "ext4"}.get(out.strip(), out.strip())
+        return best
+
+    def compress(self, d, name, final, src, prog):
+        old = self.part
+        out = os.open(final + ".partial", os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
+        self.fds.append(out)
+        argv = {"gzip": ["gzip", "-6", "-n"], "xz": ["xz", "-6", "-T0", "--memlimit-compress=50%"], "zstd": ["zstd", "-q", "-T0", "-6"]}[prog] + ["-c"]
+        if prog == "gzip" and tool("pigz"):
+            argv[0] = "pigz"
+        total = os.fstat(src).st_size
+        os.lseek(src, 0, os.SEEK_SET)
+        try:
+            _sd_run(argv, stdin=src, stdout=out, watch=lambda _o: _sd_prog(os.lseek(src, 0, os.SEEK_CUR), total))
+            _sd_step("Checking the compressed file")
+            os.lseek(out, 0, os.SEEK_SET)
+            csize = os.fstat(out).st_size
+            with open(os.devnull, "wb") as null:
+                _sd_run([prog, "-t"] if prog != "zstd" else ["zstd", "-q", "-t"], stdin=out, stdout=null.fileno(),
+                        watch=lambda _o: _sd_prog(os.lseek(out, 0, os.SEEK_CUR), csize))
+        except BaseException:
+            os.unlink(final + ".partial", dir_fd=d)
+            raise
+        os.unlink(old[1], dir_fd=d)
+        self.part = (d, final + ".partial")
+
+    def reader(self, fd, name):
+        """-> (file object to read the raw image from, the process unpacking it or None)."""
+        os.lseek(fd, 0, os.SEEK_SET)
+        ext = next((v for v in SD_COMP.values() if name.lower().endswith(v[1])), None)
+        if not ext:
+            return os.fdopen(os.dup(fd), "rb", buffering=0), None
+        if not tool(ext[0]):
+            raise Fail(501, "%s isn't installed on the Pi, so this image can't be unpacked. Re-run setup to add it." % ext[0])
+        p = subprocess.Popen([tool(ext[0]), "-dc"], stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env={"PATH": TOOL_PATH, "LANG": "C"}, preexec_fn=_die_with_parent)
+        return p.stdout, p
+
+    def read_n(self, f, n):
+        out = b""
+        while len(out) < n:
+            b = f.read(n - len(out))
+            if not b:
+                break
+            out += b
+        return out
+
+    def head_info(self, fd, name):
+        """The partition table inside an image (packed or not), read without unpacking all of it."""
+        f, p = self.reader(fd, name)
+        try:
+            head = self.read_n(f, 4 << 20)
+        finally:
+            f.close()
+            if p:
+                p.kill()
+                p.wait()
+                p.stderr.close()
+        ends = []
+        if head[512:520] == b"EFI PART":
+            elba = struct.unpack_from("<Q", head, 512 + 72)[0]
+            num, esz = struct.unpack_from("<II", head, 512 + 80)
+            for i in range(min(num, 1024)):
+                e = head[elba * 512 + i * esz:elba * 512 + (i + 1) * esz]
+                if len(e) >= 48 and e[:16] != b"\0" * 16:
+                    ends.append(struct.unpack_from("<Q", e, 40)[0] + 1)
+            if ends:
+                ends = [max(ends) + 34]
+        elif head[510:512] == b"\x55\xaa":
+            for i in range(4):
+                t, st, sz = head[446 + i * 16 + 4], *struct.unpack_from("<II", head, 446 + i * 16 + 8)
+                if t and sz:
+                    ends.append(st + sz)
+        if not ends:
+            raise Fail(400, "%s doesn't look like a disk image: there's no partition table in it. Nothing was changed." % name)
+        return max(ends) * 512
+
+    def restore(self):
+        s, disk = self.s, self.disk()
+        d, fd = self.open_img(s["img"])
+        name = s["img"][-1]
+        _sd_step("Reading the image")
+        if disk["logsec"] != 512:
+            raise Fail(400, "%s has 4 KB sectors, and card images are made for 512-byte ones, so it wouldn't start." % disk["name"])
+        need = self.head_info(fd, name)
+        plain = name.lower().endswith(".img")
+        fsize = os.fstat(fd).st_size
+        if plain and fsize < need - 34 * 512:
+            raise Fail(400, "The image is cut short: its partitions need %s and the file is only %s. Nothing was changed." % (_hsize(need), _hsize(fsize)))
+        if need > disk["size"]:
+            raise Fail(400, "The card is too small: the image needs %s and %s holds %s. Nothing was changed." % (_hsize(need), disk["name"], _hsize(disk["size"])))
+        want = self.sidecar(d, name) if s.get("verify", True) else None
+        if want and self.hash(fd, "Checking the image against its checksum") != want:
+            raise Fail(400, "The image doesn't match its checksum file (%s.sha256), so it's damaged. Nothing was changed." % name)
+        try:
+            dst = os.open(disk["path"], os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+        except OSError as e:
+            raise Fail(409, "%s is in use (%s)." % (disk["name"], os_msg(e)))
+        self.fds.append(dst)
+        _sd_step("Writing the image to the card")
+        f, p = self.reader(fd, name)
+        h, pos, synced = hashlib.sha256(), 0, 0
+        try:
+            while True:
+                b = self.read_n(f, 4 << 20)
+                if not b:
+                    break
+                if pos + len(b) > disk["size"]:
+                    if any(b[max(0, disk["size"] - pos):]):
+                        raise Fail(400, "The image is bigger than the card. The card is incomplete now: write a smaller image to it.")
+                    b = b[:max(0, disk["size"] - pos)]
+                    if not b:
+                        break
+                h.update(b)
+                o = 0
+                while o < len(b):
+                    o += os.pwrite(dst, b[o:], pos + o)
+                pos += len(b)
+                if pos - synced >= 64 << 20:          # write it through as it goes, so the progress is real
+                    os.fdatasync(dst)
+                    synced = pos
+                at = os.lseek(fd, 0, os.SEEK_CUR) if p else pos
+                _sd_prog(min(at, fsize - 1), fsize)
+            if p:
+                err = p.stderr.read().decode("utf-8", "replace").strip()
+                if p.wait():
+                    raise Fail(500, "The image is damaged: unpacking it failed (%s). The card is incomplete now." % (err.splitlines() or ["error"])[-1][:200])
+        finally:
+            f.close()
+            if p:
+                p.kill()
+                p.wait()
+                p.stderr.close()
+        _sd_step("Finishing the writing")
+        os.fsync(dst)
+        if s.get("verify", True):
+            _sd_step("Checking the card against the image")
+            try:
+                fcntl.ioctl(dst, 0x1261)              # BLKFLSBUF: read it back from the card, not from memory
+            except OSError:
+                pass
+            os.posix_fadvise(dst, 0, 0, os.POSIX_FADV_DONTNEED)
+            h2, at = hashlib.sha256(), 0
+            while at < pos:
+                b = os.pread(dst, min(4 << 20, pos - at), at)
+                if not b:
+                    break
+                h2.update(b)
+                at += len(b)
+                _sd_prog(at, pos)
+            if h2.digest() != h.digest():
+                raise Fail(500, "The card doesn't hold what was written to it. It's probably failing (or a fake with less space than it says): don't use it.")
+            _sd_say("  the card matches the image")
+        gpt = gpt_fit(dst, disk["size"])
+        os.close(dst)
+        self.fds.remove(dst)
+        self.tell_kernel(disk)
+        if s.get("expand", True):
+            self.grow(disk, gpt)
+        _sd_run(["sync"], ok=None, quiet=True)
+        _sd_say("Restored %s to %s" % (name, disk["name"]))
+
+    def tell_kernel(self, disk):
+        _sd_run(["blockdev", "--rereadpt", disk["path"]], ok=None, quiet=True)
+        if tool("partprobe"):
+            _sd_run(["partprobe", disk["path"]], ok=None, quiet=True)
+        if tool("udevadm"):
+            _sd_run(["udevadm", "settle", "-t", "10"], ok=None, quiet=True)
+
+    def grow(self, disk, gpt):
+        info = self.layout(disk["path"])
+        p = self.last_part(info)
+        if p["fs"] not in ("ext2", "ext3", "ext4"):
+            return self.warn("The image's last partition isn't ext4, so it wasn't grown to fill the card.")
+        _sd_step("Growing the system to fill the card")
+        end = disk["size"] - (MIB if gpt else 0)
+        if info["table"] == "msdos":
+            end = min(end, 0xffffffff * 512)          # MBR: 2 TB at most
+        end = end // MIB * MIB
+        node = part_path(disk["name"], p["partn"])
+        t = time.time() + 10
+        while not os.path.exists(node) and time.time() < t:
+            time.sleep(0.3)
+        if end <= p["end"] + 1:
+            return _sd_say("  it already fills the card")
+        if not self.fsck(node, True):
+            raise Fail(500, "The image was written, but its file system has errors, so it wasn't grown.")
+        parted_resize(disk["path"], p["partn"], end - 1, info, True)
+        self.tell_kernel(disk)
+        t = time.time() + 15
+        kn = "/sys/class/block/%s/size" % os.path.basename(node)
+        while int(_sys(kn, "0") or 0) * 512 != end - p["start"] and time.time() < t:
+            time.sleep(0.3)
+        while not os.path.exists(node) and time.time() < t:
+            time.sleep(0.3)
+        _sd_run(["resize2fs", node])
+        self.fsck(node, True)
+
+    def shrink(self):
+        s = self.s
+        _d, fd = self.open_img(s["img"], True)
+        info, p, ext = self.img_ext(fd)
+        before = os.fstat(fd).st_size
+        if s.get("autoexpand") and not ext:
+            raise Fail(400, "The image's last partition isn't ext4.")
+        self.space_note(_d)
+        end, need, _ch = self.shrink_fs(fd, info, p, s["extra"] * MIB, bool(s.get("autoexpand")))
+        after = self.cut(fd, info, end)
+        self.write_sidecar(_d, s["img"][-1], None)    # an old checksum doesn't fit any more
+        self.report(fd, need, s["extra"] * MIB)
+        _sd_say("#S %d" % after)
+        _sd_say("%s: %s, was %s" % (s["img"][-1], _hsize(after), _hsize(before)))
+
+    def space_note(self, d):
+        v = os.fstatvfs(d)
+        if v.f_bavail * v.f_frsize < 64 << 20:
+            raise Fail(507, "The drive the image is on is full. Free at least 64 MB first (moving blocks can need a little room).")
+
+    def img_ext(self, fd):
+        _sd_step("Reading the image's partitions")
+        dev = self.loop(fd, ro=True)
+        info = self.layout(dev)
+        self.unloop(dev)
+        p = self.last_part(info)
+        if p["fs"] not in ("ext2", "ext3", "ext4"):
+            raise Fail(400, "The image's last partition isn't ext4 (it's %s), so this can't be done with it. Nothing was changed." % (p["fs"] or "without a file system"))
+        if os.fstat(fd).st_size < p["end"] + 1:
+            raise Fail(400, "The image is cut short: its last partition ends after the end of the file. Nothing was changed.")
+        for x in info["parts"]:
+            _sd_say("  partition %d: %s, start %d, end %d, %d sectors" % (x["partn"], x["fs"] or "no file system", x["start"] // 512, x["end"] // 512, x["size"] // 512))
+        return info, p, True
+
+    def expand(self):
+        """Only add the first-start growing to an image: nothing is resized and no partition changes."""
+        s = self.s
+        _d, fd = self.open_img(s["img"], True)
+        _info, p, _e = self.img_ext(fd)
+        dev = self.loop(fd, p["start"], p["size"])
+        h = self.ext_head(dev)
+        if not h:
+            raise Fail(400, "The image's last partition has no ext4 file system. Nothing was changed.")
+        if h["free"] < min(h["blocks"] // 50, 4096) + 16:     # (ext4 keeps 2%, at most 4096 blocks, for itself)
+            raise Fail(400, "The image's system is completely full, so there's no room for the small service this adds. Nothing was changed.")
+        _sd_nostop(1)
+        self.add_expand(dev, True)
+        self.unloop(dev)
+        os.fsync(fd)
+        self.write_sidecar(_d, s["img"][-1], None)
+        _sd_nostop(0)
+        _sd_say("%s now grows to fill the card on its first start" % s["img"][-1])
+
+    def verify(self):
+        s = self.s
+        d, fd = self.open_img(s["img"])
+        name = s["img"][-1]
+        checked = []
+        want = self.sidecar(d, name)
+        if want:
+            if self.hash(fd, "Checking the image against its checksum") != want:
+                raise Fail(400, "The image doesn't match its checksum file (%s.sha256): it's damaged, or it was changed since." % name)
+            checked.append("checksum")
+        need = self.head_info(fd, name)
+        plain = name.lower().endswith(".img")
+        if plain:
+            if os.fstat(fd).st_size < need - 34 * 512:
+                raise Fail(400, "The image is cut short: its partitions need %s and the file is only %s." % (_hsize(need), _hsize(os.fstat(fd).st_size)))
+            self.check_parts(fd)
+            checked.append("file systems")
+        if s.get("dev"):
+            disk = self.disk()
+            src = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC)
+            self.fds.append(src)
+            _sd_step("Comparing the image with the card")
+        else:
+            src = None
+            if not plain:
+                _sd_step("Unpacking the image to check it (nothing is saved)")
+        if src is not None or not plain:
+            f, p = self.reader(fd, name)
+            fsize, pos = os.fstat(fd).st_size, 0
+            try:
+                while True:
+                    b = self.read_n(f, 4 << 20)
+                    if not b:
+                        break
+                    if src is not None and os.pread(src, len(b), pos) != b:
+                        raise Fail(400, "The card is different from the image (%s). A card that was started, or grown to fill the card, never matches."
+                                   % ("from about %s in" % _hsize(pos) if pos else "right at its start"))
+                    pos += len(b)
+                    _sd_prog(min(os.lseek(fd, 0, os.SEEK_CUR) if p else pos, fsize), fsize)
+                if p:
+                    err = p.stderr.read().decode("utf-8", "replace").strip()
+                    if p.wait():
+                        raise Fail(400, "The image is damaged: unpacking it failed (%s)." % (err.splitlines() or ["error"])[-1][:200])
+            finally:
+                f.close()
+                if p:
+                    p.kill()
+                    p.wait()
+                    p.stderr.close()
+            checked.append("card" if src is not None else "compression")
+        _sd_say("The image is fine (%s checked)" % ", ".join(checked))
+
+    def check_parts(self, fd):
+        dev = self.loop(fd, ro=True)
+        info = self.layout(dev)
+        self.unloop(dev)
+        boot = None
+        for p in info["parts"]:
+            _sd_say("  partition %d: %s, start %d, end %d, %d sectors" % (p["partn"], p["fs"] or "no file system", p["start"] // 512, p["end"] // 512, p["size"] // 512))
+            if p["fs"] in ("ext2", "ext3", "ext4"):
+                part = self.loop(fd, p["start"], p["size"], ro=True)
+                h = self.ext_head(part)
+                if not self.fsck(part, False, "Checking partition %d (%s)" % (p["partn"], p["fs"])):
+                    if h and not h["clean"]:
+                        self.warn("Partition %d wasn't shut down cleanly. It's repaired by itself on the first start." % p["partn"])
+                    else:
+                        raise Fail(400, "Partition %d has file system errors." % p["partn"])
+                self.unloop(part)
+            elif p["fs"] in ("fat16", "fat32") and boot is None:
+                boot = p
+                if tool("fsck.fat"):
+                    _sd_step("Checking partition %d (boot files)" % p["partn"])
+                    part = self.loop(fd, p["start"], p["size"], ro=True)
+                    code, out = _sd_run(["fsck.fat", "-n", part], ok=None)
+                    self.unloop(part)
+                    if code and not re.search(r"dirty bit", out, re.I):
+                        raise Fail(400, "Partition %d (the boot files) has file system errors." % p["partn"])
+        if boot:
+            self.check_boot(fd, info, boot)
+
+    def check_boot(self, fd, info, boot):
+        """cmdline.txt says which partition to start from: it has to be one that's in this image."""
+        part = self.loop(fd, boot["start"], boot["size"], ro=True)
+        try:
+            m = self.mount(part, "ro", "vfat")
+        except Fail:
+            self.unloop(part)
+            return
+        try:
+            line = _read(os.path.join(m, "cmdline.txt"))
+        finally:
+            self.umount(m)
+            self.unloop(part)
+        r = re.search(r"\broot=PARTUUID=([0-9a-fA-F-]+)", line)
+        if not r:
+            return
+        dev = self.loop(fd, ro=True)
+        try:
+            code, out = _sd_run(["blkid", "-p", "-s", "PTUUID", "-o", "value", dev], ok=None, quiet=True)
+        finally:
+            self.unloop(dev)
+        pt = out.strip().lower()
+        want = r.group(1).lower()
+        if info["table"] == "msdos" and re.match(r"^[0-9a-f]{8}$", pt):
+            if want not in ["%s-%02x" % (pt, p["partn"]) for p in info["parts"]]:
+                raise Fail(400, "The boot settings (cmdline.txt) point to a partition that isn't in this image (PARTUUID %s), so it wouldn't start." % want)
+            _sd_say("  the boot settings point to a partition in the image")
+
+
+def sdimg_job_main(spec):
+    """The process of one job (--sdimg-job): prints progress, exits 0 (done), 1 (failed) or 143 (stopped)."""
+    def stop(*_a):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise SdStop()
+    j, code = None, 1
+    try:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        j = SdJob(spec)
+        getattr(j, {"backup": "backup", "restore": "restore", "shrink": "shrink", "expand": "expand", "verify": "verify"}[spec["op"]])()
+        code = 0
+    except SdStop:
+        code = 143
+    except Fail as e:
+        _sd_say("ERROR: " + e.msg)
+    except OSError as e:
+        _sd_say("ERROR: " + ("The drive it's saved to is full." if e.errno == errno.ENOSPC else "The drive stopped answering (%s). Check its cable and try again."
+                             % os_msg(e) if e.errno == errno.EIO else "It failed: %s" % os_msg(e)))
+    except Exception as e:  # noqa
+        import traceback
+        _sd_say(traceback.format_exc()[-1500:])
+        _sd_say("ERROR: Something went wrong: %s" % (str(e) or e.__class__.__name__))
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if j:
+            j.cleanup()
+    return code
+
+
+# ----------------------------------------------------------------------------- tools from their own GitHub repo (ISOImager)
 def tool_version(path):
-    """The VERSION="x.y.z" line of a copy of sdimager or isoimager (read, never run)."""
+    """The VERSION="x.y.z" line of a copy of isoimager (read, never run)."""
     try:
         with open(path, "rb") as fh:
             head = fh.read(8192).decode("utf-8", "replace")
@@ -5425,12 +7682,7 @@ def tool_version(path):
     return m.group(1) if m else None
 
 
-sdimg_version = tool_version
-SDIMG_REPO = str(CFG.get("sdimager_repo") or "amec0e/SDImager")    # new versions of SD Imager: the main branch of this repo
-SDIMG_REPO_PATH = "linux/sdimager"      # where the script is in that repo (since 2.22.6); its VERSION file stays at the top
-_sd_latest = {"t": 0, "v": None, "url": None, "err": None}
-
-# ISOImager (isoimager, since 2.26.0): the same kind of tool for ISO files, from its own repo, installed the same way.
+# ISOImager (isoimager, since 2.26.0): the owner's own bash tool for ISO files, installed from its repo to /usr/local/sbin.
 ISOIMG_BIN = CFG.get("isoimager_bin") or "/usr/local/sbin/isoimager"
 ISOIMG_MARK = os.path.join(os.path.dirname(CONFIG_FILE), "isoimager.sha256")  # SHA-256 of the copy Pi-Manager installed (root-only)
 ISOIMG_REPO = str(CFG.get("isoimager_repo") or "amec0e/ISOImager")  # new versions of ISOImager: the main branch of this repo
@@ -5439,8 +7691,6 @@ _iso_latest = {"t": 0, "v": None, "url": None, "err": None}
 
 # The tools Pi-Manager installs from their own GitHub repos: what the page calls them, where they go and come from.
 GH_TOOLS = {
-    "sdimager": {"name": "SD Imager", "cmd": "sdimager", "bin": SDIMG_BIN, "mark": SDIMG_MARK, "repo": SDIMG_REPO,
-                 "path": SDIMG_REPO_PATH, "cache": _sd_latest, "tmp": "x-sd-"},
     "isoimager": {"name": "ISOImager", "cmd": "isoimager", "bin": ISOIMG_BIN, "mark": ISOIMG_MARK, "repo": ISOIMG_REPO,
                   "path": ISOIMG_REPO_PATH, "cache": _iso_latest, "tmp": "x-iso-"},
 }
@@ -5469,10 +7719,6 @@ def gh_missing(name, repo, cache):
         return Fail(502, "%s wasn't installed. %s" % (name, cache.get("err") or "Couldn't reach GitHub. " + NET_CHECK), noAdmin=True)
     return Fail(502, "Couldn't find %s on GitHub (%s), so nothing was installed. %s" % (name, repo, cache.get("err") or NET_CHECK),
                 noAdmin=True)
-
-
-def sdimg_info(remote=False, fresh=False):
-    return tool_info("sdimager", remote, fresh)
 
 
 def isoimg_info(remote=False, fresh=False):
@@ -5558,73 +7804,91 @@ def tool_github_run(j, key, v):
         shutil_rmtree(work)
 
 
-def sdimg_github_run(j):
-    """Install SD Imager from the main branch of SDIMG_REPO (tool_github_run)."""
-    tool_github_run(j, "sdimager", j.get("sdVersion") or j["version"])
-
-
 def isoimg_github_run(j):
     """Install ISOImager from the main branch of ISOIMG_REPO (tool_github_run)."""
     tool_github_run(j, "isoimager", j.get("isoVersion") or j["version"])
 
 
-def sdimg_phase(line):
-    """sdimager prints '== Step' lines: turn them into a short phase."""
-    t = line[3:].strip()
-    return t[:120]
+def sdimg_info():
+    """Whether everything SD Imager uses is on the Pi (it's part of Pi-Manager; the tools are ordinary packages)."""
+    return {"missing": sorted({pkg for t, pkg in SD_TOOLS if not tool(t)}), "comp": [k for k, v in SD_COMP.items() if tool(v[0])],
+            "autoexpand": SD_EXP_NAME, "parted": bool(tool("parted"))}
+
+
+def sdimg_line(j, line, buf, warns):
+    """One line a job printed: progress (#P, #N, #R, #S), a step (== ...), WARNING:, ERROR:, or something for its log."""
+    now = time.time()
+    if line.startswith("#P "):
+        done, total = (int(x) for x in line[3:].split())
+        if done < j["done"] or not j.get("stepT"):
+            j["stepT"], j["stepD"] = now, done
+        j["done"], j["total"], j["pct"] = done, total, round(min(100.0, 100.0 * done / total), 1)
+        dt = now - j["stepT"]
+        j["speed"] = int((done - j["stepD"]) / dt) if dt > 2 and total > 64 << 20 else 0
+        return
+    if line.startswith("#N "):
+        j["nostop"] = line[3:].strip() == "1"
+        return
+    if line.startswith("#S "):
+        j["size"] = int(line[3:])
+        return
+    if line.startswith("#R "):
+        try:
+            j["result"] = json.loads(line[3:])
+        except ValueError:
+            pass
+        return
+    buf.append(line)
+    del buf[:-200]
+    j["log"] = "\n".join(buf[-120:])
+    if line.startswith("== "):
+        j.update(phase=line[3:].strip()[:120], steps=j.get("steps", 0) + 1, done=0, total=0, pct=None, speed=0, stepT=None)
+    elif line.startswith("WARNING:"):
+        warns.append(line[8:].strip())
+    elif line.startswith("ERROR:"):
+        j["error"] = line[6:].strip()[:600]
 
 
 def sdimg_run(j):
+    """Start a job's process and follow what it prints."""
     end = "error"
-    p = None
     try:
-        p = popen_root([SDIMG_BIN] + j.pop("argv"), unit=j["unit"], session=True)
+        argv = [sys.executable, "-I", os.path.abspath(__file__), "--sdimg-job", json.dumps(j.pop("spec"))]
+        if tool("unshare"):                          # its mounts stay its own, and go away with it
+            argv = [tool("unshare"), "--mount", "--propagation", "private"] + argv
+        p = popen_root(argv, unit=j["unit"], session=True, extra_env={"PFM_CONFIG": CONFIG_FILE})
         j["pid"] = p.pid
-        buf, warns, t0 = [], [], time.time()
+        buf, warns = [], []
         for raw in iter(p.stdout.readline, b""):
-            line = ANSI_RE.sub("", raw.decode("utf-8", "replace")).rstrip()
-            if not line.strip():
-                continue
-            buf.append(line)
-            j["log"] = "\n".join(buf[-80:])
-            if line.startswith("== "):
-                j["phase"] = sdimg_phase(line)
-                j["steps"] = j.get("steps", 0) + 1
-            elif line.startswith("WARNING:"):
-                warns.append(line[8:].strip())
-            elif line.startswith("ERROR:"):
-                j["error"] = line[6:].strip()[:400]
-            if time.time() - t0 > 6 * 3600:
-                sdimg_stop(j)
-                raise Fail(504, "SD Imager ran for more than 6 hours and was stopped.")
+            line = raw.decode("utf-8", "replace").rstrip()
+            if line.strip():
+                sdimg_line(j, line, buf, warns)
         p.wait()
         j["warnings"] = warns[-5:]
         if p.returncode == 0:
             end = "done"
             j["error"] = None
-            log("admin: sdimager", j["op"], "finished:", j["src"])
-        elif j["cancel"] or p.returncode in (130, 143):
+            log("admin: SD Imager", j["op"], "finished:", j["src"])
+        elif j["cancel"] or p.returncode in (143, -15):
             end = "cancelled"
-            j["error"] = "Stopped. SD Imager cleaned up after itself."
-        else:
-            if not j.get("error"):
-                bad = [l for l in buf if re.search(r"(?i)error|fail|cannot|refus", l)]
-                j["error"] = "SD Imager stopped: %s" % ((bad[-1] if bad else (buf[-1] if buf else "exit code %d" % p.returncode)).strip()[:300])
+            j["error"] = ("Stopped. The card is incomplete now: restore an image to it again before you use it." if j["op"] == "restore" and j["steps"] > 1
+                          else "Stopped. Nothing was left behind.")
+        elif not j.get("error"):
+            j["error"] = "It stopped before it was finished: %s" % (buf[-1].strip()[:300] if buf else "exit code %s" % p.returncode)
     except Fail as e:
         j["error"] = e.msg
-    except OSError as e:
-        j["error"] = "SD Imager failed to start: %s" % os_msg(e)
+    except (OSError, ValueError) as e:
+        j["error"] = "Couldn't start: %s" % (os_msg(e) if isinstance(e, OSError) else e)
     finally:
-        if j.get("dev"):
-            _release(j["dev"])
-        if j.get("dev2"):
-            _release(j["dev2"])
+        for k in ("dev", "dev2"):
+            if j.get(k):
+                _release(j[k])
         j["ended"] = time.time()
         j["state"] = end
 
 
 def sdimg_stop(j):
-    """Stop a running sdimager the way Ctrl-C would: it cleans up (loop devices, read-only flag, half-made image)."""
+    """Stop a running SD Imager or ISOImager job the way Ctrl-C would: it cleans up (mounts, loop devices, a half-made file)."""
     j["cancel"] = True
     if _systemd() and os.geteuid() == 0:
         run_root(["systemctl", "kill", "--signal=SIGTERM", j["unit"] + ".service"], timeout=20, ok=None)
@@ -5677,18 +7941,19 @@ def _sdimg_extra(d):
     try:
         mib = int(d.get("extra", 1024))
     except (TypeError, ValueError):
-        raise Fail(400, "Free space to leave should be a whole number of MiB.")
-    if not 64 <= mib <= 65536:
-        raise Fail(400, "Free space to leave should be between 64 MiB and 64 GiB.")
-    return "%dM" % mib
+        raise Fail(400, "Free space to leave should be a whole number of MB.")
+    if not 0 <= mib <= SD_EXTRA_MAX:
+        raise Fail(400, "Free space to leave should be between 0 and 1 TB.")
+    return mib
+
 
 # ----------------------------------------------------------------------------- ISOImager (isoimager, since 2.26.0)
-#  isoimager is the owner's own bash tool for ISO files, from its own repo (ISOIMG_REPO), installed like SD Imager.
+#  isoimager is the owner's own bash tool for ISO files, from its own repo (ISOIMG_REPO).
 #  The page runs four of its commands: write (an ISO to a USB stick; always with --yes, since the page asks first and
 #  makes you type the drive name), verify (a checksum, a checksum file, a signature, a key, a stick), create (an ISO
 #  from files and folders) and backup (a CD or DVD to an ISO). Its messages go to stderr ("== Step", "WARNING:",
 #  "ERROR:"), and it only shows progress when that is a terminal, so it runs on a pseudo-terminal here. Exit codes:
-#  0 good, 3 error or failed check, 130 / 143 / 129 stopped. It is stopped like sdimager: SIGTERM to every process of its unit (or its
+#  0 good, 3 error or failed check, 130 / 143 / 129 stopped. It is stopped with SIGTERM to every process of its unit (or its
 #  process group), never SIGKILL, so it cleans up (mounts, loop devices, a half-made ISO).
 ISOIMG_OPS = ("write", "verify", "create", "backup")
 ISO_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{56}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})\Z")
@@ -5823,7 +8088,7 @@ def isoimg_run(j):
             j["log"] = "\n".join(buf[-120:])
             s = line.strip()
             if line.startswith("== "):
-                j["phase"] = sdimg_phase(line)
+                j["phase"] = line[3:].strip()[:120]
                 j["steps"] = j.get("steps", 0) + 1
                 j["pct"], j["written"], j["speedText"] = None, 0, None
                 total = isoimg_step_total(j, j["phase"])
@@ -7302,6 +9567,518 @@ def net_fix_run(j, argvs, slow):
     _net_cache["t"] = 0
 
 
+# ----------------------------------------------------------------------------- SSH (hardening, keys, backups)
+#  The settings chosen on the SSH page go into a file of their own, SSH_DROP, which sshd reads before every other file
+#  (the first value of a setting is the one that counts). Before each change the whole configuration is backed up; the
+#  new one is checked by sshd itself (sshd -t, and sshd -T for what really applies) and put back if anything is wrong,
+#  or if nobody could sign in any more. Host keys and private keys are never read, shown or put in a backup.
+SSH_DIR = "/etc/ssh"
+SSH_MAIN = SSH_DIR + "/sshd_config"
+SSH_D = SSH_DIR + "/sshd_config.d"
+SSH_DROP = SSH_D + "/00-pi-manager.conf"
+SSH_BACKUPS = "/var/backups/pi-manager-ssh"
+SSH_KEEP = 30                                    # backups kept (the oldest go first)
+SSH_BK_RE = re.compile(r"^ssh-config-\d{8}-\d{6}(-[a-z-]{1,24})?\.tar\.gz\Z")
+YN = ("yes", "no")
+SSH_OPTS = (("PermitRootLogin", ("no", "prohibit-password", "yes")), ("PasswordAuthentication", YN), ("KbdInteractiveAuthentication", YN),
+            ("PubkeyAuthentication", YN), ("PermitEmptyPasswords", YN), ("MaxAuthTries", (1, 20)), ("LoginGraceTime", (10, 600)),
+            ("X11Forwarding", YN), ("AllowTcpForwarding", YN), ("AllowAgentForwarding", YN),
+            ("ClientAliveInterval", (0, 3600)), ("ClientAliveCountMax", (0, 20)), ("AllowUsers", None))
+SSH_NAMES = {"PermitRootLogin": "Root sign-in", "PasswordAuthentication": "Sign-in with a password", "KbdInteractiveAuthentication": "Password questions (PAM)",
+             "PubkeyAuthentication": "Sign-in with a key", "PermitEmptyPasswords": "Empty passwords", "MaxAuthTries": "Tries per connection",
+             "LoginGraceTime": "Seconds to sign in", "X11Forwarding": "X11 forwarding", "AllowTcpForwarding": "Tunnels (TCP forwarding)",
+             "AllowAgentForwarding": "Agent forwarding", "ClientAliveInterval": "Check a quiet connection every (seconds)",
+             "ClientAliveCountMax": "Unanswered checks before it's closed", "AllowUsers": "Only these accounts"}
+ssh_lock = threading.Lock()
+
+
+def _ssh_effective():
+    """-> {setting (lower case): value, or a list for the ones that can be there more than once}: what sshd really applies."""
+    if not os.path.isdir("/run/sshd"):
+        try:
+            os.mkdir("/run/sshd", 0o755)         # (sshd's own empty folder: it's missing while sshd isn't running)
+        except OSError:
+            pass
+    rc, out = run_root(["sshd", "-T"], timeout=30, ok=None)
+    if rc and "onnection test specification" in out:             # older versions want to know who, once there's a Match block
+        rc, out = run_root(["sshd", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1"], timeout=30, ok=None)
+    if rc:
+        raise Fail(500, "sshd doesn't accept the configuration on the Pi: " + (out.strip()[-300:] or "exit code %d" % rc))
+    d = {}
+    for line in out.splitlines():
+        k, _s, v = line.strip().partition(" ")
+        k = k.lower()
+        if k in ("allowusers", "denyusers", "allowgroups", "denygroups", "port", "listenaddress", "authorizedkeysfile", "authenticationmethods"):
+            d.setdefault(k, []).extend(v.split())
+        elif k:
+            d.setdefault(k, v.strip())
+    if d.get("permitrootlogin") == "without-password":
+        d["permitrootlogin"] = "prohibit-password"
+    if "kbdinteractiveauthentication" not in d and "challengeresponseauthentication" in d:
+        d["kbdinteractiveauthentication"] = d["challengeresponseauthentication"]
+    return d
+
+
+def _ssh_managed():
+    """The settings in Pi-Manager's own file."""
+    names = {k.lower(): k for k, _v in SSH_OPTS}
+    d = {}
+    for line in _read(SSH_DROP).splitlines():
+        k, _s, v = line.strip().partition(" ")
+        if k.lower() in names:
+            k = names[k.lower()]
+            d[k] = v.split() if k == "AllowUsers" else int(v) if v.strip().isdigit() else v.strip()
+    return d
+
+
+def _ssh_accounts():
+    """The accounts people sign in with: root, and the ones made for people, with a shell that works."""
+    res = []
+    for pw in pwd.getpwall():
+        if (pw.pw_uid == 0 or 1000 <= pw.pw_uid < 60000) and pw.pw_shell and not pw.pw_shell.endswith(("/nologin", "/false")) and pw.pw_dir.startswith("/"):
+            res.append(pw)
+    return sorted(res, key=lambda p: (p.pw_uid != 0, p.pw_name))[:100]
+
+
+SSH_KEY_TYPES = ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+                 "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
+
+
+def ssh_key_parse(line):
+    """One authorized_keys line -> {type, fp, comment, bits, opts} or None (a comment, or not a key)."""
+    line = line.strip()
+    m = None if line.startswith("#") else re.search(r"(?:^|\s)((?:sk-)?(?:ssh|ecdsa)-[a-z0-9@.-]+)\s+([A-Za-z0-9+/]+=*)(?:\s+(.*))?$", line)
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+        n = struct.unpack(">I", raw[:4])[0]
+        if raw[4:4 + n].decode("ascii") != m.group(1):
+            return None
+        bits = None
+        if m.group(1) == "ssh-rsa":
+            e = struct.unpack(">I", raw[4 + n:8 + n])[0]
+            p = 8 + n + e
+            ln = struct.unpack(">I", raw[p:p + 4])[0]
+            mod = raw[p + 4:p + 4 + ln]
+            if len(mod) != ln:
+                return None
+            bits = int.from_bytes(mod, "big").bit_length()
+        elif len(raw) < 40:
+            return None
+    except (ValueError, struct.error, IndexError):
+        return None
+    return {"type": m.group(1), "bits": bits, "comment": (m.group(3) or "").strip()[:200], "opts": bool(line[:m.start(1)].strip()),
+            "fp": "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")}
+
+
+def _ssh_keys(pw, files=(".ssh/authorized_keys",)):
+    res = []
+    for f in files:
+        if f == "none":
+            continue
+        f = f.replace("%%", "\0").replace("%h", pw.pw_dir).replace("%u", pw.pw_name).replace("%U", str(pw.pw_uid)).replace("\0", "%")
+        p = f if f.startswith("/") else os.path.join(pw.pw_dir, f)
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                txt = fh.read(256 << 10).decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in txt.splitlines():
+            k = ssh_key_parse(line)
+            if k and k["fp"] not in [x["fp"] for x in res]:
+                res.append(k)
+    return res
+
+
+def _ssh_has_password(name):
+    for line in _read("/etc/shadow").splitlines():
+        f = line.split(":")
+        if f[0] == name and len(f) > 1:
+            return bool(f[1]) and f[1][0] not in "!*"
+    return False
+
+
+def ssh_ways(eff):
+    """-> {account: ["key", "password"]}: who could sign in with these settings, and how."""
+    res = {}
+    kbd = eff.get("kbdinteractiveauthentication") == "yes" and eff.get("usepam") == "yes"
+    for pw in _ssh_accounts():
+        n, ways = pw.pw_name, []
+        root = eff.get("permitrootlogin", "prohibit-password") if pw.pw_uid == 0 else "yes"
+
+        def names(k):
+            return [x.split("@")[0] for x in eff.get(k) or []]
+        try:
+            groups = [group_name(g) for g in os.getgrouplist(n, pw.pw_gid)]
+        except OSError:
+            groups = []
+
+        def among(who, pats):
+            return any(fnmatch.fnmatchcase(w, p) for w in who for p in pats)
+        if (root == "no" or root == "forced-commands-only" or among([n], names("denyusers")) or among(groups, names("denygroups"))
+                or (names("allowusers") and not among([n], names("allowusers"))) or (names("allowgroups") and not among(groups, names("allowgroups")))):
+            res[n] = []
+            continue
+        if eff.get("pubkeyauthentication", "yes") == "yes" and _ssh_keys(pw, eff.get("authorizedkeysfile") or (".ssh/authorized_keys",)):
+            ways.append("key")
+        if root == "yes" and (eff.get("passwordauthentication") == "yes" or kbd) and _ssh_has_password(n):
+            ways.append("password")
+        res[n] = ways
+    return res
+
+
+def _ssh_files():
+    """Every file of the SSH configuration (sshd's and the ssh command's): path -> (bytes, mode). Never keys."""
+    res = {}
+    names = [SSH_MAIN, SSH_DIR + "/ssh_config"]
+    for d in (SSH_D, SSH_DIR + "/ssh_config.d"):
+        try:
+            names += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(".conf")]
+        except OSError:
+            pass
+    for p in names:
+        try:
+            st = os.stat(p)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 1 << 20:
+                with open(p, "rb") as fh:
+                    res[p] = (fh.read(), stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+    return res
+
+
+def _ssh_put(p, data, mode):
+    tmp = p + ".pi-manager-new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode & 0o755)
+        os.fsync(fd)
+    os.replace(tmp, p)
+
+
+def _ssh_set_files(want, have=None):
+    """Make the configuration exactly these files."""
+    have = _ssh_files() if have is None else have
+    for p in have:
+        if p not in want:
+            os.unlink(p)
+    for p, (data, mode) in want.items():
+        if have.get(p) != (data, mode):
+            os.makedirs(os.path.dirname(p), 0o755, exist_ok=True)
+            _ssh_put(p, data, mode)
+
+
+def ssh_backup(tag=""):
+    files = _ssh_files()
+    if SSH_MAIN not in files:
+        raise Fail(404, "There is no SSH server configuration on the Pi (%s)." % SSH_MAIN)
+    os.makedirs(SSH_BACKUPS, 0o700, exist_ok=True)
+    os.chmod(SSH_BACKUPS, 0o700)
+    while True:
+        t = time.strftime("%Y%m%d-%H%M%S")
+        name = "ssh-config-%s%s.tar.gz" % (t, "-" + tag if tag else "")
+        if not any(b["name"].startswith("ssh-config-" + t) for b in ssh_backups()):
+            break
+        time.sleep(0.2)                              # one per second at most: the name is the time it was made
+    tmp = os.path.join(SSH_BACKUPS, "." + name)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as raw:
+        with tarfile.open(fileobj=raw, mode="w:gz") as tf:
+            for p, (data, mode) in files.items():
+                ti = tarfile.TarInfo(p.lstrip("/"))
+                ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+                ti.uname = ti.gname = "root"
+                tf.addfile(ti, io.BytesIO(data))
+        raw.flush()
+        os.fsync(raw.fileno())
+    os.replace(tmp, os.path.join(SSH_BACKUPS, name))
+    for b in ssh_backups()[SSH_KEEP:]:
+        try:
+            os.unlink(os.path.join(SSH_BACKUPS, b["name"]))
+        except OSError:
+            pass
+    return name
+
+
+def ssh_backups():
+    """The backups, newest first."""
+    res = []
+    try:
+        for n in os.listdir(SSH_BACKUPS):
+            if SSH_BK_RE.match(n):
+                st = os.stat(os.path.join(SSH_BACKUPS, n))
+                m = re.search(r"\d{6}-([a-z-]+)\.tar", n)
+                res.append({"name": n, "size": st.st_size, "t": int(st.st_mtime), "why": m.group(1) if m else ""})
+    except OSError:
+        pass
+    return sorted(res, key=lambda b: b["name"][:26], reverse=True)
+
+
+def _ssh_unit():
+    for u in ("ssh.service", "sshd.service"):
+        rc, out, _e = _systemctl(["show", "--property=LoadState,ActiveState,UnitFileState", "--", u])
+        d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+        if rc == 0 and d.get("LoadState") == "loaded":
+            sock = _systemctl(["is-active", "--", u.replace(".service", ".socket")])[1].strip() == "active"
+            return {"unit": u, "active": d.get("ActiveState") == "active" or sock, "enabled": d.get("UnitFileState") in ("enabled", "alias") or sock, "socket": sock}
+    return None
+
+
+def ssh_reload():
+    """Let sshd read its configuration again. Connections that are open stay open."""
+    try:
+        u = _ssh_unit()
+    except Fail:
+        return "The new settings count from the next time SSH starts."
+    if not u or not u["active"]:
+        return "SSH isn't running: the new settings count once it's started."
+    rc, _o, err = _systemctl(["reload", "--", u["unit"]], timeout=30)
+    if rc and not u["socket"]:                       # (started per connection: the next one reads the new settings anyway)
+        raise Fail(500, "sshd couldn't read the new settings: " + (err.strip()[-300:] or "systemctl reload failed"))
+    return "They count for new connections. Ones that are open now stay open."
+
+
+def ssh_state():
+    if not tool("sshd") or not os.path.exists(SSH_MAIN):
+        return {"installed": False, "backups": ssh_backups()}
+    d = {"installed": True, "backups": ssh_backups(), "managed": _ssh_managed(), "error": None, "unit": None, "names": SSH_NAMES}
+    try:
+        d["unit"] = _ssh_unit()
+    except Fail:
+        pass
+    try:
+        eff = _ssh_effective()
+    except Fail as e:
+        d["error"], eff = e.msg, {}
+    d["now"] = {k: (eff.get(k.lower()) or [] if k == "AllowUsers" else int(eff[k.lower()]) if str(eff.get(k.lower())).isdigit() else eff.get(k.lower()))
+                for k, _v in SSH_OPTS}
+    d["ports"] = eff.get("port") or []
+    d["pam"] = eff.get("usepam") == "yes"
+    ways = ssh_ways(eff) if eff else {}
+    d["accounts"] = [{"name": p.pw_name, "root": p.pw_uid == 0, "ways": ways.get(p.pw_name) or [], "password": _ssh_has_password(p.pw_name),
+                      "keys": _ssh_keys(p, eff.get("authorizedkeysfile") or (".ssh/authorized_keys",))} for p in _ssh_accounts()]
+    fps = []
+    for n in ("ed25519", "ecdsa", "rsa"):
+        k = ssh_key_parse(_read(SSH_DIR + "/ssh_host_%s_key.pub" % n))
+        if k:
+            fps.append({"type": n.upper(), "fp": k["fp"]})
+    d["host"] = fps
+    return d
+
+
+def ssh_change(make, tag, sure=False):
+    """Change the configuration (make() writes the files), checked and undone if sshd refuses it, if it doesn't do what
+    was asked, or if nobody could sign in any more. make returns the settings that must apply. -> what to tell the user."""
+    with ssh_lock:
+        before = _ssh_files()
+        try:
+            old = ssh_ways(_ssh_effective())
+        except Fail:
+            old = {}                                 # it's broken now: restoring a backup is a way out
+        backup = ssh_backup(tag)
+        try:
+            want = make() or {}
+            rc, out = run_root(["sshd", "-t"], timeout=30, ok=None)
+            if rc:
+                raise Fail(400, "sshd doesn't accept these settings, so nothing was changed: " + (out.strip()[-300:] or "exit code %d" % rc))
+            eff = _ssh_effective()
+            for k, v in want.items():
+                got = eff.get(k.lower())
+                if k == "AllowUsers":
+                    same = sorted(set(got or [])) == sorted(set(v))
+                else:
+                    same = str(got).lower() == str(v).lower()
+                if not same:
+                    raise Fail(409, "Nothing was changed: %s is also set somewhere else in the SSH configuration, and that one counts "
+                                    "(it would stay at %s). Look for it in %s." % (k, " ".join(got) if isinstance(got, list) else got, SSH_MAIN))
+            new = ssh_ways(eff)
+            if not eff.get("authenticationmethods") or eff["authenticationmethods"] == ["any"]:
+                if not any(new.values()):
+                    raise Fail(409, "Nothing was changed: nobody could sign in over SSH any more with these settings. Add an SSH key first (Keys tab), "
+                                    "or leave signing in with a password on.")
+                lost = sorted(n for n in old if old[n] and not new.get(n))
+                if lost and not sure:
+                    raise Fail(409, "%s can sign in over SSH now, and couldn't any more with these settings." % " and ".join(lost), lost=lost)
+            return backup, ssh_reload()
+        except BaseException:
+            _ssh_set_files(before)
+            try:
+                os.unlink(os.path.join(SSH_BACKUPS, backup))         # nothing changed, so there's nothing to go back to
+            except OSError:
+                pass
+            raise
+
+
+def ssh_apply(new):
+    """Write Pi-Manager's own file from these settings (none: take it away)."""
+    def make():
+        with open(SSH_MAIN, encoding="utf-8", errors="surrogateescape") as fh:
+            main = fh.read()
+        line = "Include %s" % SSH_DROP
+        if new:
+            text = ("# Written by Pi-Manager (SSH page). sshd reads this file first, and the first value of a setting counts.\n"
+                    "# Change it on that page, or delete this file and reload ssh to go back to the other files' settings.\n")
+            for k, _v in SSH_OPTS:
+                if k in new:
+                    text += "%s %s\n" % (k, " ".join(new[k]) if isinstance(new[k], list) else new[k])
+            os.makedirs(SSH_D, 0o755, exist_ok=True)
+            _ssh_put(SSH_DROP, text.encode(), 0o644)
+            if not re.search(r"(?im)^\s*Include\s+[^#\n]*sshd_config\.d/(\*\.conf|00-pi-manager\.conf)", main):
+                st = os.stat(SSH_MAIN)
+                _ssh_put(SSH_MAIN, ("# Added by Pi-Manager: its SSH settings\n%s\n\n" % line + main).encode("utf-8", "surrogateescape"), stat.S_IMODE(st.st_mode))
+        else:
+            try:
+                os.unlink(SSH_DROP)
+            except FileNotFoundError:
+                pass
+            if line in main:
+                st = os.stat(SSH_MAIN)
+                _ssh_put(SSH_MAIN, main.replace("# Added by Pi-Manager: its SSH settings\n%s\n\n" % line, "").replace(line + "\n", "").encode("utf-8", "surrogateescape"), stat.S_IMODE(st.st_mode))
+        return new
+    return make
+
+
+# Run as the account itself, never as root: its home folder is its own, and a link in there must not lead a root process
+# to someone else's file.
+SSH_KEY_SCRIPT = r'''
+import json, os, stat, sys
+d = json.load(sys.stdin)
+def no(m):
+    print(m); sys.exit(3)
+os.umask(0o077)
+h = os.path.join(d["home"], ".ssh")
+if not os.path.isdir(d["home"]):
+    no("Its home folder (%s) doesn't exist." % d["home"])
+try:
+    os.mkdir(h, 0o700)
+except FileExistsError:
+    pass
+st = os.lstat(h)
+if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    no("%s isn't a folder of this account." % h)
+f = os.path.join(h, "authorized_keys")
+old = b""
+try:
+    st = os.lstat(f)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        no("%s is a link, or belongs to another account. Change it by hand." % f)
+    with open(f, "rb") as fh:
+        old = fh.read()
+except FileNotFoundError:
+    pass
+if d["op"] == "add":
+    new = old + (b"\n" if old and not old.endswith(b"\n") else b"") + d["line"].encode() + b"\n"
+else:
+    drop = d["lines"]
+    new = b"".join(l for l in old.splitlines(True) if l.decode("utf-8", "replace").strip() not in drop)
+    if new == old:
+        no("That key isn't there any more.")
+t = f + ".pi-manager-new"
+try:
+    os.unlink(t)
+except FileNotFoundError:
+    pass
+fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "wb") as fh:
+    fh.write(new); fh.flush(); os.fsync(fd)
+os.replace(t, f)
+if os.stat(h).st_mode & 0o022:
+    os.chmod(h, 0o700)
+'''
+
+
+def _ssh_account(name):
+    for pw in _ssh_accounts():
+        if pw.pw_name == name:
+            return pw
+    raise Fail(404, "There is no account called %s that can sign in." % str(name)[:40])
+
+
+def _ssh_as(pw, d):
+    d["home"] = pw.pw_dir
+    try:
+        r = subprocess.run([sys.executable or "/usr/bin/python3", "-I", "-c", SSH_KEY_SCRIPT], input=json.dumps(d).encode(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=30, env={"PATH": TOOL_PATH, "LANG": "C.UTF-8"}, cwd="/",
+                           **({"user": pw.pw_uid, "group": pw.pw_gid, "extra_groups": []} if pw.pw_uid else {}))
+    except subprocess.TimeoutExpired:
+        raise Fail(504, "Changing the keys took too long.")
+    if r.returncode:
+        raise Fail(409 if r.returncode == 3 else 500, r.stdout.decode("utf-8", "replace").strip()[:300] or
+                   "The keys couldn't be changed (%s)." % ((r.stderr.decode("utf-8", "replace").strip().splitlines() or ["no details"])[-1][:200]))
+
+
+def ssh_key_add(name, text):
+    pw = _ssh_account(name)
+    text = str(text or "").strip()
+    if "PRIVATE KEY" in text:
+        raise Fail(400, "That is a private key. Never paste it anywhere: it stays on your own device. Paste the public one (the file ending in .pub).")
+    if "\n" in text or "\r" in text or len(text) > 16384:
+        raise Fail(400, "Paste one public key: a single line, like ssh-ed25519 AAAA\u2026 name.")
+    k = ssh_key_parse(text)
+    if not k or k["opts"] or k["type"] not in SSH_KEY_TYPES or re.search(r"[\x00-\x1f\x7f]", text):
+        raise Fail(400, "That isn't a public SSH key. It is a single line, like ssh-ed25519 AAAA\u2026 name (the file ending in .pub).")
+    if k["bits"] is not None and k["bits"] < 2048:
+        raise Fail(400, "That RSA key has only %d bits, which is too weak. Make a new one with: ssh-keygen -t ed25519" % k["bits"])
+    if k["fp"] in [x["fp"] for x in _ssh_keys(pw)]:
+        raise Fail(409, "%s already has that key." % name)
+    _ssh_as(pw, {"op": "add", "line": text})
+    return k
+
+
+def ssh_key_delete(name, fp, sure):
+    pw = _ssh_account(name)
+    lines, comment = [], ""
+    for line in _read(os.path.join(pw.pw_dir, ".ssh/authorized_keys")).splitlines():
+        k = ssh_key_parse(line)
+        if k and k["fp"] == fp:
+            lines.append(line.strip())
+            comment = k["comment"]
+    if not lines:
+        raise Fail(404, "That key isn't there any more.")
+    if not sure:
+        try:
+            eff = _ssh_effective()
+            left = [k for k in _ssh_keys(pw) if k["fp"] != fp]
+            if ssh_ways(eff).get(name) == ["key"] and not left:
+                raise Fail(409, "It is the only way %s can sign in over SSH." % name, lost=[name])
+        except Fail as e:
+            if e.extra.get("lost"):
+                raise
+    _ssh_as(pw, {"op": "delete", "lines": lines})
+    return comment
+
+
+def ssh_restore(name, sure):
+    path = os.path.join(SSH_BACKUPS, name)
+    want = {}
+    try:
+        with tarfile.open(path, "r:gz") as tf:
+            for ti in tf:
+                p = "/" + ti.name.lstrip("/")
+                ok = p in (SSH_MAIN, SSH_DIR + "/ssh_config") or (os.path.dirname(p) in (SSH_D, SSH_DIR + "/ssh_config.d") and re.match(r"^[^/]{1,200}\.conf\Z", os.path.basename(p)))
+                if not ok or not ti.isreg() or ti.size > 1 << 20:
+                    raise Fail(400, "That backup holds something that isn't part of the SSH configuration, so it isn't used.")
+                want[p] = (tf.extractfile(ti).read(), ti.mode & 0o755)
+    except FileNotFoundError:
+        raise Fail(404, "That backup isn't there any more.")
+    except (OSError, EOFError, tarfile.TarError, zlib.error):
+        raise Fail(400, "That backup is damaged and can't be read.")
+    if SSH_MAIN not in want:
+        raise Fail(400, "That backup has no sshd_config in it.")
+    return ssh_change(lambda: _ssh_set_files(want), "before-restore", sure)
+
+
 # ----------------------------------------------------------------------------- terminal
 #  A real shell on a pseudo-terminal. The normal one runs as the service user, inside this
 #  service's restrictions (so sudo can't work: NoNewPrivileges). A root terminal is started by the
@@ -7338,12 +10115,30 @@ def _login_shell(pw):
     return sh
 
 
-def _shell_env(pw):
+# Commands typed in a terminal go into the activity log. bash itself says when one starts and how it ended: PS0 (printed
+# as a command starts) and PROMPT_COMMAND (run before each prompt) print a mark holding a random value only this terminal
+# knows; the marks are taken out before the page sees them. What is typed anywhere else (passwords for sudo, answers to
+# questions, text in an editor) is never recorded, nor are commands bash was asked to keep out of its history (typed with
+# a space in front), only that there was one.
+MARK_RE = re.compile(r"^[0-9a-f]{16}\Z")
+MARK = "\x1b]7373;"
+MARK_MAX = 64 << 10
+
+
+def _mark_env(mark):
+    hist = "$(HISTTIMEFORMAT= builtin history 1)"
+    return {"PS0": "\\e]7373;%s;C;$$;%s\\a" % (mark, hist),
+            "PROMPT_COMMAND": "printf '\\033]7373;%s;D;%%s;%%s;%%s\\037%%s\\007' \"$?\" \"$$\" \"$PWD\" \"%s\"" % (mark, hist)}
+
+
+def _shell_env(pw, mark=""):
     env = {k: os.environ[k] for k in TERM_ENV_KEEP if k in os.environ}
     env.setdefault("LANG", "C.UTF-8")
     env.update(HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name, SHELL=_login_shell(pw), TERM="xterm-256color",
                COLORTERM="truecolor", PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" if pw.pw_uid == 0
                else "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games", PFM_TERMINAL="1")
+    if mark and os.path.basename(_login_shell(pw)) == "bash":
+        env.update(_mark_env(mark))
     return env
 
 
@@ -7353,7 +10148,7 @@ def _ctty():                     # in the child: make the pty our controlling te
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def _spawn_here(uid, cwd, cols, rows):
+def _spawn_here(uid, cwd, cols, rows, mark=""):
     """Start a login shell for `uid` (must be our own user unless we're root) on a new pty -> (master, Popen)."""
     pw = pwd.getpwuid(uid)
     m, sl = os.openpty()
@@ -7365,7 +10160,7 @@ def _spawn_here(uid, cwd, cols, rows):
         if os.geteuid() == 0 and uid != 0:          # the root helper starting your user's shell
             os.fchown(sl, uid, -1)
             drop = {"user": uid, "group": pw.pw_gid, "extra_groups": os.getgrouplist(pw.pw_name, pw.pw_gid)}
-        proc = subprocess.Popen([_login_shell(pw), "-l"], stdin=sl, stdout=sl, stderr=sl, cwd=cwd, env=_shell_env(pw),
+        proc = subprocess.Popen([_login_shell(pw), "-l"], stdin=sl, stdout=sl, stderr=sl, cwd=cwd, env=_shell_env(pw, mark),
                                 start_new_session=True, preexec_fn=_ctty, close_fds=True, **drop)
     except Exception:
         os.close(m)
@@ -7393,7 +10188,13 @@ def _nnp():
 
 
 class Term(object):
-    def __init__(self, fd, sk, root, proc=None, hold=None, how=""):
+    def __init__(self, fd, sk, root, proc=None, hold=None, how="", mark="", ctx=None):
+        self.mark = (MARK + mark + ";").encode() if mark else b""
+        self.ctx = ctx or {}                         # who opened it, for its commands in the activity log
+        self.mhold, self.mheld = b"", 0.0            # the start of what may be a mark, and since when
+        self.since = bytearray()                     # what was shown since the last prompt began
+        self.cwd, self.last, self.cmds = "", {}, {}  # folder; shell's pid -> its last history number; pid -> its command that's running
+        self.why = ""
         self.id = secrets.token_hex(16)
         self.fd, self.sk, self.root, self.proc, self.hold, self.how = fd, sk, root, proc, hold, how
         self.buf, self.base = bytearray(), 0
@@ -7406,6 +10207,7 @@ class Term(object):
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)
         fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         self.n = 1 + max([t.n for t in terms.values() if t.sk == sk] or [0])
+        self.user = "root" if root else user_name(os.getuid())
 
     def public(self):
         return {"id": self.id, "n": self.n, "root": self.root, "alive": self.alive, "cols": self.cols, "rows": self.rows,
@@ -7421,11 +10223,116 @@ class Term(object):
             self.t_out = time.time()
             self.cond.notify_all()
 
+    def feed(self, b):
+        """Show what the terminal printed, without the marks."""
+        if not self.mark:
+            return self.add(b)
+        b = self.mhold + b
+        self.mhold = b""
+        while b:
+            i = b.find(self.mark)
+            if i < 0:
+                k = next((k for k in range(min(len(self.mark) - 1, len(b)), 0, -1) if b.endswith(self.mark[:k])), 0)
+                self.mhold, b = b[len(b) - k:], b[:len(b) - k]
+                if b:
+                    self.show(b)
+                break
+            j = b.find(b"\x07", i)
+            if i:
+                self.show(b[:i])
+            if j < 0:
+                if len(b) - i <= MARK_MAX:
+                    self.mhold = b[i:]
+                break
+            try:
+                self.marked(b[i + len(self.mark):j].decode("utf-8", "replace"))
+            except Exception as e:  # noqa  (the log must never break a terminal)
+                log("terminal commands:", repr(e))
+            b = b[j + 1:]
+        if self.mhold and not self.mheld:
+            self.mheld = time.time()
+        elif not self.mhold:
+            self.mheld = 0.0
+
+    def show(self, b):
+        if len(self.since) < 64 << 10:
+            self.since += b
+        self.add(b)
+
+    def marked(self, m):
+        kind, _s, rest = m.partition(";")
+        now = time.time()
+
+        def hist(t):
+            h = re.match(r"\s*(\d+)[ *] ?(.*)", t, re.S)
+            return (int(h.group(1)), h.group(2).replace("\r\n", "\n").rstrip()) if h else (None, "")
+        if kind == "D":                              # a prompt: the last command of this shell (if any) has ended
+            code, pid, rest = rest.split(";", 2)
+            cwd, _s, h = rest.partition("\x1f")
+            self.cwd = cwd[:1000]
+            self.last[pid] = hist(h)[0]
+            del self.since[:]
+            c = self.cmds.pop(pid, None)
+            if c:
+                code = int(code) if code.isdigit() else None
+                for p in [p for p, x in self.cmds.items() if x["t"] >= c["t"]]:
+                    self.cmd_end(self.cmds.pop(p), now, code)        # the "exit" of a shell that ran inside this one
+                self.cmd_end(c, now, code)
+        elif kind == "C":
+            pid, _s, h = rest.partition(";")
+            num, cmd = hist(h)
+            if num is None or num == self.last.get(pid):
+                # not added to the history: the same command as the last one again (its text is on the screen), or one
+                # typed with a space in front to keep it out
+                flat = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\s\x00-\x1f]", "", bytes(self.since).decode("utf-8", "replace"))
+                if not (num and cmd and re.sub(r"[\s\x00-\x1f]", "", cmd) in flat):
+                    cmd = None
+            if cmd and cmd[0].isspace():                 # a space in front, in a shell that keeps those in its history
+                cmd = None
+            self.cmds.pop(pid, None)
+            if len(self.cmds) < 50:
+                self.cmds[pid] = {"t": now, "cmd": cmd, "cwd": self.cwd, "id": secrets.token_hex(8), "in": False}
+
+    def cmd_entry(self, c, **more):
+        red = act_redact(c["cmd"]) if c["cmd"] else None
+        first = (red or "").split("\n")[0]
+        what = "A command kept out of the history" if red is None else first[:300] + (" \u2026" if len(red) > len(first[:300]) else "")
+        x = dict(self.ctx, cat="terminal", title="Command", id=c["id"], cwd=c["cwd"], term=self.n, sys=self.user, **more)
+        if red is None:
+            x["hidden"] = True
+        else:
+            x["cmd"] = red[:4000]
+        e = {"t": round(c["t"], 1), "what": what, "ok": True, "admin": self.root}
+        e.update({k: v for k, v in x.items() if v not in (None, "", [])})
+        return e
+
+    def cmd_end(self, c, now, code):
+        dur = round(now - c["t"], 1)
+        if c["in"]:
+            act_running.discard(c["id"])
+            act_update(c["id"], run=None, exit=code, dur=dur)
+        else:
+            act_write(self.cmd_entry(c, exit=code, dur=dur))
+
+    def cmd_tick(self):
+        """A command that isn't over within a second is written down while it runs."""
+        now = time.time()
+        for c in list(self.cmds.values()):
+            if not c["in"] and now - c["t"] >= 1:
+                c["in"] = True
+                act_running.add(c["id"])
+                act_write(self.cmd_entry(c, run=True))
+
     def pump(self):
         while not self.closing:
             try:
-                r, _, _ = select.select([self.fd], [], [], 1.0)
+                r, _, _ = select.select([self.fd], [], [], 0.05 if self.mhold else 0.5 if self.cmds else 1.0)
+                if self.cmds:
+                    self.cmd_tick()
                 if not r:
+                    if self.mhold and (len(self.mhold) < len(self.mark) or time.time() - self.mheld > 5):
+                        b, self.mhold, self.mheld = self.mhold, b"", 0.0     # it wasn't a mark after all
+                        self.show(b)
                     continue
                 b = os.read(self.fd, 65536)
             except (InterruptedError, BlockingIOError):
@@ -7434,7 +10341,10 @@ class Term(object):
                 b = b""                              # EIO: the shell (and everything on the terminal) has gone
             if not b:
                 break
-            self.add(b)
+            self.feed(b)
+        for c in list(self.cmds.values()):           # the shell ended (exit) or was closed while these ran
+            self.cmd_end(c, time.time(), None)
+        self.cmds.clear()
         with self.fdlock:
             for fd in (self.hold, self.fd):           # closing the master hangs up the shell (SIGHUP)
                 if fd is not None:
@@ -7464,6 +10374,12 @@ class Term(object):
             self.alive = False
             self.ended = time.time()
             self.cond.notify_all()
+        if self.ctx and self.why != "page":           # (closed from the page: that request is logged itself)
+            e = {"t": round(self.ended, 1), "what": "Terminal %d ended" % self.n, "ok": True, "admin": self.root}
+            e.update(self.ctx, cat="terminal", title="Terminal Closed", sys=self.user, facts=[
+                ["Terminal", str(self.n)], ["Why", self.why or "The shell ended" + (" (exit code %d)" % code if code else "")],
+                ["Was open for", _took(self.ended - self.started)]])
+            act_write({k: v for k, v in e.items() if v not in (None, "", [])})
 
     def write(self, data):
         with self.fdlock:
@@ -7510,19 +10426,21 @@ def term_start(t):
     return t
 
 
-def term_close(t):
+def term_close(t, why="page"):
+    t.why = t.why or why
     t.closing = True
     with t.cond:
         t.cond.notify_all()
 
 
 def _session_alive(sk):
-    rec = auth_rec()
     now = time.time()
+    idle = sess_cfg()[0]
     with lock:
         s = sessions.get(sk)
-        return bool(s and rec and s["exp"] > now and s.get("ver") == rec["salt"]
-                    and (s.get("remember") or now - s.get("last", 0) <= CFG["idle_timeout"]))
+        rec = account(s.get("user") or "") if s else None
+        return bool(s and rec and s["exp"] > now and (s.get("ver") == rec["salt"] or s.get("elev_grace", 0) > now) and may(s, "terminal")
+                    and (s.get("remember") or not idle or now - s.get("last", 0) <= idle))
 
 
 def term_reaper():
@@ -7548,15 +10466,16 @@ def term_reaper():
             quiet = now - max(t.t_in, t.t_out)
             unwatched = now - max(t.t_seen, t.t_out)
             if not _session_alive(t.sk) or quiet > TERM_IDLE or unwatched > TERM_UNWATCHED:
-                log("closing an idle terminal" if _session_alive(t.sk) else "closing a terminal: its sign-in ended")
-                term_close(t)
+                on = _session_alive(t.sk)
+                log("closing an idle terminal" if on else "closing a terminal: its sign-in ended")
+                term_close(t, "Nobody was using it" if on else "Its sign-in ended")
 
 
 def term_close_session(sk):
     with lock:
         items = [t for t in terms.values() if t.sk == sk]
     for t in items:
-        term_close(t)
+        term_close(t, "Signed out")
         with lock:
             terms.pop(t.id, None)
 
@@ -7679,6 +10598,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header("X-PFM-Track", json.dumps(self._trk))     # for the signed-in service's file history
         if ADMIN and getattr(self, "_act", None) and code < 300:
             self.send_header("X-PFM-Act", json.dumps(self._act))        # its line for the activity log
+        if ADMIN and getattr(self, "_note", None) and code < 300:
+            self.send_header("X-PFM-Note", json.dumps(self._note))      # and what its card needs to know
         for k, v in (extra or {}).items():
             if isinstance(v, list):
                 for x in v:
@@ -7810,7 +10731,9 @@ class H(BaseHTTPRequestHandler):
 
     def _handle(self):
         self._consumed = False
-        self._act_body = self._resp = self._act = self._code = self._sess = self._act_admin = None
+        self._act_body = self._resp = self._act = self._code = self._sess = self._act_admin = self._note = None
+        self._guest_root = ""
+        self._cut, self._root, self._t0 = False, False, time.time()
         if not self._host_ok():
             self._drain()
             return self._text(421, "This file manager doesn't answer to that host name. Use the Pi's IP address, "
@@ -7834,7 +10757,7 @@ class H(BaseHTTPRequestHandler):
             d.update(f.extra)
             self._json(f.code, d)
         except (BrokenPipeError, ConnectionResetError):  # the browser went away (a download stopped part-way): nothing to answer
-            self.close_connection = True
+            self.close_connection = self._cut = True
         except OSError as e:
             self._json(500 if e.errno not in (errno.EACCES, errno.EPERM) else 403, {"error": "Failed: " + os_msg(e) + "."})
         if not ADMIN:
@@ -7844,35 +10767,84 @@ class H(BaseHTTPRequestHandler):
                 log("activity log:", repr(e))
 
     def _activity(self, ep):
-        """Write the request to the activity log: every change that worked, plus wrong passwords."""
-        if self.command not in ("POST", "PUT") or ep in ACT_SKIP or self._code is None:
+        """Write the request to the activity log: what was changed, downloaded or opened, wrong passwords, and what failed
+        on the Pi's side."""
+        get = self.command == "GET" and ep in ACT_GET
+        if self._code is None or ep not in ACT_KIND or not (get or (self.command in ("POST", "PUT") and ep not in ACT_SKIP)):
             return
-        ok = self._code < 400
-        if not ok and not (ep in ("login", "admin/unlock") and self._code in (401, 403, 429)):
+        ok, code = self._code < 400, self._code
+        resp = self._resp if isinstance(self._resp, dict) else {}
+        body = self._act_body if isinstance(self._act_body, dict) else {}
+        root = self._guest_root
+        if root and ("p" in body or ep in ("mkfile", "delete", "zipdl/prepare")):      # a guest's paths start at their folder: log the whole one
+            body = dict(body, p=(root + "/" + str(body.get("p") or "")).rstrip("/"))
+        guess = ep in ("login", "admin/unlock", "settings/password") and code in (401, 403, 429) and resp.get("wrong")
+        if not ok and not guess and (code < 500 or code == 503 or get):
+            return                                       # refused or not possible, and the page said why: nothing happened
+        if ep == "upload/finish" and resp.get("again"):
             return
-        if ep in ("upload/finish",) and isinstance(self._resp, dict) and self._resp.get("again"):
-            return
-        if ep in ("net/fix", "net/rule") and ok and not (isinstance(self._resp, dict) and isinstance(self._resp.get("job"), dict)):
+        if ep in ("net/fix", "net/rule") and ok and not isinstance(resp.get("job"), dict):
             return                                       # only the plan was shown (or a result dismissed): nothing changed yet
-        sess = self._sess or {}
-        if ok:
-            what = self._act or act_describe(ep, self._act_body, self._resp)
-            if ep == "admin/unlock" and isinstance(self._act_body, dict):
-                b = self._act_body
-                what = ("Unlocked a system drive for one change" if b.get("system")
-                        else "Unlocked admin mode for one change" if b.get("once") else "Unlocked admin mode for 10 minutes")
-        else:
-            what = {"login": "Wrong password at sign-in", "admin/unlock": "Wrong admin password"}[ep]
-            if self._code == 429:
+        if get:
+            if not self._note:                           # a piece of a file (a resumed download): logged when it began
+                return
+            body = {"name": self._q("name")} if ep == "ssh/backup/get" else {"p": (root + "/" if root else "") + self._q("p")}
+        if ep in ("upload/cancel", "term/close") and not self._note:
+            return
+        sess, note = self._sess or {}, self._note or {}
+        cat, title, facts = act_facts(ep, body, resp, note)
+        merge = stop = None
+        window, count, weak, x = 0, True, False, {}
+        what = self._act or act_describe(ep, body, resp, note)
+        ip = self._ip()
+        if ok and ep == "admin/unlock":
+            what = ("Unlocked a system drive for one change" if body.get("system")
+                    else "Unlocked admin mode for one change" if body.get("once") else "Unlocked admin mode for 10 minutes")
+            facts = [["Unlocked for", "One change to a system drive" if body.get("system") else "One change" if body.get("once") else "10 minutes"]]
+        if ok and ep == "login":
+            facts = [["Stays signed in", _span(sess_cfg()[2] * 86400) if body.get("remember") else "Until the browser closes, or " + _span(sess_cfg()[1] * 3600)]]
+        if ep in ("login", "admin/unlock", "settings/password"):
+            stop = "guess|%s|%s" % (ep, ip)
+        if guess:
+            merge, window = stop, 3600
+            what = {"login": "Wrong password at sign-in", "admin/unlock": "Wrong admin password", "settings/password": "Wrong current password"}[ep]
+            title = "Wrong Password" if ep != "admin/unlock" else "Wrong Admin Password"
+            cat = "signin"
+            facts = [["Tried to", {"login": "Sign in", "admin/unlock": "Unlock admin mode", "settings/password": "Change the sign-in password"}[ep]]]
+            if ep == "login" and body.get("user"):
+                facts.append(["Name used", str(body["user"])[:40]])
+            if code == 429:
                 what += " (locked out for a while)"
-        csrf = sess.get("csrf") or (self._resp.get("csrf") if isinstance(self._resp, dict) else "") or ""
+        elif not ok:
+            facts.append(["What went wrong", str(resp.get("error") or "Error %d" % code)[:300]])
+        if get:
+            merge, window, count = "%s|%s|%s" % (ep, ip, hashlib.sha256(str(body.get("p") or body.get("name")).encode("utf-8", "replace")).hexdigest()[:16]), 120, False
+            if ep == "download" and self._cut:
+                weak, title, what = True, "Download Stopped", "Stopped downloading " + _act_path(body["p"])
+            took = time.time() - self._t0
+            if ep == "download" and took >= 2:
+                facts.append(["Took", _took(took)])
+        csrf = sess.get("csrf") or resp.get("csrf") or ""
         unlock = self._act_admin if ep not in ("admin/unlock", "login", "logout") else None
         upd = None
-        if ok and ep in ("versions/self", "versions/sdimager", "versions/isoimager") and isinstance(self._act_body, dict):
-            v = str(self._act_body.get("version") or "")
+        if ok and ep in ("versions/self", "versions/isoimager"):
+            v = str(body.get("version") or "")
             if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
                 upd = {"what": ep.split("/")[1], "version": v}    # its changelog can be opened
-        act_add(what, self._ip(), self.headers.get("User-Agent", ""), act_who(csrf), ok, bool(unlock), unlock, upd, self._act_kind())
+        if cat not in ("signin", "settings"):
+            x["sys"] = "root" if self._root or note.get("root") else user_name(os.getuid())
+        if ep in ACT_JOBS and ok:
+            x["job"] = True                              # it was started then: Notifications shows how it ended
+        act_add(what, ip, self.headers.get("User-Agent", ""), act_who(csrf), ok, bool(unlock), unlock, upd, self._act_kind(),
+                merge, window, stop, count, weak, cat=cat, title=title, facts=facts, user=self._who_name(sess.get("user") or (str(body.get("user") or "") if ep == "login" else "")) if (sess or ok) and ep != "signup" else "", **x)
+
+    def _who_name(self, name):
+        """The signed-in user's name for the log: only once there are more than the main account."""
+        return name or ("Main account" if users() else "")
+
+    def _owner_note(self, st, **more):
+        self._note = dict({"dir": stat.S_ISDIR(st.st_mode), "owner": "%s:%s" % (user_name(st.st_uid), group_name(st.st_gid)),
+                           "mode": "%o" % stat.S_IMODE(st.st_mode), "size": st.st_size}, **more)
 
     do_GET = do_HEAD = do_POST = do_PUT = _handle
 
@@ -7936,7 +10908,13 @@ class H(BaseHTTPRequestHandler):
         if self.command not in ("GET", "HEAD"):
             self._drain()
             return self._text(405, "Method not allowed")
-        name = {"": "index.html", "index.html": "index.html", "app.js": "app.js", "app.css": "app.css",
+        if sub == "share/":                              # its files are next to it, so the address has no slash at the end
+            self.send_response(301)
+            self.send_header("Location", CFG["prefix"] + "/share")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        name = {"": "index.html", "index.html": "index.html", "share": "share.html", "share.js": "share.js", "share.css": "share.css", "app.js": "app.js", "app.css": "app.css",
                 "vendor/xterm.js": "vendor/xterm.js", "vendor/xterm.css": "vendor/xterm.css",
                 "vendor/addon-fit.js": "vendor/addon-fit.js", "vendor/addon-webgl.js": "vendor/addon-webgl.js"}.get(sub)
         if not name:
@@ -7944,7 +10922,10 @@ class H(BaseHTTPRequestHandler):
         with open(os.path.join(STATIC, name), "rb") as fh:
             b = fh.read()
         csp, cache = CSP, "no-store"
-        if name == "index.html":
+        if name == "share.html":
+            for x in (b'href="share.css', b'src="share.js'):
+                b = b.replace(x, x + b"?v=" + VERSION.encode())
+        elif name == "index.html":
             # the terminal (xterm.js) adds <style> elements for its colours and sizes: allow those
             # with a one-time nonce instead of allowing inline styles in general
             nonce = secrets.token_urlsafe(18)
@@ -7965,28 +10946,36 @@ class H(BaseHTTPRequestHandler):
     def _api(self, ep):
         m = self.command
         self._trk = []
+        REQ.low, REQ.jail, REQ.who = False, None, ""
         write = m in ("POST", "PUT")
         if write and not self._same_origin():
             raise Fail(403, "Cross-site request blocked.")
         if ADMIN:
             return self._admin_api(ep)
         tok = self._token()
-        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job"))   # polling doesn't keep you signed in
+        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job", "storage/power", "versions/autorefresh", "requests"))   # polling doesn't keep you signed in
         # admin mode as the request came in, for the activity log: a one-change unlock has ended by the time it's logged
         self._act_admin = (("system" if sess.get("elev_sys") else "once" if sess.get("elev_once") else "timed")
                            if sess and elev_left(sess) else None)
 
         if ep == "state" and m in ("GET", "HEAD"):
-            d = {"auth": bool(sess), "version": VERSION, "passwordSet": bool(auth_rec()),
+            d = {"auth": bool(sess), "version": VERSION, "passwordSet": bool(auth_rec()), "names": any("folder" not in u for u in users().values()), "portal": signup_on() or any("folder" in u for u in users().values()), "days": sess_cfg()[2], "signup": signup_on(), "pwMin": PW_MIN,
                  "maxUpload": CFG["max_upload_mb"] << 20, "https": self._https(), "ca": bool(ca_cert())}
+            g = guest(sess)
+            if g:                                        # a guest's page needs to know this much and no more
+                d.update(csrf=sess["csrf"], user=sess["user"], guest={"name": g["parts"][-1] if g["parts"] else "", "write": g["write"]})
+                return self._json(200, d)
             if sess:
-                d.update(csrf=sess["csrf"], home=rel_str(clean_rel(CFG["home"])), whole=WHOLE,
-                         admin=elev_left(sess), adminOnce=bool(sess.get("elev_once")), adminSys=bool(sess.get("elev_sys")) and elev_left(sess) > 0, adminAvailable=os.path.exists(CFG["admin_socket"]))
+                d.update(csrf=sess["csrf"], user=sess.get("user") or "", mayAdmin=may(sess, "admin"), mayTerm=may(sess, "terminal"), home=rel_str(_clean_rel(CFG["home"])), whole=WHOLE,
+                         admin=elev_left(sess), adminOnce=bool(sess.get("elev_once")), adminSys=bool(sess.get("elev_sys")) and elev_left(sess) > 0, adminAvailable=may(sess, "admin") and os.path.exists(CFG["admin_socket"]))
             return self._json(200, d)
 
         if ep == "login" and m == "POST":
             d = self._body_json()
             ip = self._ip()
+            user = str(d.get("user") or "").strip().lower()[:64]
+            user = "" if user in ("pi-manager", "main") else user        # the main account has no name of its own
+            self._act_body = {"user": user, "remember": bool(d.get("remember"))}
             if not auth_rec():
                 raise Fail(403, "No password is set on the Pi yet. Run: sudo pi-manager-passwd")
             if not self._https():                                       # never take a password over plain http
@@ -7998,12 +10987,18 @@ class H(BaseHTTPRequestHandler):
             try:
                 wait = locked_for(ip)
                 if wait > 0:
-                    raise Fail(429, "Too many wrong passwords. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1)
-                if password_ok(d.get("password")):
+                    raise Fail(429, "Too many wrong passwords. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1, wrong=True)
+                rec = account(user)
+                asked = None if rec else next((r for r in reversed(req_load()) if r["name"] == user), None)
+                # a name that doesn't exist takes as long to check as one that does, and gets the same answer
+                good = password_ok(d.get("password"), rec or asked or {"salt": "00" * 16, "hash": "-", "iter": auth_rec().get("iter")})
+                if good and asked:                                      # (only said to someone who knows its password)
+                    raise Fail(403, "Your request hasn't been approved yet. You can sign in once it is.", pending=True)
+                if good and rec:
                     with lock:
                         fails.pop(ip, None)
                     end_session(tok)                                    # never reuse an old token
-                    t, s = new_session(bool(d.get("remember")))
+                    t, s = new_session(bool(d.get("remember")), user)
                     age = int(s["exp"] - time.time()) if s["remember"] else None
                     return self._json(200, {"ok": True, "csrf": s["csrf"]}, {"Set-Cookie": self._cookie(t, age)})
                 note_fail(ip)
@@ -8013,14 +11008,23 @@ class H(BaseHTTPRequestHandler):
             finally:
                 login_gate.release()
             if wait > 0:
-                raise Fail(429, "Wrong password. Sign-in is locked for %d s." % (int(wait) + 1), retry=int(wait) + 1)
-            raise Fail(401, "Wrong password.")
+                raise Fail(429, "Wrong password. Sign-in is locked for %d s." % (int(wait) + 1), retry=int(wait) + 1, wrong=True)
+            raise Fail(401, "Wrong name or password." if users() else "Wrong password.", wrong=True)
+
+        if ep == "signup" and m == "POST":
+            return self._signup()
 
         if not sess:
             raise Fail(401, "Please sign in.", login=True)
         if write and not hmac.compare_digest(self.headers.get("X-PFM-CSRF", ""), sess["csrf"]):
             raise Fail(403, "Invalid security token. Reload the page.")
         self._sess = sess
+        REQ.low = not may(sess, "admin")
+        g = guest(sess)
+        if g:
+            return self._guest(ep, m, sess, tok, g)
+        if sess.get("elev") and not may(sess, "admin"):      # the right to unlock admin mode was taken away meanwhile
+            self._admin_lock(sess)
 
         if ep == "activity" and m in ("GET", "HEAD"):
             try:
@@ -8030,9 +11034,14 @@ class H(BaseHTTPRequestHandler):
                 raise Fail(400, "Bad request.")
             if limit not in (25, 50, 100):
                 limit = 25
-            items, total, size = act_read((page - 1) * limit, limit)
+            cat = str(self._q("cat") or "")
+            if cat and cat not in dict(ACT_CATS):
+                raise Fail(400, "Bad request.")
+            # a user who may not unlock admin mode sees what they did themselves, not what everyone did
+            only = None if may(sess, "admin") else sess.get("user")
+            items, total, size = act_read((page - 1) * limit, limit, cat, str(self._q("q") or "").strip()[:100], only)
             return self._json(200, {"items": items, "total": total, "size": size, "page": page, "limit": limit,
-                                    "pages": max(1, -(-total // limit)), "max": ACT_MAX, "me": act_who(sess["csrf"])})
+                                    "pages": max(1, -(-total // limit)), "max": ACT_MAX, "me": act_who(sess["csrf"]), "cats": ACT_CATS, "own": only is not None})
         if ep == "activity/clear" and m == "POST":
             self._drain()
             if not elev_left(sess):
@@ -8043,7 +11052,7 @@ class H(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     pass
             act_add("Cleared the activity log", self._ip(), self.headers.get("User-Agent", ""), act_who(sess["csrf"]), True, True,
-                    self._act_admin, None, self._act_kind())
+                    self._act_admin, None, self._act_kind(), cat="settings", title="Activity Log Cleared", user=self._who_name(sess.get("user")))
             log("activity log cleared from", self._ip())
             return self._json(200, {"ok": True})
 
@@ -8060,8 +11069,36 @@ class H(BaseHTTPRequestHandler):
             if d.get("once") is not True or sess.get("elev_once") or sess.get("elev_sys"):
                 self._admin_lock(sess)                   # once: the page ending a one-change unlock; admin mode
             return self._json(200, {"ok": True, "admin": elev_left(sess)})   # unlocked for 10 minutes stays
-        if ep == "versions/job" and os.path.exists(CFG["admin_socket"]):
+        if ep in ("versions/job", "versions/autorefresh", "storage/power") and os.path.exists(CFG["admin_socket"]):
             return self._to_admin(sess, elev=False)      # updates run in the root helper
+        if ep == "settings" and m in ("GET", "HEAD"):
+            return self._settings(sess)
+        if ep == "requests" and m in ("GET", "HEAD"):
+            return self._json(200, {"requests": [{"id": r["id"], "name": r["name"]} for r in req_load()] if may(sess, "admin") else [],
+                                    "cleaned": cleaned() if may(sess, "admin") else None})
+        if ep == "settings/users/folder" and m == "POST":
+            return self._share_folder(self._body_json(), sess)
+        if ep == "settings/users/decline" and m == "POST":
+            d = self._body_json()
+            self._act_body = {"name": str(d.get("name") or "")[:40]}
+            if not may(sess, "admin"):
+                raise Fail(403, "Only someone who may unlock admin mode can answer a request.", noAdmin=True)
+            if not req_drop(str(d.get("id") or "")):
+                raise Fail(404, "That request isn't there any more.")
+            return self._json(200, {"ok": True})
+        if ep == "settings/users/approve" and m == "POST" and elev_left(sess):
+            self._to_admin(sess)
+            if self._code == 200:
+                req_drop(str((self._act_body or {}).get("id") or ""))
+            return None
+        if ep == "settings/password" and m == "POST":
+            return self._own_password(sess)
+        if ep == "ssh" and m in ("GET", "HEAD"):
+            if not may(sess, "admin"):
+                raise Fail(403, "Only someone who may unlock admin mode can see the SSH settings.", noAdmin=True)
+            if not os.path.exists(CFG["admin_socket"]):
+                raise Fail(503, "The root helper (pi-manager-admin) isn't running, so the SSH settings can't be read.")
+            return self._to_admin(sess, elev=False)      # reading them needs root; nothing secret is in the answer
         if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk") and os.path.exists(CFG["admin_socket"]):
             try:
                 return self._to_admin(sess, elev=bool(elev_left(sess)))    # read-only or stopping: no admin needed
@@ -8134,6 +11171,8 @@ class H(BaseHTTPRequestHandler):
         d = self._body_json()
         once = d.get("once") is True
         system = d.get("system") is True
+        if not may(sess, "admin"):
+            raise Fail(403, "Your account may not unlock admin mode. Someone with the main account can allow it under Settings, Users.", noAdmin=True)
         body = json.dumps({"password": d.get("password"), "once": once or system, "system": system}).encode()
         c = self._admin_conn(CFG["prefix"] + "/api/admin/unlock", "POST", len(body), {"Content-Type": "application/json"})
         try:
@@ -8146,7 +11185,7 @@ class H(BaseHTTPRequestHandler):
             c.close()
         if r.status != 200 or not res.get("token"):
             raise Fail(r.status if r.status != 200 else 500, res.get("error", "Admin unlock failed."),
-                       **{k: v for k, v in res.items() if k == "retry"})
+                       **{k: v for k, v in res.items() if k in ("retry", "wrong")})
         with lock:
             if system and elev_left(sess) and not sess.get("elev_once") and not sess.get("elev_sys"):
                 sess["elev_keep"] = [sess["elev"], sess["elev_exp"]]    # admin mode was on: it carries on after the one change
@@ -8170,8 +11209,181 @@ class H(BaseHTTPRequestHandler):
             except (Fail, OSError, http.client.HTTPException):
                 pass
 
+    def _guest(self, ep, m, sess, tok, g):
+        """Every request of someone who signed in as a guest: only what's on the lists, only inside their folder, always as
+        the service's own user (never through the root helper, apart from checking and writing their own password)."""
+        REQ.jail, REQ.who = g["parts"] or [], sess["user"]
+        self._guest_root = rel_str(g["parts"] or [])
+        ok = GUEST_GET if m in ("GET", "HEAD") else GUEST_POST | GUEST_WRITE if m in ("POST", "PUT") else ()
+        if ep not in ok or (m == "PUT") != (ep == "upload/chunk"):
+            raise Fail(403, "That isn't part of the sharing page.")
+        if ep in GUEST_WRITE and not g["write"]:
+            raise Fail(403, "You can look at and download the files here, not add or delete any.")
+        if ep == "logout":
+            self._drain()
+            end_session(tok)
+            return self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
+        if ep == "settings/password":
+            return self._own_password(sess)
+        if g["parts"] is None:
+            raise Fail(403, "The folder shared with you isn't available. Ask the person who gave you access.")
+        if ep == "list":
+            return self._guest_list()
+        self._dispatch(ep)
+        if self._trk:
+            flog_apply(self._trk)
+
+    def _guest_list(self):
+        """The folder as a guest sees it: files and folders with size and date. No hidden files, links, owners or paths."""
+        fd = open_dir(clean_rel(self._q("p")))
+        try:
+            gc_parts(fd)
+            out = []
+            for de in os.scandir(fd):
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                d = stat.S_ISDIR(st.st_mode)
+                if (d or stat.S_ISREG(st.st_mode)) and not de.name.startswith("."):
+                    out.append({"name": de.name, "size": 0 if d else st.st_size, "mtime": int(st.st_mtime), "dir": d})
+            free = max(0, free_space(fd) - GUEST_SPARE)
+        finally:
+            os.close(fd)
+        return self._json(200, {"entries": out, "free": free})
+
+    def _spare(self):
+        return SPARE if getattr(REQ, "jail", None) is None else GUEST_SPARE
+
+    def _signup(self):
+        d = self._body_json()
+        self._act_body = {}
+        ip, name = self._ip(), str(d.get("user") or "").strip().lower()
+        if not signup_on():
+            raise Fail(403, "Asking for access is turned off on this Pi.")
+        if not self._https():
+            raise Fail(403, "Ask for access over https:// only.")
+        if not USER_RE.match(name):
+            raise Fail(400, "A name starts with a letter and holds only letters, digits, dots, dashes and underscores (at most 32).")
+        if name in USER_TAKEN:
+            raise Fail(400, '"%s" can\'t be used as a name here. Choose another.' % name)
+        pw_check(d.get("password"))
+        wait = locked_for(ip)
+        if wait > 0:
+            raise Fail(429, "Too many tries from this device. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1)
+        now = time.time()
+        with req_lock:
+            req_tries[:] = [x for x in req_tries if now - x[0] < 3600]
+            rs = req_load()
+            if (sum(1 for x in req_tries if x[1] == ip) >= REQ_TRIES or len(req_tries) >= REQ_TRIES_ALL or len(rs) >= REQ_MAX
+                    or sum(1 for r in rs if r["ip"] == ip) >= REQ_MAX_IP):
+                raise Fail(429, "There are too many requests waiting already. Ask the Pi's owner to look at them, or try again later.")
+            req_tries.append([now, ip])
+        if not login_gate.acquire(timeout=10):
+            raise Fail(429, "Busy. Try again in a few seconds.", retry=5)
+        try:
+            h = new_hash(d["password"])
+        finally:
+            login_gate.release()
+        kind, dev = self._act_kind(), _act_device(self.headers.get("User-Agent", ""))
+        with req_lock:
+            req_save((req_load() + [dict(id=secrets.token_hex(8), name=name, t=int(now), ip=ip[:64], dev=("%s, %s" % (kind, dev))[:80], **h)])[:REQ_MAX])
+        self._act_body = {"name": name}
+        log("account requested from", ip)
+        return self._json(200, {"ok": True})
+
+    def _share_folder(self, d, sess):
+        """Before a folder is given to a guest: may it be, is it there, and can the service's user read and write it (guests
+        get no more than that user has)? {make: true} makes it, as that user."""
+        self._act_body = {}
+        if not may(sess, "admin"):
+            raise Fail(403, "Only someone who may unlock admin mode can do that.", noAdmin=True)
+        parts = clean_rel(d.get("p"))
+        share_ok(parts)
+        me = user_name(os.getuid())
+        if d.get("make") is True:
+            for i in range(1, len(parts) + 1):
+                fd = open_dir(parts[:i - 1])
+                try:
+                    os.mkdir(parts[i - 1], 0o775, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                except OSError as e:
+                    raise Fail(403, "/%s couldn't be made as %s: %s. Make it in Files with admin mode unlocked, and give it to %s."
+                               % (rel_str(parts[:i]), me, os_msg(e), me))
+                finally:
+                    os.close(fd)
+        try:
+            fd = open_dir(parts)
+        except Fail as e:
+            if e.code == 404:
+                return self._json(200, {"path": rel_str(parts), "missing": True})
+            raise
+        try:
+            if not os.access(".", os.R_OK | os.X_OK, dir_fd=fd):
+                raise Fail(403, "%s, the user Pi-Manager runs as, can't open that folder." % me)
+            return self._json(200, {"path": rel_str(parts), "missing": False, "write": os.access(".", os.W_OK | os.X_OK, dir_fd=fd), "me": me})
+        finally:
+            os.close(fd)
+
+    def _settings(self, sess):
+        idle, hours, days = sess_cfg()
+        d = {"me": {"name": sess.get("user") or "", "admin": may(sess, "admin"), "terminal": may(sess, "terminal")},
+             "session": {"idle": idle, "hours": hours, "days": days}, "pwMin": PW_MIN, "helper": os.path.exists(CFG["admin_socket"]),
+             "linux": user_name(os.getuid()), "remembered": bool(sess.get("remember"))}
+        if may(sess, "admin"):
+            now = time.time()
+            with lock:
+                on = {}
+                for s in sessions.values():
+                    u = account(s.get("user") or "")     # (one left from an earlier password, or an earlier user of that name, is dead)
+                    if u and s.get("ver") == u["salt"] and s.get("exp", 0) > now and (s.get("remember") or not idle or now - s.get("last", 0) <= idle):
+                        on[s.get("user") or ""] = on.get(s.get("user") or "", 0) + 1
+            d["users"] = [{"name": k, "admin": "folder" not in v and v.get("admin") is True, "terminal": "folder" not in v and v.get("terminal") is True,
+                           "guest": {"folder": str(v["folder"]), "write": v.get("write") is True, "ok": bool(guest({"user": k})["parts"])} if "folder" in v else None, "created": v.get("created"),
+                           "changed": v.get("changed"), "devices": on.get(k, 0)} for k, v in sorted(users().items())]
+            d["requests"] = [{"id": r["id"], "name": r["name"], "t": r["t"], "ip": r["ip"], "dev": r["dev"], "taken": r["name"] in users()} for r in req_load()]
+            d["signup"] = _conf_json(SETTINGS_FILE).get("signup") is not False
+        return self._json(200, d)
+
+    def _own_password(self, sess):
+        """Anyone signed in can change their own password, with the current one: the root helper checks it and writes the
+        new hash. Every other device signed in to the account is signed out; this one stays."""
+        d = self._body_json()
+        self._act_body = {}
+        pw_check(d.get("new"))
+        if d.get("new") == d.get("current"):
+            raise Fail(400, "The new password is the same as the current one.")
+        body = json.dumps({"current": d.get("current"), "new": d.get("new")}).encode()
+        with lock:
+            sess["elev_grace"] = time.time() + 60
+        try:
+            c = self._admin_conn(self.path, "POST", len(body), {"X-PFM-User": sess.get("user") or "-"})
+            try:
+                c.send(body)
+                r = c.getresponse()
+                res = json.loads(r.read() or b"{}")
+            except (OSError, ValueError, http.client.HTTPException):
+                raise Fail(503, "The password couldn't be changed: the root helper (pi-manager-admin) didn't answer.")
+            finally:
+                c.close()
+            if r.status == 200:
+                rec = account(sess.get("user") or "")
+                if rec:
+                    with lock:
+                        sess["ver"] = rec["salt"]
+                    save_sessions()
+        finally:
+            with lock:
+                sess.pop("elev_grace", None)
+        if r.status != 200:
+            raise Fail(r.status, res.get("error", "The password couldn't be changed."), **{k: v for k, v in res.items() if k in ("retry", "wrong")})
+        log("sign-in password changed from", self._ip())
+        return self._json(200, {"ok": True})
+
     def _to_admin(self, sess, elev=True):
         n = self._clen()
+        self._root = bool(elev)
         c = self._admin_conn(self.path, self.command, n, {"X-PFM-Elev": sess["elev"]} if elev else {})
         try:
             self._consumed = True
@@ -8208,6 +11420,11 @@ class H(BaseHTTPRequestHandler):
             if r.status < 300 and r.getheader("X-PFM-Act"):
                 try:
                     self._act = str(json.loads(r.getheader("X-PFM-Act")))[:300]
+                except ValueError:
+                    pass
+            if r.status < 300 and r.getheader("X-PFM-Note"):
+                try:
+                    self._note = json.loads(r.getheader("X-PFM-Note"))
                 except ValueError:
                     pass
             self._headers(r.status, r.getheader("Content-Type") or "application/octet-stream", length, extra)
@@ -8253,7 +11470,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 wait = admin_locked_for(ip)
                 if wait > 0:
-                    raise Fail(429, "Too many wrong admin passwords. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1)
+                    raise Fail(429, "Too many wrong admin passwords. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1, wrong=True)
                 if password_ok(d.get("password"), rec):
                     with lock:
                         admin_fails.pop(ip, None)
@@ -8283,11 +11500,13 @@ class H(BaseHTTPRequestHandler):
             finally:
                 login_gate.release()
             if wait > 0:
-                raise Fail(429, "Wrong admin password. Admin unlock is locked for %d s." % (int(wait) + 1), retry=int(wait) + 1)
-            raise Fail(403, "Wrong admin password.")
+                raise Fail(429, "Wrong admin password. Admin unlock is locked for %d s." % (int(wait) + 1), retry=int(wait) + 1, wrong=True)
+            raise Fail(403, "Wrong admin password.", wrong=True)
         if ep == "term/spawn" and m == "POST":
             return self._term_spawn_root()          # (checks admin mode for root shells itself)
-        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "net/state", "net/job") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
+        if ep == "settings/password" and m == "POST":
+            return self._set_password()             # (checks the current password itself)
+        if ep in ("storage", "disk/layout", "image/status", "image/cancel", "image/dismiss", "ventoy/info", "ventoy/disk", "versions/job", "versions/autorefresh", "storage/power", "net/state", "net/job", "ssh") and not elev_ok(self.headers.get("X-PFM-Elev", "")):
             return self._dispatch(ep)                  # listing drives and layouts, checking/stopping a write: no admin needed
         if ep in ("zip/status", "zip/cancel", "zip/jobs", "zip/dismiss"):   # only the signed-in file manager can reach this socket,
             return self._dispatch(ep)                  # and the job id is a random 64-bit value it was given
@@ -8310,6 +11529,133 @@ class H(BaseHTTPRequestHandler):
         self._log_admin(ep)
         return self._dispatch(ep)
 
+    def _set_password(self):
+        """Root side of _own_password. The name comes from the signed-in service, the only one this socket answers."""
+        d = self._body_json()
+        name = self.headers.get("X-PFM-User", "")
+        name = "" if name == "-" else name
+        ip = "pw|" + self._ip()
+        pw_check(d.get("new"))
+        if not login_gate.acquire(timeout=10):
+            raise Fail(429, "Busy. Try again in a few seconds.", retry=5)
+        try:
+            wait = locked_for(ip)
+            if wait > 0:
+                raise Fail(429, "Too many wrong passwords. Try again in %d s." % (int(wait) + 1), retry=int(wait) + 1, wrong=True)
+            rec = account(name)
+            if not rec:
+                raise Fail(404, "That account doesn't exist any more.")
+            if not password_ok(d.get("current"), rec):
+                note_fail(ip)
+                log("wrong current password (changing it) from", self._ip())
+                time.sleep(0.5 + secrets.randbelow(500) / 1000.0)
+                raise Fail(403, "The current password is wrong.", wrong=True)
+            with lock:
+                fails.pop(ip, None)
+            new = new_hash(d["new"])
+            if name:
+                u = dict(_conf_json(USERS_FILE))
+                u[name] = dict(u[name], changed=int(time.time()), **new)
+                conf_write(USERS_FILE, u)
+            else:
+                conf_write(CFG["auth_file"], new)
+        finally:
+            login_gate.release()
+        log("admin: sign-in password changed from", self._ip())
+        return self._json(200, {"ok": True})
+
+    # -- settings (root side, with admin mode)
+    def _need_root(self, what):
+        if not ADMIN:
+            raise Fail(403, "Unlock admin to %s." % what, admin=True)
+
+    def api_user_add(self, d):
+        self._need_root("add a user")
+        name = str(d.get("name") or "").strip().lower()
+        if not USER_RE.match(name):
+            raise Fail(400, "A name starts with a letter and holds only letters, digits, dots, dashes and underscores (at most 32).")
+        if name in USER_TAKEN:
+            raise Fail(400, '"%s" can\'t be used as a name here. Choose another.' % name)
+        pw_check(d.get("password"))
+        more = self._guest_rec(d) if d.get("folder") is not None else {"admin": d.get("admin") is True, "terminal": d.get("terminal") is True}
+        with login_gate:
+            u = dict(_conf_json(USERS_FILE))
+            if name in u:
+                raise Fail(409, "There already is a user called %s." % name)
+            if len(u) >= USERS_MAX:
+                raise Fail(400, "There can be %d users at most." % USERS_MAX)
+            u[name] = dict(new_hash(d["password"]), created=int(time.time()), **more)
+            conf_write(USERS_FILE, u)
+        return self._json(200, {"ok": True})
+
+    def _guest_rec(self, d):
+        """What makes an account a guest's: the one folder, and whether they may change what's in it."""
+        parts = _clean_rel(d.get("folder"))
+        share_ok(parts)
+        os.close(open_dir(parts))                        # it's there, and not reached through a link
+        return {"folder": rel_str(parts), "write": d.get("write") is True, "admin": False, "terminal": False}
+
+    def api_user_approve(self, d):
+        """Someone asked for access on the sharing page: a guest account with the password they chose, for one folder."""
+        self._need_root("approve an account")
+        r = next((r for r in req_load() if r["id"] == str(d.get("id") or "") and r["name"] == str(d.get("name") or "")), None)
+        if not r:
+            raise Fail(404, "That request isn't there any more.")
+        name, more = r["name"], self._guest_rec(d)
+        if name in USER_TAKEN:
+            raise Fail(400, '"%s" can\'t be used as a name here.' % name)
+        with login_gate:
+            u = dict(_conf_json(USERS_FILE))
+            if name in u:
+                raise Fail(409, "There already is a user called %s. Decline this request, and ask them to choose another name." % name)
+            if len(u) >= USERS_MAX:
+                raise Fail(400, "There can be %d users at most." % USERS_MAX)
+            u[name] = {"algo": "pbkdf2_sha256", "iter": r["iter"], "salt": r["salt"], "hash": r["hash"], "created": int(time.time())}
+            u[name].update(more)
+            conf_write(USERS_FILE, u)
+        return self._json(200, {"ok": True})
+
+    def _user_change(self, d, fn):
+        name = str(d.get("name") or "")
+        with login_gate:
+            u = dict(_conf_json(USERS_FILE))
+            if name not in u:
+                raise Fail(404, "There is no user called %s any more." % name[:40])
+            fn(u, name)
+            conf_write(USERS_FILE, u)
+        return self._json(200, {"ok": True})
+
+    def api_user_delete(self, d):
+        self._need_root("remove a user")
+        return self._user_change(d, lambda u, n: u.pop(n))
+
+    def api_user_password(self, d):
+        self._need_root("give a user a new password")
+        pw_check(d.get("password"))
+        return self._user_change(d, lambda u, n: u.update({n: dict(u[n], changed=int(time.time()), **new_hash(d["password"]))}))
+
+    def api_user_rights(self, d):
+        self._need_root("change what a user may do")
+
+        def change(u, n):                                # a guest stays a guest: only their folder and what they may do in it
+            u[n] = dict(u[n], **(self._guest_rec(d) if "folder" in u[n] else {"admin": d.get("admin") is True, "terminal": d.get("terminal") is True}))
+        return self._user_change(d, change)
+
+    def api_settings_session(self, d):
+        self._need_root("change the automatic sign-out")
+        new = dict(_conf_json(SETTINGS_FILE))
+        for k, lo, hi, w in (("idle", 60, 7 * 86400, "idle time"), ("hours", 1, 720, "number of hours"), ("days", 1, 365, "number of days")):
+            if k not in d:
+                continue
+            v = d[k]
+            if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi or (k == "idle" and v == 0)):
+                raise Fail(400, "That %s isn't possible." % w)
+            new[k] = v
+        if isinstance(d.get("signup"), bool):
+            new["signup"] = d["signup"]
+        conf_write(SETTINGS_FILE, new)
+        return self._json(200, {"ok": True})
+
     def _log_admin(self, ep):
         if self.command in ("POST", "PUT") and ep not in ("upload/chunk", "zip/cancel", "zip/dismiss", "image/dismiss", "net/job", "versions/job", "isoimager/pick"):
             log("admin:", ep, "from", self._ip())
@@ -8324,7 +11670,7 @@ class H(BaseHTTPRequestHandler):
                   "image/status": self.api_image_status,
                   "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "isoimager/info": self.api_isoimg_info,
                   "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/changes": self.api_versions_changes,
-                  "net/state": self.api_net_state, "net/job": self.api_net_job}.get(ep)
+                  "net/state": self.api_net_state, "net/job": self.api_net_job, "storage/power": self.api_disk_power, "ssh": self.api_ssh, "ssh/backup/get": self.api_ssh_backup_get}.get(ep)
             if fn:
                 return fn()
         if m == "PUT" and ep == "upload/chunk":
@@ -8342,8 +11688,12 @@ class H(BaseHTTPRequestHandler):
                   "image/cancel": self.api_image_cancel, "image/dismiss": self.api_image_dismiss,
                   "ventoy/download": self.api_ventoy_download, "ventoy/start": self.api_ventoy_start, "sdimg/start": self.api_sdimg_start, "isoimager/start": self.api_isoimg_start,
                   "isoimager/pick": self.api_isoimg_pick,
-                  "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/sdimager": self.api_versions_sdimager, "versions/isoimager": self.api_versions_isoimager,
+                  "versions/refresh": self.api_versions_refresh, "versions/update": self.api_versions_update, "versions/install": self.api_versions_install, "versions/autorefresh": self.api_versions_autorefresh, "versions/isoimager": self.api_versions_isoimager,
                   "versions/ventoy": self.api_versions_ventoy, "versions/self": self.api_versions_self, "net/fix": self.api_net_fix, "net/rule": self.api_net_rule,
+                  "settings/users/add": self.api_user_add, "settings/users/approve": self.api_user_approve, "settings/users/delete": self.api_user_delete, "settings/users/password": self.api_user_password,
+                  "ssh/apply": self.api_ssh_apply, "ssh/reset": self.api_ssh_reset, "ssh/key/add": self.api_ssh_key_add, "ssh/key/delete": self.api_ssh_key_delete,
+                  "ssh/backup/make": self.api_ssh_backup_make, "ssh/backup/restore": self.api_ssh_backup_restore, "ssh/backup/delete": self.api_ssh_backup_delete,
+                  "settings/users/rights": self.api_user_rights, "settings/session": self.api_settings_session,
                   "net/job": lambda d: self._json(200, self._job_dismiss(net_job, d)),
                   "versions/job": lambda d: self._json(200, self._job_dismiss(upd_job, d))}.get(ep)
             if fn:
@@ -8359,6 +11709,9 @@ class H(BaseHTTPRequestHandler):
 
     def _term(self, ep, sess, sk):
         m = self.command
+        if not may(sess, "terminal"):
+            self._drain()
+            raise Fail(404, "Your account may not use the Terminal. Someone with the main account can allow it under Settings, Users.", off=True)
         if not CFG["terminal"]:
             self._drain()
             raise Fail(404, "The terminal is turned off (\"terminal\": false in " + CONFIG_FILE + ").", off=True)
@@ -8399,11 +11752,21 @@ class H(BaseHTTPRequestHandler):
                     raise Fail(429, "Too many terminals are open on the Pi right now.")
             # no folder given (the Terminal tab's own buttons): the shell's home folder, like a new SSH login
             cwd = _abs_dir(d.get("p")) if isinstance(d.get("p"), str) else ""
+            ip, ua = self._ip(), self.headers.get("User-Agent", "")
+            scope = ip_scope(ip)
+            ctx = {"ip": ip, "net": scope, "host": act_host(ip) if ip and scope == "local" else "", "dev": _act_device(ua),
+                   "kind": self._act_kind(), "who": act_who(sess["csrf"]), "user": self._who_name(sess.get("user"))}
+            mark = secrets.token_hex(8)
+            bash = os.path.basename(_login_shell(pwd.getpwuid(0 if root else os.getuid()))) == "bash"
+            told = " Commands are listed in Activity." if bash else ""
             if root:
                 if not elev_left(sess):
                     raise Fail(403, "A root terminal needs admin mode. Unlock admin first.", admin=True)
-                fd, hold, how = self._term_spawn_via_admin(sess, cols, rows, cwd)
-                t = term_start(Term(fd, sk, True, hold=hold, how=how))
+                fd, hold, how = self._term_spawn_via_admin(sess, cols, rows, cwd, mark=mark)
+                t = Term(fd, sk, True, hold=hold, how=how, mark=mark, ctx=ctx)
+                if told:
+                    t.add(("\x1b[2mRoot terminal on %s.%s\x1b[0m\r\n" % (socket.gethostname(), told)).encode())
+                term_start(t)
                 log("root terminal opened from", self._ip())
             else:
                 pw = pwd.getpwuid(os.getuid())
@@ -8412,22 +11775,23 @@ class H(BaseHTTPRequestHandler):
                     # started by the admin helper as its own systemd unit, outside this service's
                     # restrictions, so sudo works like it does over SSH
                     try:
-                        fd, hold, how = self._term_spawn_via_admin(sess, cols, rows, cwd, user=True)
-                        t = Term(fd, sk, False, hold=hold, how=how)
+                        fd, hold, how = self._term_spawn_via_admin(sess, cols, rows, cwd, user=True, mark=mark)
+                        t = Term(fd, sk, False, hold=hold, how=how, mark=mark, ctx=ctx)
                     except Fail as f:
                         log("terminal: the admin helper couldn't start it (%s); starting it here instead" % f.msg)
                 if t is None:
                     try:
-                        fd, proc = _spawn_here(os.getuid(), cwd, cols, rows)
+                        fd, proc = _spawn_here(os.getuid(), cwd, cols, rows, mark)
                     except OSError as e:
                         raise Fail(500, "Couldn't start a shell: " + os_msg(e) + ".")
-                    t = Term(fd, sk, False, proc=proc, how="here")
-                hint = "\x1b[2mTerminal on %s as %s." % (socket.gethostname(), pw.pw_name)
+                    t = Term(fd, sk, False, proc=proc, how="here", mark=mark, ctx=ctx)
+                hint = "\x1b[2mTerminal on %s as %s.%s" % (socket.gethostname(), pw.pw_name, told)
                 if t.how == "here" and _nnp():
                     hint += " sudo can't work in this one (the admin helper isn't running); a root terminal needs admin unlock."
                 t.add((hint + "\x1b[0m\r\n").encode())
                 term_start(t)
             t.cols, t.rows = cols, rows
+            self._note = {"root": root, "dir": t.cwd, "shell": "" if bash else os.path.basename(_login_shell(pwd.getpwuid(0 if root else os.getuid())))}
             return self._json(200, t.public())
         t = self._term_get(d, sk)
         if ep == "term/write":
@@ -8445,14 +11809,18 @@ class H(BaseHTTPRequestHandler):
             t.resize(cols, rows)
             return self._json(200, {"ok": True})
         if ep == "term/close":
+            self._act = "Closed terminal %d" % t.n
+            self._note = {"root": t.root, "n": t.n, "open": time.time() - t.started}
+            if not t.alive:
+                self._note = None                            # it had ended by itself, and that is in the log already
             term_close(t)
             with lock:
                 terms.pop(t.id, None)
             return self._json(200, {"ok": True})
         raise Fail(404, "Unknown request.")
 
-    def _term_spawn_via_admin(self, sess, cols, rows, cwd, user=False):
-        body = json.dumps({"cols": cols, "rows": rows, "cwd": cwd, "user": user}).encode()
+    def _term_spawn_via_admin(self, sess, cols, rows, cwd, user=False, mark=""):
+        body = json.dumps({"cols": cols, "rows": rows, "cwd": cwd, "user": user, "mark": mark}).encode()
         req = ("POST %s/api/term/spawn HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
                "X-PFM-Elev: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
                % (CFG["prefix"], "" if user else sess.get("elev", ""), len(body))).encode() + body
@@ -8487,6 +11855,7 @@ class H(BaseHTTPRequestHandler):
         d = self._body_json()
         cols, rows = _size(d)
         user = d.get("user") is True
+        mark = d.get("mark") if MARK_RE.match(str(d.get("mark") or "")) else ""
         if user:
             uid = int(CFG["svc_uid"])              # only ever the file manager's own user: no admin needed,
             if uid <= 0:                            # it's the same user the file manager already runs as
@@ -8507,7 +11876,7 @@ class H(BaseHTTPRequestHandler):
                 _winsize(sl, cols, rows)
                 if uid:
                     os.fchown(sl, uid, -1)
-                env = _shell_env(pw)
+                env = _shell_env(pw, mark)
                 args = [sysrun, "--quiet", "--collect", "--unit=pfm-%s-terminal-%s" % ("user" if uid else "root", secrets.token_hex(4)),
                         "--description=Pi-Manager %s terminal" % ("user" if uid else "root"), "-p", "TTYPath=" + os.ttyname(sl),
                         "-p", "StandardInput=tty-force", "-p", "StandardOutput=tty", "-p", "StandardError=tty",
@@ -8529,7 +11898,7 @@ class H(BaseHTTPRequestHandler):
                 raise
             fds, how = [m, sl], "systemd"          # the file manager keeps sl open until systemd has opened the tty
         else:
-            m, proc = _spawn_here(uid, cwd, cols, rows)   # no systemd: runs inside this helper's restrictions
+            m, proc = _spawn_here(uid, cwd, cols, rows, mark)   # no systemd: runs inside this helper's restrictions
             threading.Thread(target=proc.wait, daemon=True).start()
             fds, how = [m], "helper"
         if not uid:
@@ -8543,7 +11912,103 @@ class H(BaseHTTPRequestHandler):
                 os.close(fd)
         self.close_connection = True
 
+    # -- SSH
+    def api_ssh(self):
+        return self._json(200, ssh_state())
+
+    def api_ssh_apply(self, d):
+        self._need_root("change the SSH settings")
+        ask = d.get("set")
+        if not isinstance(ask, dict) or not ask:
+            raise Fail(400, "There is nothing to change.")
+        if not tool("sshd"):
+            raise Fail(404, "The SSH server (openssh-server) isn't installed on the Pi.")
+        new = _ssh_managed()
+        opts = dict(SSH_OPTS)
+        names = [p.pw_name for p in _ssh_accounts()]
+        for k, v in ask.items():
+            if k not in opts:
+                raise Fail(400, "Unknown setting.")
+            if v is None or v == []:                     # back to what the other files say
+                new.pop(k, None)
+                continue
+            o = opts[k]
+            if k == "AllowUsers":
+                if not isinstance(v, list) or any(x not in names for x in v):
+                    raise Fail(400, "Choose accounts from the list.")
+                new[k] = sorted(set(v))
+            elif isinstance(o[0], int):
+                if not isinstance(v, int) or isinstance(v, bool) or not o[0] <= v <= o[1]:
+                    raise Fail(400, "%s must be a number from %d to %d." % (SSH_NAMES[k], o[0], o[1]))
+                new[k] = v
+            elif v in o:
+                new[k] = v
+            else:
+                raise Fail(400, "%s can't be set to that." % SSH_NAMES[k])
+        backup, msg = ssh_change(ssh_apply(new), "before-change", d.get("sure") is True)
+        log("admin: SSH settings changed from", self._ip())
+        return self._json(200, {"ok": True, "message": msg, "backup": backup})
+
+    def api_ssh_reset(self, d):
+        self._need_root("change the SSH settings")
+        backup, msg = ssh_change(ssh_apply({}), "before-change", d.get("sure") is True)
+        return self._json(200, {"ok": True, "message": msg, "backup": backup})
+
+    def api_ssh_key_add(self, d):
+        self._need_root("add an SSH key")
+        with ssh_lock:
+            k = ssh_key_add(str(d.get("user") or ""), d.get("key"))
+        self._note = {"fp": k["fp"], "comment": k["comment"]}
+        return self._json(200, {"ok": True, "fp": k["fp"], "comment": k["comment"]})
+
+    def api_ssh_key_delete(self, d):
+        self._need_root("remove an SSH key")
+        with ssh_lock:
+            c = ssh_key_delete(str(d.get("user") or ""), str(d.get("fp") or ""), d.get("sure") is True)
+        return self._json(200, {"ok": True, "fp": str(d.get("fp"))[:80], "comment": c})
+
+    def _ssh_name(self, n):
+        n = str(n or "")
+        if not SSH_BK_RE.match(n):
+            raise Fail(400, "That isn't a backup of the SSH settings.")
+        return n
+
+    def api_ssh_backup_make(self, d):
+        self._need_root("back up the SSH settings")
+        with ssh_lock:
+            return self._json(200, {"ok": True, "name": ssh_backup()})
+
+    def api_ssh_backup_restore(self, d):
+        self._need_root("restore the SSH settings")
+        backup, msg = ssh_restore(self._ssh_name(d.get("name")), d.get("sure") is True)
+        return self._json(200, {"ok": True, "message": msg, "backup": backup, "name": d["name"]})
+
+    def api_ssh_backup_delete(self, d):
+        self._need_root("delete a backup of the SSH settings")
+        n = self._ssh_name(d.get("name"))
+        try:
+            os.unlink(os.path.join(SSH_BACKUPS, n))
+        except FileNotFoundError:
+            raise Fail(404, "That backup isn't there any more.")
+        return self._json(200, {"ok": True, "name": n})
+
+    def api_ssh_backup_get(self):
+        self._need_root("download a backup of the SSH settings")
+        n = self._ssh_name(self._q("name"))
+        try:
+            with open(os.path.join(SSH_BACKUPS, n), "rb") as fh:
+                b = fh.read(8 << 20)
+        except FileNotFoundError:
+            raise Fail(404, "That backup isn't there any more.")
+        self._note = {"size": len(b)}
+        self._headers(200, "application/octet-stream", len(b), {"Content-Disposition": 'attachment; filename="%s"' % n})
+        if self.command != "HEAD":
+            self.wfile.write(b)
+
     # -- storage
+    def api_disk_power(self):
+        return self._json(200, {"disks": disk_power() if ADMIN else {}})
+
     def api_storage(self):
         return self._json(200, {"disks": disks(), "tools": fs_tools(), "fsNames": FS_NAMES, "labelMax": LABEL_MAX,
                                 "flags": FLAGS, "root": ADMIN, "busy": dict(disk_busy), "bootCopy": boot_from_copy(),
@@ -8712,6 +12177,8 @@ class H(BaseHTTPRequestHandler):
             raise Fail(404, "Unknown job.")
         if j.get("kind") == "ventoy" and j["state"] == "running":
             raise Fail(409, "Setting up Ventoy can't be stopped part-way (it takes about a minute). Let it finish.")
+        if j.get("nostop") and j["state"] == "running" and j.get("op") in ("shrink", "expand"):
+            raise Fail(409, "The image is being changed right now, and stopping half-way would damage it. Try again when this step is done.")
         if j.get("kind") in ("sdimg", "isoimager") and j["state"] == "running":
             sdimg_stop(j)                                # (the same for ISOImager: SIGTERM to its unit, it cleans up)
             return self._json(200, {"ok": True})
@@ -8840,74 +12307,82 @@ class H(BaseHTTPRequestHandler):
 
     # -- SD Imager
     def api_sdimg_info(self):
-        return self._json(200, sdimg_info(True, self._q("fresh") == "1"))
+        return self._json(200, sdimg_info())
 
     def api_sdimg_start(self, d):
         if not ADMIN:
             raise Fail(403, "SD Imager needs admin mode. Unlock admin first.")
-        if not os.access(SDIMG_BIN, os.X_OK):
-            raise Fail(501, "SD Imager isn't installed. Install it from the dashboard (Versions) or the button on this page.", noAdmin=True)
         op = str(d.get("op") or "")
         if op not in SDIMG_OPS:
             raise Fail(400, "Unknown job.")
-        argv, disk, disk2, src, dest = [op], None, None, "", None
+        miss = sdimg_info()["missing"]
+        if miss:
+            raise Fail(501, "SD Imager needs %s, which %s installed on the Pi. Install it from the dashboard (Versions)." % (
+                " and ".join(miss), "isn't" if len(miss) == 1 else "aren't"), noAdmin=True)
+        spec, disk, disk2, src, dest = {"op": op, "autoexpand": bool(d.get("autoexpand"))}, None, None, "", None
         if op == "backup":
             disk = _sdimg_disk(d, write=False)
             folder = clean_rel(d.get("p"))
             name = clean_name(str(d.get("name") or ""))
             if not name.lower().endswith(".img"):
                 raise Fail(400, "The backup's name should end in .img.")
-            if folder:
-                fd = open_dir(folder)
-                os.close(fd)
-            out = os.path.join(ROOT, *(folder + [name]))
+            fd = open_dir(folder)
+            st = os.fstat(fd)
+            os.close(fd)
             comp = str(d.get("compress") or "")
-            if comp not in ("", "gz", "xz", "zstd"):
+            if comp and comp not in SD_COMP:
                 raise Fail(400, "Compression should be none, gz, xz or zstd.")
-            argv += [disk["path"], out, "--extra", _sdimg_extra(d), "--yes"]
-            if comp:
-                argv += ["--compress", comp]
-            if not d.get("compare", True):
-                argv.append("--no-compare")
-            if d.get("autoexpand"):
-                argv.append("--autoexpand")
-            if d.get("overwrite"):
-                argv.append("--overwrite")
-            src, dest = disk["name"], "/" + "/".join(folder + [name]) + ({"gz": ".gz", "xz": ".xz", "zstd": ".zst"}.get(comp, ""))
+            if comp and not tool(SD_COMP[comp][0]):
+                raise Fail(501, "%s isn't installed on the Pi. Choose another way to compress." % SD_COMP[comp][0], noAdmin=True)
+            spec.update(out=folder + [name], extra=_sdimg_extra(d), compress=comp, compare=bool(d.get("compare", True)),
+                        overwrite=bool(d.get("overwrite")), uid=st.st_uid, gid=st.st_gid)
+            src, dest = disk["name"], "/" + "/".join(folder + [name]) + (SD_COMP[comp][1] if comp else "")
+            if not d.get("overwrite") and os.path.lexists(os.path.join(ROOT, *dest.strip("/").split("/"))):
+                raise Fail(409, "%s is already there. Choose another name, or tick Replace." % dest.split("/")[-1], noAdmin=True)
         elif op == "restore":
-            img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
+            _img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
             disk = _sdimg_disk(d, write=True)
-            argv += [img, disk["path"], "--yes"]
-            if d.get("expand", True):
-                argv.append("--expand")
-            if not d.get("verify", True):
-                argv.append("--no-verify")
+            spec.update(img=parts, expand=bool(d.get("expand", True)), verify=bool(d.get("verify", True)))
             src, dest = "/" + "/".join(parts), disk["name"]
-        elif op == "shrink":
+        elif op in ("shrink", "expand"):
             img, parts = _sdimg_file(d.get("img"), (".img",), "an image")
-            argv += [img, "--extra", _sdimg_extra(d), "--yes"]
-            if d.get("autoexpand"):
-                argv.append("--autoexpand")
+            with lock:
+                if any(j.get("img") == img and j["state"] == "running" for j in images.values()):
+                    raise Fail(409, "Another job is using that image.")
+            st = os.stat(os.path.dirname(img))
+            spec.update(img=parts, uid=st.st_uid, gid=st.st_gid)
+            if op == "shrink":
+                spec["extra"] = _sdimg_extra(d)
             src = "/" + "/".join(parts)
         else:
-            img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
-            argv.append(img)
+            _img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
+            spec["img"] = parts
             if d.get("dev"):
                 disk2 = _sdimg_disk(d, write=False)
-                argv.append(disk2["path"])
+                spec["dev"] = disk2["name"]
             src = "/" + "/".join(parts)
         for dk in (disk, disk2):
             if dk:
                 _claim(dk["name"], "SD Imager is using it")
+                spec.update(dev=dk["name"], fp=dk["fp"])
+        try:
+            for dk in (disk, disk2):
+                if dk:
+                    _unmount_all(dk)                    # read or written as a whole, so nothing may change on it meanwhile
+        except BaseException:
+            for dk in (disk, disk2):
+                if dk:
+                    _release(dk["name"])
+            raise
         jid = secrets.token_hex(8)
         j = {"id": jid, "kind": "sdimg", "op": op, "dev": disk and disk["name"], "dev2": disk2 and disk2["name"], "src": src, "dest": dest,
-             "state": "running", "phase": "Starting…", "done": 0, "total": 0, "written": 0, "speed": 0, "steps": 0, "warnings": [],
-             "error": None, "verify": False, "sha256": None, "cancel": False, "log": "", "unit": "pfm-sdimager-" + jid,
-             "started": time.time(), "ended": None, "argv": argv}
+             "state": "running", "phase": "Starting\u2026", "done": 0, "total": 0, "written": 0, "speed": 0, "steps": 0, "warnings": [],
+             "error": None, "verify": False, "sha256": None, "cancel": False, "log": "", "pct": None, "unit": "pfm-sdimager-" + jid,
+             "started": time.time(), "ended": None, "spec": spec, "img": os.path.join(ROOT, *spec["img"]) if spec.get("img") else None}
         with lock:
             image_prune(time.time())
             images[jid] = j
-        log("admin: sdimager", " ".join(argv[:3]), "from", self._ip())
+        log("admin: SD Imager", op, src, "from", self._ip())
         threading.Thread(target=sdimg_run, args=(j,), daemon=True).start()
         return self._json(200, image_job_public(j))
 
@@ -8959,7 +12434,7 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, {"fileManager": VERSION, "self": {"latest": pv, "url": purl, "error": perr, "repo": UPDATE_REPO,
                                                                  "newer": bool(pv and _vtuple(pv) > _vtuple(VERSION)),
                                                                  "last": su and {k: su.get(k) for k in ("version", "state", "rc", "started", "ended", "log")}},
-                                "packages": pk, "listsTime": apt_lists_time(), "sdimager": sdimg_info(True, fresh),
+                                "packages": pk, "listsTime": apt_lists_time(),
                                 "isoimager": isoimg_info(True, fresh),
                                 "sizes": install_sizes(pk, bool(sup and not vt)),
                                 "ventoy": {"installed": vt and vt["version"], "latest": latest, "error": err, "supported": sup,
@@ -8983,23 +12458,38 @@ class H(BaseHTTPRequestHandler):
 
     def _upd_public(self, j):
         return {k: j.get(k) for k in ("id", "kind", "state", "phase", "error", "log", "pkgs", "version", "started", "ended", "dismissed",
-                                      "step", "item", "pct", "done", "total", "items", "itemsDone")}
+                                      "step", "item", "pct", "done", "total", "items", "itemsDone", "fails", "auto")}
 
     def api_versions_refresh(self, d):
         return self._upd_start("refresh", apt_refresh_run, items=[])
 
+    def api_versions_autorefresh(self, d):
+        """The dashboard's own refresh when it's first opened. It needs no admin password, since all it can do is
+        "apt-get update" (reading the lists again), at most twice an hour, and not while anything else is running."""
+        if not ADMIN:
+            raise Fail(503, "The admin helper isn't running.")
+        with lock:
+            j = upd_job.get("job")
+            busy = bool(j and j["state"] == "running") or ventoy_dl.get("job", {}).get("state") == "running"
+            due = time.time() - max(apt_fresh["t"], apt_fresh.get("try", 0)) > 1800
+            if due and not busy:
+                apt_fresh["try"] = time.time()
+        if busy or not due or not tool("apt-get"):
+            return self._json(200, {"started": False, "busy": busy})
+        self._upd_start("refresh", apt_refresh_run, items=[], auto=True)
+
     def api_versions_update(self, d):
-        """Update packages; with Update all (since 2.27.7) also Ventoy, SD Imager, ISOImager and Pi-Manager, each given
-        as the version the page showed. One job does them in that order, and Pi-Manager always last: its setup
-        restarts the site, so everything else is finished first. If one fails, the job stops there (so Pi-Manager
-        isn't updated after something that failed)."""
+        """Update packages; with Update all (since 2.27.7) also Ventoy, ISOImager and Pi-Manager, each given as the
+        version the page showed. One job does them: first what comes from GitHub, one at a time, then the apt packages
+        together, and Pi-Manager always last: its setup restarts the site, so everything else is finished first. A part
+        that fails doesn't stop the others, but Pi-Manager isn't updated after something that failed."""
         pk = d.get("pkgs") or []
         names = set(_pkg_names())
         if not isinstance(pk, list) or any(not isinstance(x, str) or x not in names for x in pk):
             raise Fail(400, "Choose packages from the list.")
         pk = sorted(set(pk))
         want = {}
-        for key in ("ventoy", "sdimager", "isoimager", "self"):
+        for key in ("ventoy", "isoimager", "self"):
             v = d.get(key)
             if v is None or v is False:
                 continue
@@ -9018,76 +12508,46 @@ class H(BaseHTTPRequestHandler):
             cur = ventoy_installed()
             if not cur or _vtuple(want["ventoy"]) <= _vtuple(cur["version"]):
                 raise Fail(400, "Ventoy %s is already the one in use." % (cur["version"] if cur else "\u2014"), noAdmin=True, refresh=True)
-        if "sdimager" in want:
-            inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-            if not inst or _vtuple(want["sdimager"]) <= _vtuple(inst):
-                raise Fail(400, "SD Imager %s is already installed." % (inst or "\u2014"), noAdmin=True, refresh=True)
         if "isoimager" in want:
             inst = tool_installed("isoimager")
             if not inst or _vtuple(want["isoimager"]) <= _vtuple(inst):
                 raise Fail(400, "ISOImager %s is already installed." % (inst or "\u2014"), noAdmin=True, refresh=True)
         if "self" in want and _vtuple(want["self"]) <= _vtuple(VERSION):
             raise Fail(400, "Pi-Manager %s is already the one in use." % VERSION, noAdmin=True, refresh=True)
-        order = [k for k in ("ventoy", "sdimager", "isoimager", "self") if k in want]
+        gh = [k for k in ("ventoy", "isoimager") if k in want]
+        order = gh + (["apt"] if pk else []) + (["self"] if "self" in want else [])
 
         def run(j):
-            if pk:
-                apt_upgrade_run(j, pk)
-            if "ventoy" in want:
-                ventoy_update_run(j)
-            if "sdimager" in want:
-                sdimg_github_run(j)
-            if "isoimager" in want:
-                isoimg_github_run(j)
-            if "self" in want:                           # last: its setup restarts Pi-Manager
-                self_update_run(j)
-        return self._upd_start("all", run, pkgs=pk + [{"self": "pi-manager"}.get(k, k) for k in order], items=(["apt"] if pk else []) + order,
-                               version=want.get("self"), vtVersion=want.get("ventoy"), sdVersion=want.get("sdimager"), isoVersion=want.get("isoimager"))
+            fns = {"ventoy": ("Ventoy", ventoy_update_run), "isoimager": ("ISOImager", isoimg_github_run),
+                   "apt": ("The packages", lambda j: apt_upgrade_run(j, pk))}
+            if _upd_each(j, [(k,) + fns[k] for k in order if k != "self"]) and "self" in want:
+                self_update_run(j)                       # last: its setup restarts Pi-Manager
+            elif "self" in want:
+                j["fails"].append({"item": "self", "name": "Pi-Manager", "error": "not updated, because something before it failed"})
+        return self._upd_start("all", run, pkgs=pk + [{"self": "pi-manager"}.get(k, k) for k in order if k != "apt"], items=order,
+                               version=want.get("self"), vtVersion=want.get("ventoy"), isoVersion=want.get("isoimager"))
 
     def api_versions_install(self, d):
+        """Install what's missing. What comes from GitHub (ISOImager) is downloaded first, on its own, and the apt
+        packages are installed together after it: a download that fails is reported and never stops the packages."""
         pk = d.get("pkgs") or []
         names = set(_pkg_names())
         if not isinstance(pk, list) or any(not isinstance(x, str) or x not in names for x in pk):
             raise Fail(400, "Choose packages from the list.")
         have = {p["pkg"] for p in (packages_state() or []) if p["installed"]}
         pk = sorted(set(pk) - have)
-        sd = bool(d.get("sdimager")) and not os.access(SDIMG_BIN, os.X_OK)
         iso = bool(d.get("isoimager")) and not os.access(ISOIMG_BIN, os.X_OK)
-        if not pk and not sd and not iso:
+        if not pk and not iso:
             raise Fail(400, "Those are already installed.", noAdmin=True)
-        sv = iv = None
-        if sd:                                           # SD Imager comes from its GitHub repo: the newest on main
-            sv = sdimg_info(True, True).get("latest")
-            if not sv:
-                raise gh_missing("SD Imager", SDIMG_REPO, _sd_latest)
-        if iso:                                          # and so does ISOImager
-            iv = isoimg_info(True, True).get("latest")
-            if not iv:
-                raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
 
-        def run(j):
-            if pk:
-                apt_install_run(j, pk)
-            if sd:
-                sdimg_github_run(j)
-            if iso:
-                isoimg_github_run(j)
-        return self._upd_start("install", run, pkgs=pk + (["sdimager"] if sd else []) + (["isoimager"] if iso else []), sdVersion=sv, isoVersion=iv,
-                               items=(["apt"] if pk else []) + (["sdimager"] if sd else []) + (["isoimager"] if iso else []))
-
-    def api_versions_sdimager(self, d):
-        """Install or update SD Imager from its own GitHub repo: the version the page showed, or the newest."""
-        v = str(d.get("version") or "")
-        if not v:
-            v = sdimg_info(True, True).get("latest") or ""
+        def get_iso(j):                                  # the newest on its main branch
+            v = isoimg_info(True, True).get("latest")
             if not v:
-                raise gh_missing("SD Imager", SDIMG_REPO, _sd_latest)
-        if not re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\Z", v):
-            raise Fail(400, "Bad version.")
-        inst = sdimg_version(SDIMG_BIN) if os.access(SDIMG_BIN, os.X_OK) else None
-        if inst and _vtuple(v) <= _vtuple(inst):
-            raise Fail(400, "SD Imager %s is already installed." % inst, noAdmin=True)
-        return self._upd_start("sdimager", sdimg_github_run, pkgs=["sdimager"], version=v, items=["sdimager"])
+                raise gh_missing("ISOImager", ISOIMG_REPO, _iso_latest)
+            j["isoVersion"] = v
+            isoimg_github_run(j)
+        steps = ([("isoimager", "ISOImager", get_iso)] if iso else []) + ([("apt", "The packages", lambda j: apt_install_run(j, pk))] if pk else [])
+        return self._upd_start("install", lambda j: _upd_each(j, steps), pkgs=(["isoimager"] if iso else []) + pk, items=[x[0] for x in steps])
 
     def api_versions_isoimager(self, d):
         """Install or update ISOImager from its own GitHub repo: the version the page showed, or the newest."""
@@ -9330,6 +12790,8 @@ class H(BaseHTTPRequestHandler):
         items = sorted(set(clean_name(n) for n in items))
         if WHOLE and not parts and any(n in NO_GO for n in items):
             raise Fail(403, "/proc, /sys and /dev hold kernel files and can't be zipped.")
+        for n in items:
+            guard_private(parts + [n], True)
         dest = clean_rel(d.get("dest")) if d.get("dest") is not None else parts
         fmt = str(d.get("format") or "zip")
         level = str(d.get("level") or "normal")
@@ -9359,6 +12821,7 @@ class H(BaseHTTPRequestHandler):
                     os.stat(n, dir_fd=fd, follow_symlinks=False)
                 except FileNotFoundError:
                     raise Fail(404, '"%s" does not exist any more.' % n)
+                need_take(fd, n, "compress")
         finally:
             os.close(fd)
         fd = open_dir(dest)
@@ -9403,6 +12866,8 @@ class H(BaseHTTPRequestHandler):
         items = sorted(set(clean_name(n) for n in items))
         dest = clean_rel(d.get("dest"))
         cp = bool(d.get("copy"))
+        for n in items:
+            guard_private(parts + [n], True)
         if dest == parts and not cp:
             raise Fail(400, "They're already in that folder.")
         targets = {}
@@ -9426,6 +12891,8 @@ class H(BaseHTTPRequestHandler):
                             st = os.stat(n, dir_fd=sfd, follow_symlinks=False)
                         except FileNotFoundError:
                             raise Fail(404, "it doesn't exist any more")
+                        if (cp or st.st_dev != ddev) and not stat.S_ISLNK(st.st_mode) and not may_take(sfd, n, st):
+                            raise Fail(403, NOT_YOURS)
                         if cp and dest == parts:             # a duplicate next to the original
                             targets[n] = _copy_name(dfd, n, stat.S_ISDIR(st.st_mode))
                             later.append(n)
@@ -9448,6 +12915,8 @@ class H(BaseHTTPRequestHandler):
                             os.rename(n, n, src_dir_fd=sfd, dst_dir_fd=dfd)     # keeps owner, permissions and times
                         except OSError as e:
                             if e.errno == errno.EXDEV:      # same device number but a separate mount (bind mounts)
+                                if not stat.S_ISLNK(st.st_mode) and not may_take(sfd, n, st):
+                                    raise Fail(403, NOT_YOURS)
                                 later.append(n)
                                 continue
                             raise Fail(403 if e.errno in (errno.EACCES, errno.EPERM) else 400,
@@ -9557,6 +13026,10 @@ class H(BaseHTTPRequestHandler):
                 pass
             if not os.access(".", os.W_OK, dir_fd=fd):
                 raise Fail(403, "No permission to make a folder here." + ("" if ADMIN else " Unlock admin to extract here."))
+            try:
+                need_take(fd, name, "extract")
+            except FileNotFoundError:
+                raise Fail(404, '"%s" does not exist any more.' % name)
         finally:
             os.close(fd)
         now = time.time()
@@ -9665,6 +13138,7 @@ class H(BaseHTTPRequestHandler):
     def api_chown(self, d):
         parts = clean_rel(d.get("p"))
         guard_write(parts)
+        guard_private(parts, bool(d.get("recursive")))
         if not parts:
             raise Fail(400, "The top folder cannot be changed.")
         uid = gid = -1
@@ -9695,6 +13169,7 @@ class H(BaseHTTPRequestHandler):
                 if uid != -1 and uid != st.st_uid:
                     raise Fail(403, "Only admin can give a file to another user. Unlock admin first.")
                 raise Fail(403, "You can only change the group of your own files, to a group you belong to. Unlock admin for anything else.")
+            self._owner_note(st)
             done, failed = [1], [0]
             if rec and stat.S_ISDIR(st.st_mode):
                 def walk(dfd, name):
@@ -9732,6 +13207,7 @@ class H(BaseHTTPRequestHandler):
         sig = {"term": signal.SIGTERM, "kill": signal.SIGKILL}.get(str(d.get("sig") or "term"))
         if sig is None:
             raise Fail(400, "Unknown signal.")
+        self._note = {"name": _read("/proc/%d/comm" % pid)[:40]}
         signal_process(pid, sig)
         log("sent", "SIGKILL" if sig == signal.SIGKILL else "SIGTERM", "to process", pid, "from", self._ip())
         return self._json(200, {"ok": True})
@@ -9769,6 +13245,8 @@ class H(BaseHTTPRequestHandler):
                         e["target"] = os.readlink(n, dir_fd=fd)
                     except OSError:
                         e["target"] = "?"
+                elif e["type"] != "other" and not may_take(fd, n, st):
+                    e["lock"] = True                       # the page asks for admin mode before a download or a copy
                 out.append(e)
             free = free_space(fd)
         finally:
@@ -9779,8 +13257,11 @@ class H(BaseHTTPRequestHandler):
     def _open_file(self, parts, flags):
         with Entry(parts) as en:
             try:
-                fd = os.open(en.name, flags | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=en.dfd)
+                # (without O_NONBLOCK, opening a named pipe would wait forever for something at its other end)
+                fd = os.open(en.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=en.dfd)
             except OSError as e:
+                if e.errno == errno.ENXIO:
+                    raise Fail(400, "Not a regular file.")
                 if e.errno == errno.ELOOP:
                     raise Fail(400, "That is a symbolic link, which this file manager will not follow.")
                 if e.errno == errno.ENOENT:
@@ -9791,6 +13272,7 @@ class H(BaseHTTPRequestHandler):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise Fail(400, "Not a regular file.")
+        os.set_blocking(fd, True)
         return fd
 
     def info_data(self):
@@ -9838,6 +13320,9 @@ class H(BaseHTTPRequestHandler):
 
     def api_download(self):
         parts = clean_rel(self._q("p"))
+        with Entry(parts) as en:
+            if en.lstat() is not None:
+                need_take(en.dfd, en.name, "download")
         fd = self._open_file(parts, os.O_RDONLY)
         with os.fdopen(fd, "rb") as fh:
             size = os.fstat(fd).st_size
@@ -9863,6 +13348,7 @@ class H(BaseHTTPRequestHandler):
             if self.command == "GET" and start == 0 and end >= size - 1:     # a whole download (not a resume or a peek)
                 st = os.fstat(fd)
                 self._track(e="dl", p=rel_str(parts), dev=st.st_dev, ino=st.st_ino, mt=int(st.st_mtime), bt=birth_time(fd, ""))
+                self._note = {"size": size}
             self._headers(code, "application/octet-stream", length, extra)
             if self.command == "HEAD":
                 return
@@ -9883,6 +13369,8 @@ class H(BaseHTTPRequestHandler):
         items = sorted(set(clean_name(n) for n in items))
         if WHOLE and not parts and any(n in NO_GO for n in items):
             raise Fail(403, "/proc, /sys and /dev hold kernel files and can't be downloaded.")
+        for n in items:
+            guard_private(parts + [n], True)
         fd = open_dir(parts)
         try:
             for n in items:
@@ -9896,6 +13384,7 @@ class H(BaseHTTPRequestHandler):
                     raise Fail(400, '"%s" is a special file (a device, pipe or socket), which can\u2019t be downloaded. Leave it out of the selection.' % n)
                 if not os.access(n, os.R_OK | (os.X_OK if stat.S_ISDIR(st.st_mode) else 0), dir_fd=fd):
                     raise Fail(403, 'No permission to read "%s".%s' % (n, "" if ADMIN else " Unlock admin mode to download it."))
+                need_take(fd, n, "download")
         finally:
             os.close(fd)
         now = time.time()
@@ -9912,6 +13401,8 @@ class H(BaseHTTPRequestHandler):
         t = str(self._q("t") or "")
         with lock:
             tk = zipdl_tickets.pop(t, None)
+            if tk and not in_jail(tk["parts"]):
+                tk = None
             if tk and tk["until"] < time.time():
                 tk = None
             if tk and zipdl_running[0] >= ZIPDL_MAX:
@@ -9933,6 +13424,8 @@ class H(BaseHTTPRequestHandler):
                 try:
                     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
                         zipdl_write(zf, src, tk["items"], skipped)
+                        if REQ.jail is not None:
+                            skipped = [x for x in skipped if not (x.startswith(".") or "/." in x)]
                         if skipped:
                             note = ZIPDL_NOTE if ZIPDL_NOTE not in tk["items"] else "_" + ZIPDL_NOTE
                             zf.writestr(zipfile.ZipInfo(note, _zip_time(time.time())),
@@ -9968,6 +13461,7 @@ class H(BaseHTTPRequestHandler):
         data, text = self._text_of(parts)
         with Entry(parts) as en:
             writable = os.access(en.name, os.W_OK, dir_fd=en.dfd)
+        self._note = {"size": len(data)}
         return self._json(200, {"path": rel_str(parts), "content": text, "hash": hashlib.sha256(data).hexdigest(),
                                 "eol": "crlf" if b"\r\n" in data else "lf", "writable": writable})
 
@@ -10003,6 +13497,7 @@ class H(BaseHTTPRequestHandler):
             os.fsync(fd)
         finally:
             os.close(fd)
+        self._note = {"size": len(new), "was": len(cur)}
         return self._json(200, {"ok": True, "hash": hashlib.sha256(new).hexdigest()})
 
     def api_mkdir(self, d):
@@ -10019,6 +13514,7 @@ class H(BaseHTTPRequestHandler):
             sub = os.open(name, O_DIR, dir_fd=fd)
             try:
                 os.fchmod(sub, CFG["new_dir_mode"])
+                self._owner_note(os.fstat(sub))
             finally:
                 os.close(sub)
         finally:
@@ -10028,16 +13524,32 @@ class H(BaseHTTPRequestHandler):
     def api_mkfile(self, d):
         parts = clean_rel(d.get("p"))
         name = clean_name(d.get("name"))
+        text = d.get("text", "")
+        try:
+            text = text.encode("utf-8")
+        except (AttributeError, UnicodeEncodeError):
+            raise Fail(400, "Bad request.")
+        if len(text) > EDIT_NEW_MAX:
+            raise Fail(413, "That's too much text for a new file (at most %s). Upload it as a file." % _hsize(EDIT_NEW_MAX))
         guard_write(parts + [name])
         fd = open_dir(parts)
         try:
+            if text and free_space(fd) < len(text) + self._spare():
+                raise Fail(507, "Not enough free space.")
             try:
                 f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o664, dir_fd=fd)
             except FileExistsError:
                 raise Fail(409, '"%s" already exists.' % name)
-            os.fchmod(f, CFG["new_file_mode"])
-            os.close(f)
+            try:
+                os.fchmod(f, CFG["new_file_mode"])
+                write_all(f, text)
+            except OSError as e:
+                os.unlink(name, dir_fd=fd)
+                raise Fail(507 if e.errno in (errno.ENOSPC, errno.EDQUOT) else 500, "The file couldn't be written: %s." % os_msg(e))
+            finally:
+                os.close(f)
             inherit_owner(fd, name)
+            self._owner_note(os.stat(name, dir_fd=fd, follow_symlinks=False))
         finally:
             os.close(fd)
         return self._json(200, {"ok": True, "path": rel_str(parts + [name])})
@@ -10051,6 +13563,9 @@ class H(BaseHTTPRequestHandler):
             st = en.lstat()
             if st is None:
                 raise Fail(404, "That file or folder does not exist.")
+            self._owner_note(st)
+            if getattr(REQ, "jail", None) is not None and not stat.S_ISREG(st.st_mode):
+                raise Fail(403, "Only files can be deleted here.")
             if not stat.S_ISDIR(st.st_mode):
                 os.unlink(en.name, dir_fd=en.dfd)
             elif d.get("recursive"):
@@ -10059,6 +13574,7 @@ class H(BaseHTTPRequestHandler):
                     rm_tree(en.dfd, en.name, count)
                 except OSError as e:
                     raise Fail(403, "Deleted %d item(s), but some could not be removed (%s)." % (count[0], os_msg(e)))
+                self._note["n"] = max(0, count[0] - 1)
             else:
                 try:
                     os.rmdir(en.name, dir_fd=en.dfd)
@@ -10110,17 +13626,20 @@ class H(BaseHTTPRequestHandler):
                 os.chmod(en.name, m, dir_fd=en.dfd)
             except OSError:
                 raise Fail(403, "You can only change permissions of your own files (unlock admin for others).")
+            self._owner_note(st)
         return self._json(200, {"ok": True, "mode": m})
 
     # -- uploads
     def api_up_start(self, d):
         parts = clean_rel(d.get("p"))
         name = clean_name(d.get("name"))
+        if not isinstance(d.get("size"), int) or isinstance(d.get("size"), bool):
+            raise Fail(400, "Bad file size.")
         try:
             size = int(d.get("size", -1))
         except (TypeError, ValueError):
             size = -1
-        overwrite = bool(d.get("overwrite"))
+        overwrite = bool(d.get("overwrite")) and getattr(REQ, "jail", None) is None      # a guest never replaces a file
         keep = d.get("keep") is not False             # replacing a file keeps its owner, group and permissions
         guard_write(parts + [name])
         if size < 0:
@@ -10133,7 +13652,7 @@ class H(BaseHTTPRequestHandler):
             check_target(fd, name, overwrite)
             with lock:
                 for k, u in list(uploads.items()):       # resume the same file into the same folder
-                    if u["dir"] == parts and u["name"] == name and u["size"] == size:
+                    if u["dir"] == parts and u["name"] == name and u["size"] == size and u.get("who", "") == getattr(REQ, "who", ""):
                         try:
                             have = part_size(fd, part_name(name, k))
                         except Fail:
@@ -10141,14 +13660,14 @@ class H(BaseHTTPRequestHandler):
                             continue
                         u.update(ts=time.time(), overwrite=overwrite, keep=keep)
                         return self._json(200, {"id": k, "received": have, "chunk": CHUNK, "resumed": True})
-            if free_space(fd) < size + SPARE:
+            if free_space(fd) < size + self._spare():
                 raise Fail(507, 'Not enough free space for "%s".' % name)
             uid = secrets.token_hex(8)
             f = os.open(part_name(name, uid), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             os.close(f)
             inherit_owner(fd, part_name(name, uid))
             with lock:
-                uploads[uid] = {"dir": parts, "name": name, "size": size, "overwrite": overwrite, "keep": keep, "ts": time.time()}
+                uploads[uid] = {"dir": parts, "name": name, "size": size, "overwrite": overwrite, "keep": keep, "ts": time.time(), "who": getattr(REQ, "who", "")}
         finally:
             os.close(fd)
         return self._json(200, {"id": uid, "received": 0, "chunk": CHUNK, "resumed": False})
@@ -10158,6 +13677,8 @@ class H(BaseHTTPRequestHandler):
         with lock:
             u = uploads.get(uid) if re.match(r"^[0-9a-f]{16}\Z", uid) else None
         if not u:
+            raise Fail(404, "That upload is not known (it may have expired). Start it again.")
+        if not in_jail(u["dir"]) or (getattr(REQ, "jail", None) is not None and u.get("who") != REQ.who):
             raise Fail(404, "That upload is not known (it may have expired). Start it again.")
         return uid, u
 
@@ -10185,7 +13706,7 @@ class H(BaseHTTPRequestHandler):
                     raise Fail(409, "Out of order.", received=have)
                 if have + n > u["size"]:
                     raise Fail(400, "More data than the file size.", received=have)
-                if free_space(fd) < n + SPARE:
+                if free_space(fd) < n + self._spare():
                     raise Fail(507, "The disk is full.", received=have)
                 os.lseek(f, have, os.SEEK_SET)
                 self._consumed = True
@@ -10202,6 +13723,14 @@ class H(BaseHTTPRequestHandler):
                 if left:                                          # dropped mid-piece: forget the partial piece
                     os.ftruncate(f, have)
                     raise Fail(400, "The piece arrived incomplete.", received=have)
+                # start writing it to the disk now. Left alone, Linux collects hundreds of MB and then writes them all at
+                # once, and until that is done everything else that needs the disk waits, like a new terminal.
+                try:
+                    if (have + n) // SYNC_EVERY != have // SYNC_EVERY:
+                        os.fdatasync(f)
+                    os.posix_fadvise(f, 0, have + n, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
             finally:
                 os.close(f)
         finally:
@@ -10223,6 +13752,7 @@ class H(BaseHTTPRequestHandler):
             if have != u["size"]:
                 raise Fail(409, "The upload is not complete yet.", received=have)
             st = check_target(fd, u["name"], u["overwrite"])
+            replaced = st is not None
             if st is not None and not u.get("keep", True):
                 # "Keep permissions when replacing" is off: the new file takes the old one's place with the
                 # permissions and owner of a fresh upload
@@ -10275,6 +13805,7 @@ class H(BaseHTTPRequestHandler):
                         os.rename(pname, u["name"], src_dir_fd=fd, dst_dir_fd=fd)
             try:
                 st = os.stat(u["name"], dir_fd=fd, follow_symlinks=False)
+                self._note = {"p": rel_str(u["dir"] + [u["name"]]), "size": u["size"], "replaced": replaced}
                 self._track(e="up", p=rel_str(u["dir"] + [u["name"]]), dev=st.st_dev, ino=st.st_ino, mt=int(st.st_mtime),
                             bt=birth_time(fd, u["name"]))
             except OSError:
@@ -10291,6 +13822,8 @@ class H(BaseHTTPRequestHandler):
             uid, u = self._job(d.get("id"))
         except Fail:
             return self._json(200, {"ok": True})
+        self._act = "Cancelled uploading " + _act_path("/".join(u["dir"]), u["name"])
+        self._note = {"p": rel_str(u["dir"] + [u["name"]]), "size": u["size"]}
         fd = open_dir(u["dir"])
         try:
             try:
@@ -10367,6 +13900,8 @@ class AdminServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 if __name__ == "__main__":
     os.umask(0o022)
+    if len(sys.argv) == 3 and sys.argv[1] == "--sdimg-job":
+        sys.exit(sdimg_job_main(json.loads(sys.argv[2])))
     if ADMIN:
         if os.geteuid() != 0:
             sys.exit("pi-manager: --admin must run as root")
@@ -10382,6 +13917,7 @@ if __name__ == "__main__":
         uid = int(CFG["svc_uid"])
         if uid > 0:
             os.chown(path, uid, -1)            # 0600, owned by the service user: nobody else can connect
+        threading.Thread(target=self_update_tidy, name="update-tidy", daemon=True).start()
         log("version", VERSION, "admin helper ready on", path, "(nothing is unlocked)")
         threading.Thread(target=boot_guard, name="boot-guard", daemon=True).start()
         srv.serve_forever()

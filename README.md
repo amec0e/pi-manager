@@ -1,4 +1,4 @@
-# Pi-Manager v2.27.7
+# Pi-Manager v2.28.0
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: only the networks you allow can reach it, and only over HTTPS.
@@ -8,11 +8,12 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 
 ## Features
 
-* **Dashboard**: CPU (per core, with a live graph), temperature, voltage and throttling warnings, memory, disks,
-  network, uptime, OS and failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates,
+* **Dashboard**: CPU (per core, with a live graph), temperature, voltage and throttling warnings, memory, disks, a
+  live graph of what each drive reads and writes, the network with its addresses, firewall and SSH, uptime, OS and
+  failed services. The **Versions** card checks Pi-Manager and the packages it uses for updates,
   shows each update's steps as they happen, and how much space the add-ons that aren't installed would take. With
   several updates, **Update all** does them in one go, with Pi-Manager's own update always last.
-* **Files**: browse the whole filesystem (or one folder). Upload (resumable, drag and drop), download, edit,
+* **Files**: browse the whole filesystem (or one folder), newest first. Upload (resumable, drag and drop), download, edit,
   create, rename, move, copy, delete, and change permissions and owner in plain words. Replacing a file keeps its
   owner and permissions. Several files and folders (or one folder) download as one .zip, made as it's sent, so
   nothing extra is stored on the Pi.
@@ -27,15 +28,23 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
   can set up and edit without typing commands. Every change shows the exact commands before it runs.
 * **Storage** and **Partition Manager**: mount, unmount and safely remove drives. Create partition tables, create,
   format, resize and delete partitions. Changes wait in a list until you press **Apply**, like GParted.
-* **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images. Uses
-  [SD Imager](https://github.com/amec0e/SDImager), which Pi-Manager offers to download, check and install for you.
+* **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images, or only add
+  auto-expand to one. It does the steps you'd do in GParted, with the same tools (parted and resize2fs), so an
+  image comes out at the same size: the smallest its system can have, plus the free space you choose, or none.
 * **ISOImager**: write Linux and Windows installer ISOs to USB sticks, check ISOs against checksums and signatures,
   make ISOs from files and folders and back up CDs and DVDs. Uses [ISOImager](https://github.com/amec0e/ISOImager),
-  installed the same way as SD Imager. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from
+  which Pi-Manager offers to download, check and install for you. A Windows stick starts on UEFI PCs only, and starting real Windows Setup from
   one hasn't been tested yet.
 * **Ventoy**: make a USB stick that boots many ISO files.
-* **Activity log**: every change, sign-in and wrong password, with which device and when. Anything from outside
-  your local network is flagged in red.
+* **SSH**: see how SSH is set up, harden it with one button or setting by setting, add and remove keys, and back up
+  and restore its settings. Changes are checked by the SSH server and undone if nobody could sign in any more.
+* **Activity log**: everything done on the site: file changes, uploads, downloads, sign-ins, wrong passwords, and the
+  commands typed in its Terminal, with who, which device and when. Anything from outside your local network is
+  flagged in red.
+* **Settings**: add people with their own name and password, choose who may unlock admin mode or use the Terminal, set
+  the automatic sign-out, and keep a phone's screen on while Pi-Manager is open.
+* **Sharing**: a separate page for guests (`/pi-manager/share`) that shows only the folder you choose. People ask for
+  access, you approve it, and they can download, upload, create and delete files there. Nothing else is open to them.
 * **Notifications**: messages and the progress of every upload and long job, with **Cancel**. Jobs that run on the
   Pi keep going if you close the page, and show up again when you come back.
 * Works on phones, with light and dark mode. Tap the small **(i)** next to a heading or option for an explanation.
@@ -64,8 +73,7 @@ On a phone the menu becomes a drawer behind the ☰ button:
 
 * Raspberry Pi OS (or Debian) with systemd and lighttpd from apt.
 * Python 3.7 or newer (it comes with Raspberry Pi OS). Tested with Python 3.13 and lighttpd 1.4.74.
-* Ventoy needs the 64-bit Raspberry Pi OS. Installing SD Imager, ISOImager, Ventoy and updates needs the Pi to
-  be online.
+* Ventoy needs the 64-bit Raspberry Pi OS. Installing ISOImager, Ventoy and updates needs the Pi to be online.
 * A few parts (the terminals' use of `systemd-run`, mounting FAT and exFAT, and Ventoy's ARM tools) were tested
   off the Pi, in a stand-in setup, rather than on a real Pi.
 
@@ -134,13 +142,13 @@ sudo pi-manager-uninstall
 ```
 
 It removes the services, the lighttpd confs, `/var/www/html/pi-manager/` (code, settings and password hashes),
-the sessions and activity log, Ventoy, and SD Imager and ISOImager if they're the unchanged copies Pi-Manager
-installed. **Your files are not touched.** It lists any packages setup installed so you can remove them yourself.
+the sessions and activity log, Ventoy, and ISOImager if it's the unchanged copy Pi-Manager installed. **Your files
+are not touched.** If you changed SSH settings on the SSH page, it asks whether to take those back. It lists any packages setup installed so you can remove them yourself.
 
 ## Everyday commands
 
 ```bash
-sudo pi-manager-passwd             # change the login password (signs everyone out)
+sudo pi-manager-passwd             # change the main login password (or on the page: Settings)
 sudo pi-manager-passwd --admin     # change the admin password
 sudo systemctl status pi-manager pi-manager-admin
 sudo journalctl -u pi-manager -u pi-manager-admin   # logs: sign-ins, admin actions
@@ -156,7 +164,7 @@ sudo bash setup.sh --help          # all setup options
 | Access from outside your network | lighttpd only lets in the networks you allowed. The service listens on `127.0.0.1` only, and the root helper has no network at all. |
 | Plain HTTP | Only served over HTTPS; `http://` is redirected. |
 | Password guessing | Wrong passwords lock sign-in for longer each time, per device and for everyone. Passwords are stored only as salted PBKDF2-SHA256 hashes (600,000 rounds). |
-| Stolen session | Random token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie; only its hash is stored. Signs out after 30 minutes idle and 12 hours in all (30 days with *Keep me signed in*). |
+| Stolen session | Random token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie; only its hash is stored. Signs out after 30 minutes idle and 12 hours in all (30 days with *Keep me signed in*); you can change these under Settings. |
 | CSRF, XSS, clickjacking | A per-session token on every change, `Origin` checks, a strict Content-Security-Policy and `frame-ancestors 'none'`. |
 | Path tricks | `..` is rejected, paths are opened one folder at a time, and symlinks are never followed. |
 
@@ -164,6 +172,25 @@ sudo bash setup.sh --help          # all setup options
 separate root helper that the web service can't read or skip. You can unlock for 10 minutes (a red bar shows the
 countdown) or just for one change. Some things stay off limits even as root: `/proc`, `/sys` and `/dev`, changes in
 `/boot` and `/run`, deleting top-level system folders or your home folder, and setuid. Every root action is logged.
+
+**Taking files.** Being able to read a file isn't enough to take it: downloading, zipping, compressing, extracting,
+copying or moving it to another drive takes the same permission as changing it, or admin mode. Guests are the
+exception: they can download everything in the folder shared with them. The Terminal goes by the normal Linux rules.
+
+**More than one person.** People you add under **Settings → Users** are Pi-Manager accounts, not Linux accounts:
+everyone's files and commands belong to the user Pi-Manager runs as. Without the right to admin mode someone sees
+only their own activity and can't open Pi-Manager's own files. Someone who may use the Terminal can do anything that
+Linux user can, so give that right only to people you trust with it.
+
+**What the activity log keeps of commands.** Commands typed in the Terminal are kept with their time, folder and
+result. Passwords and keys that can be recognised are replaced with dots, but that can't work for every program. Type
+a space in front of a command to keep all of it out. The log is on the Pi only, readable by Pi-Manager's user and root.
+
+**Guests.** Guests of the sharing page have logins that only exist inside Pi-Manager. The Pi refuses every request of
+theirs that isn't listing, downloading, uploading, creating or deleting a file inside their own folder, whatever their
+browser sends: `..`, links that lead out of the folder and hidden files don't work, and their files never go
+through the root helper. System folders, the home folder itself and Pi-Manager's own files can't be shared. A request for
+access holds only a name and a password hash until you approve it; at most 20 can wait, and they expire after 14 days.
 
 **sudo without a password.** Raspberry Pi OS lets its first user run sudo without a password, so anyone signed in
 could use the Terminal to become root. Setup warns about this and offers to make sudo ask for your password.
@@ -206,9 +233,10 @@ Outside it:
 | `/var/lib/pi-manager/` | sessions and the activity log |
 | `/usr/local/sbin/pi-manager-passwd`, `pi-manager-uninstall` | the helper commands |
 | `/usr/local/lib/pi-manager/ventoy/` | Ventoy, if you added it |
-| `/usr/local/sbin/sdimager` | SD Imager, if you installed it |
 | `/usr/local/sbin/isoimager` | ISOImager, if you installed it |
 | `/var/backups/pi-manager/` | setup's backups (the 5 newest) |
+| `/etc/ssh/sshd_config.d/00-pi-manager.conf` | the SSH settings, if you changed any on the SSH page |
+| `/var/backups/pi-manager-ssh/` | backups of the SSH settings (the 30 newest, root only) |
 
 Setup checks lighttpd's config before restarting it, and puts the old config back if anything fails. Your other
 sites aren't changed, and blink for about a second during the restart. To rebuild on a new Pi from a backup of
@@ -236,6 +264,6 @@ Pi-Manager is released under the [MIT License](LICENSE).
   for the terminal, so nothing loads from the internet. Its licence is in `static/vendor/LICENSE-xterm.txt`.
 * [Ventoy](https://www.ventoy.net) (GPLv3) isn't included. It's downloaded from its official releases only if you
   ask for it, and checked against its published SHA-256.
-* [SD Imager](https://github.com/amec0e/SDImager) and [ISOImager](https://github.com/amec0e/ISOImager) aren't
-  included. Each is downloaded from its own repository when you install it.
+* [ISOImager](https://github.com/amec0e/ISOImager) isn't included. It's downloaded from its own repository when you
+  install it.
 * 7-Zip, ufw, miniupnpc and the disk tools come from your OS's own apt packages.
