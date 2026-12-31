@@ -80,13 +80,31 @@
     var a = el('a', 'link', 'Back to Pi-Manager'); a.href = './'; m.appendChild(a);
   }
 
-  /* the files */
-  function here() { try { return decodeURIComponent(location.hash.slice(1)).replace(/^\/+|\/+$/g, ''); } catch (e) { return ''; } }
-  function goTo(dir) { location.hash = dir.split('/').map(encodeURIComponent).join('/'); }
+  /* the files. A name can hold bytes that aren't UTF-8; the Pi sends each as one odd character (\udc80 to \udcff), which an
+     address can't hold as it is: they go in base64 */
+  function odd(p) { return /[\ud800-\udfff]/.test(p.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')); }
+  function q(p) {
+    if (!odd(p)) return 'p=' + encodeURIComponent(p);
+    var b = p.replace(/[\ud800-\udbff][\udc00-\udfff]|[\s\S]/g, function (c) {
+      var n = c.charCodeAt(0);
+      return c.length === 1 && n >= 0xd800 && n <= 0xdfff ? (n >= 0xdc80 && n <= 0xdcff ? String.fromCharCode(n - 0xdc00) : '?') : unescape(encodeURIComponent(c));
+    });
+    return 'p64=' + btoa(b).replace(/\+/g, '-').replace(/\//g, '_');
+  }
+  function here() {
+    var h = location.hash.slice(1), m = /^p64=([\w=-]+)$/.exec(h);
+    try {
+      if (!m) return decodeURIComponent(h).replace(/^\/+|\/+$/g, '');
+      return atob(m[1].replace(/-/g, '+').replace(/_/g, '/')).replace(/[\xc2-\xf4][\x80-\xbf]{1,3}|[\x80-\xff]/g, function (c) {
+        try { return decodeURIComponent(escape(c)); } catch (e) { return c.replace(/[\s\S]/g, function (x) { return String.fromCharCode(0xdc00 + x.charCodeAt(0)); }); }
+      });
+    } catch (e) { return ''; }
+  }
+  function goTo(dir) { location.hash = odd(dir) ? q(dir) : dir.split('/').map(encodeURIComponent).join('/'); }
   function go() { S.dir = here(); say($('msg'), ''); load(); }
   window.addEventListener('hashchange', function () { if (!$('files').hidden) go(); });
   async function load() {
-    var dir = S.dir, d = await api('list?p=' + encodeURIComponent(dir));
+    var dir = S.dir, d = await api('list?' + q(dir));
     if (dir !== S.dir || $('files').hidden) return;
     crumbs();
     if (d.status !== 200) { S.items = []; draw(); say($('msg'), d.error, true); $('foot').textContent = ''; return; }
@@ -118,7 +136,7 @@
         acts.appendChild(button('Zip', '', function () { zip([f.name]); }, f.name));
       } else {
         nm.appendChild(el('b', '', f.name)); nm.appendChild(el('small', '', size(f.size) + ' \u00b7 ' + when(f.mtime)));
-        var a = el('a', 'btn', 'Download'); a.href = 'api/download?p=' + encodeURIComponent(p); a.setAttribute('download', ''); a.setAttribute('aria-label', 'Download ' + f.name);
+        var a = el('a', 'btn', 'Download'); a.href = 'api/download?' + q(p); a.setAttribute('download', ''); a.setAttribute('aria-label', 'Download ' + f.name);
         acts.appendChild(a);
         if (S.write) acts.appendChild(button('Delete', 'bad', function () { remove(f, p); }, f.name));
       }
@@ -132,7 +150,8 @@
   async function zip(names) {
     var d = await api('zipdl/prepare', { p: S.dir, items: names });
     if (d.status !== 200) { say($('msg'), d.error, true); return; }
-    location.href = 'api/zipdl?t=' + encodeURIComponent(d.t);
+    var a = el('a'); a.href = 'api/zipdl?t=' + encodeURIComponent(d.t); a.download = '';       // (a link: an upload that is running isn't disturbed)
+    document.body.appendChild(a); a.click(); a.remove();
   }
   $('zipBtn').addEventListener('click', function () { zip(S.items.map(function (f) { return f.name; })); });
 

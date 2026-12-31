@@ -117,6 +117,22 @@ yesno() { # yesno "question" Y|N [answer with --keep-settings, default = Y|N] ->
         case "$ans" in [Yy]|[Yy][Ee][Ss]) return 0 ;; [Nn]|[Nn][Oo]) return 1 ;; esac
     done
 }
+# Run in Pi-Manager's own Terminal? It closes when Pi-Manager stops or restarts, and this script would be cut off halfway with
+# it. Not when it runs inside tmux or screen, or with nohup: those keep going. (sudo clears this script's own environment, so
+# the programs it was started from are looked at.)
+own_terminal() {
+    local p="$PPID" n=0 found=1 hup
+    hup="$(awk '/^SigIgn:/ {print $2}' /proc/$$/status 2>/dev/null || true)"
+    case "$hup" in *[13579bdf]) return 1 ;; esac                # a closing terminal is ignored
+    while [ "${p:-0}" -gt 1 ] && [ "$n" -lt 40 ]; do
+        n=$((n + 1))
+        case "$(cat "/proc/$p/comm" 2>/dev/null || true)" in tmux*|screen*|SCREEN*|zellij*|dtach*|abduco*) return 1 ;; esac
+        case "$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" || true)" in *filemanager-server.py*) break ;; esac
+        if tr '\0' '\n' 2>/dev/null <"/proc/$p/environ" | grep -x 'PFM_TERMINAL=1' >/dev/null; then found=0; fi
+        p="$(awk '/^PPid:/ {print $2}' "/proc/$p/status" 2>/dev/null || true)"
+    done
+    return "$found"
+}
 has_systemd() { have systemctl && [ -d /run/systemd/system ]; }
 
 restart_lighttpd() {
@@ -262,7 +278,7 @@ stops before changing anything and asks you to run setup without it. While it ru
     the same as pressing Enter at those questions
   * it never removes the old 'pifiles' account, never turns PHP off in lighttpd and never changes sudo.
     What older versions of Pi-Manager left behind and nothing uses any more is removed, as in any upgrade
-It can run in Pi-Manager's own Terminal tab inside tmux: the tab closes when Pi-Manager
+In Pi-Manager's own Terminal tab setup only runs inside tmux: the tab closes when Pi-Manager
 restarts, but tmux and setup keep going. Reopen the Terminal and run "tmux attach" to see the end.
 
 Remove Pi-Manager: sudo pi-manager-uninstall
@@ -336,6 +352,9 @@ rollback() {
         svc_stop
         if has_systemd; then systemctl disable pi-manager pi-manager-admin >/dev/null 2>&1 || true; fi
     fi
+    if [ "$UPGRADE" = 1 ] && [ "$APP_TOUCHED" = 1 ] && ! has_systemd; then
+        svc_start || true                        # the version that was put back, not the new one still in memory
+    fi
     if lighttpd_test >/dev/null; then
         restart_lighttpd && ok "lighttpd restored and running." || warn "lighttpd did not come back up; check: sudo systemctl status lighttpd"
     else
@@ -356,6 +375,12 @@ trap 'echo; die "Cancelled."' INT
 
 # ----------------------------------------------------------------------------- 0. pre-flight
 [ "$(id -u)" -eq 0 ] || die "Please run with sudo:  sudo bash $0"
+if own_terminal; then
+    die "This is Pi-Manager's own Terminal. It closes when setup restarts Pi-Manager, which would cut setup off halfway.
+  Nothing was changed. To update, use the Versions page. Or run setup inside tmux, which keeps going:
+      tmux new -s update      (no tmux yet? sudo apt install tmux)
+  and then this same command again. Over SSH it works without tmux."
+fi
 [ -f "$HERE/filemanager-server.py" ] && [ -f "$HERE/static/app.js" ] || die "Run setup.sh from the unzipped pi-manager folder."
 have lighttpd || die "lighttpd is not installed. This package adds to an existing lighttpd setup."
 have lighty-enable-mod || die "lighty-enable-mod not found (expected on Debian / Raspberry Pi OS)."
@@ -478,7 +503,7 @@ port_users() { # port -> the programs listening on it, e.g. "nginx,python3" (emp
 BROWSER_BLOCKED=" 1719 1720 1723 2049 3659 4045 4190 5060 5061 6000 6566 6665 6666 6667 6668 6669 6679 6697 10080 "
 port_ok() { # port -> 0 if Pi-Manager can have it as its own port; otherwise says why (on stderr)
     local p="$1" who
-    [[ "$p" =~ ^[0-9]{4,5}$ ]] && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] || { warn "Use a number between 1024 and 65535."; return 1; }
+    [[ "$p" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] || { warn "Use a number between 1024 and 65535."; return 1; }
     case "$BROWSER_BLOCKED" in *" $p "*) warn "Browsers refuse to open port $p (it's kept for another kind of service). Pick another."; return 1 ;; esac
     if [ "$UPGRADE" = 1 ] && [ "$p" = "${PFM_SVC_PORT:-}" ]; then
         warn "Port $p is where Pi-Manager's service listens inside the Pi. Pick another."; return 1

@@ -1,4 +1,4 @@
-# Pi-Manager v2.29.2
+# Pi-Manager v2.29.3
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: it only answers addresses in the networks you allow, and only over HTTPS.
@@ -113,7 +113,7 @@ When it finishes it prints the address, for example `https://192.168.1.50/pi-man
 * **From a zip**: run the new `setup.sh` and keep your settings, or `sudo bash setup.sh --keep-settings` to skip
   every question.
 * **From Pi-Manager's own Terminal**: upload the zip to your home folder, then run setup inside tmux so it survives
-  the restart:
+  the restart (without tmux it stops before changing anything):
 
   ```bash
   tmux new -s update
@@ -143,6 +143,8 @@ To change only the port or the certificate later: `sudo bash setup.sh --https`.
 ```bash
 sudo pi-manager-uninstall
 ```
+
+In Pi-Manager's own Terminal, run it inside tmux, because that Terminal closes when Pi-Manager stops.
 
 It removes the services, the lighttpd confs, `/var/www/html/pi-manager/` (code, settings and password hashes),
 the sessions and activity log, setup's backups, Ventoy, and ISOImager if it's the unchanged copy Pi-Manager installed.

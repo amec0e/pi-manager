@@ -66,7 +66,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.29.2"
+VERSION = "2.29.3"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -129,6 +129,7 @@ GUEST_WRITE = {"mkfile", "delete", "upload/start", "upload/chunk", "upload/finis
 STATE = CFG["state_dir"]
 TOKEN_FILE = os.path.join(STATE, "sessions.json")
 lock = threading.RLock()
+save_lock = threading.Lock()                      # around writing the sessions to disk
 
 
 def log(*a):
@@ -530,6 +531,11 @@ def birth_time(dfd, name):
 
 
 def save_sessions():
+    with save_lock:                              # one at a time: two would write into the same temporary file
+        _save_sessions()
+
+
+def _save_sessions():
     with lock:
         now = time.time()
         for k in [k for k, v in sessions.items() if v["exp"] <= now]:
@@ -1366,7 +1372,7 @@ def _clean_rel(rel):
     if len(rel) > 4096 or re.search(r"[\x00-\x1f\x7f]", rel):
         raise Fail(400, "Invalid path.")
     out = []
-    for seg in rel.replace("\\", "/").split("/"):
+    for seg in rel.split("/"):                    # (a backslash is an ordinary character in a Linux file name)
         if seg in ("", "."):
             continue
         if seg == "..":
@@ -1434,6 +1440,41 @@ def guard_remove(parts):
         raise Fail(403, "Top-level folders like /%s can't be deleted, moved or renamed from here." % parts[0])
     if parts == _clean_rel(CFG["home"]):
         raise Fail(403, "Your home folder can't be deleted, moved or renamed from here.")
+
+
+def keep_line_ends(old, text):
+    """The text from the browser's editor, which only knows \\n, with the line ends the file (old, bytes) had: each line that
+    is still there keeps its own, and new ones get the kind most lines have. -> bytes"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    was = re.findall(r"([^\r\n]*)(\r\n|\n|\r|\Z)", old.decode("utf-8", "surrogateescape"))
+    ends = [e for _, e in was if e]
+    if not any(e != "\n" for e in ends):
+        return text.encode("utf-8")
+    usual = max(("\r\n", "\n", "\r"), key=ends.count)
+    lines, n = text.split("\n"), len(was)
+    if not was[-1][0] and not was[-1][1] and n > 1 and not was[-2][1]:      # (findall's empty match after a last line without an end)
+        n -= 1
+    top = 0
+    while top < min(n, len(lines)) and was[top][0] == lines[top]:
+        top += 1
+    low = 0
+    while low < min(n, len(lines)) - top and was[n - 1 - low][0] == lines[-1 - low]:
+        low += 1
+    out = []
+    for i, line in enumerate(lines[:-1]):
+        k = i if i < top else n - (len(lines) - i) if i >= len(lines) - low else -1
+        out.append(line + ((was[k][1] or usual) if k >= 0 else usual))
+    return ("".join(out) + lines[-1]).encode("utf-8")
+
+
+def set_mode(fd, mode):
+    """The permissions of a file or folder that was just made. A drive without permissions (FAT or exFAT, mounted for
+    everyone) refuses this, and that's fine: it has only the ones it was mounted with."""
+    try:
+        os.fchmod(fd, mode)
+    except OSError as e:
+        if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
 
 
 def inherit_owner(dfd, name):
@@ -1794,8 +1835,13 @@ def _zip_skip(j, arc, e, why=None):
 
 
 def _zip_time(t):
-    tm = time.localtime(max(t, 315532800))                    # zip can't store dates before 1980
+    tm = time.localtime(min(max(t, 315532800), 4354646400))   # zip can't store dates before 1980 or after 2107
     return tm[:6]
+
+
+def _zip_name(arc):
+    """A name for a zip, which holds UTF-8 only: a byte that isn't (names from old systems have them) becomes %XX."""
+    return re.sub(r"[\udc80-\udcff]", lambda m: "%%%02X" % (ord(m.group(0)) - 0xdc00), arc)
 
 
 def _space_ok(dst):
@@ -1894,7 +1940,7 @@ def _make_zip(j, src, dst, fo):
     lvl = ZIP_LEVEL.get(j.get("level") or "normal", 6)
     with zipfile.ZipFile(fo, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
         def add(kind, dfd, name, arc, st):
-            zi = zipfile.ZipInfo(arc + ("/" if kind == "dir" else ""), _zip_time(st.st_mtime))
+            zi = zipfile.ZipInfo(_zip_name(arc) + ("/" if kind == "dir" else ""), _zip_time(st.st_mtime))
             zi.external_attr = (st.st_mode & 0xFFFF) << 16
             zi.create_system = 3                          # unix: keeps permissions and links
             if kind == "dir":
@@ -1982,7 +2028,7 @@ def zipdl_write(zf, src, items, skipped):
         if kind == "link":
             skipped.append("%s (a symbolic link, which isn't followed)" % arc)
             return
-        zi = zipfile.ZipInfo(arc + ("/" if kind == "dir" else ""), _zip_time(st.st_mtime))
+        zi = zipfile.ZipInfo(_zip_name(arc) + ("/" if kind == "dir" else ""), _zip_time(st.st_mtime))
         zi.external_attr = (st.st_mode & 0xFFFF) << 16
         zi.create_system = 3
         if kind == "dir":
@@ -2181,7 +2227,7 @@ def _make_7z(j, src, dst, tmp, pw=None):
         f = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dst)
         try:
             os.fsync(f)
-            os.fchmod(f, CFG["new_file_mode"])
+            set_mode(f, CFG["new_file_mode"])
         finally:
             os.close(f)
         inherit_owner(dst, tmp)
@@ -2245,7 +2291,7 @@ def zip_run(j):
                 (_make_tgz if fmt == "tar.gz" else _make_zip)(j, src, dst, fo)
                 fo.flush()
                 os.fsync(fo.fileno())
-                os.fchmod(fo.fileno(), CFG["new_file_mode"])
+                set_mode(fo.fileno(), CFG["new_file_mode"])
         # -- 3. give it its real name, never replacing anything that appeared meanwhile
         try:
             os.link(tmp, j["name"], src_dir_fd=dst, dst_dir_fd=dst, follow_symlinks=False)
@@ -2365,7 +2411,15 @@ def _copy_tree(j, sdfd, sname, ddfd, dname, top_dev, arc):
         return _move_skip(j, arc, "not a regular file")
     if st.st_dev != top_dev:
         return _move_skip(j, arc + "/", "another disk is mounted here")
-    sub = os.open(sname, O_DIR, dir_fd=sdfd)
+    try:
+        sub = os.open(sname, O_DIR, dir_fd=sdfd)
+        try:
+            names = sorted(de.name for de in os.scandir(sub))
+        except OSError:
+            os.close(sub)
+            raise
+    except OSError as e:                         # like a file that can't be read: left out and named, the rest goes on
+        return _move_skip(j, arc + "/", os_msg(e))
     try:
         os.mkdir(dname, 0o700, dir_fd=ddfd)
         dsub = os.open(dname, O_DIR, dir_fd=ddfd)
@@ -2377,7 +2431,7 @@ def _copy_tree(j, sdfd, sname, ddfd, dname, top_dev, arc):
                 except OSError:
                     pass
             whole = True
-            for n in sorted(de.name for de in os.scandir(sub)):
+            for n in names:
                 whole = _copy_tree(j, sub, n, dsub, n, top_dev, arc + "/" + n) and whole
         finally:
             os.close(dsub)
@@ -2587,7 +2641,7 @@ def _zentry_kind(zi):
     mode = (zi.external_attr >> 16) & 0xFFFF if zi.create_system == 3 else 0
     if stat.S_ISLNK(mode):
         return "link"
-    if zi.is_dir() or stat.S_ISDIR(mode):
+    if zi.is_dir() or stat.S_ISDIR(mode) or (zi.filename.endswith("\\") and not zi.file_size):      # (Windows programs that write \\ for /)
         return "dir"
     if mode and stat.S_IFMT(mode) and not stat.S_ISREG(mode):
         return "special"
@@ -3179,14 +3233,15 @@ def _set_time(fd, t):
         pass
 
 
-def _mkdirs(base, parts):
-    """Open base/parts as a dir fd, creating missing folders. Never follows a link."""
+def _mkdirs(base, parts, make=True):
+    """Open base/parts as a dir fd, creating missing folders (unless make is False). Never follows a link."""
     fd = os.dup(base)
     try:
         for seg in parts:
             try:
-                os.mkdir(seg, 0o700, dir_fd=fd)
-                inherit_owner(fd, seg)
+                if make:
+                    os.mkdir(seg, 0o700, dir_fd=fd)
+                    inherit_owner(fd, seg)
             except FileExistsError:
                 pass
             nfd = os.open(seg, O_DIR, dir_fd=fd)
@@ -3355,7 +3410,7 @@ def unzip_run(j):
                                 r.close()
                         if left:
                             raise ArcBad('"%s" is shorter than the %s says' % (e.raw[:200], what))
-                        os.fchmod(f, _safe_mode(e.mode, "file"))
+                        set_mode(f, _safe_mode(e.mode, "file"))
                         _set_time(f, e.mtime)
                     finally:
                         os.close(f)
@@ -3371,14 +3426,18 @@ def unzip_run(j):
         if j["strip"] and len(tops) == 1 and None not in tops:
             top = tops.pop()
             tmpn = ".pfm-strip-" + secrets.token_hex(8)
-            os.rename(top, tmpn, src_dir_fd=out, dst_dir_fd=out)
-            tfd = os.open(tmpn, O_DIR, dir_fd=out)
             try:
-                for n in [de.name for de in os.scandir(tfd)]:
-                    os.rename(n, n, src_dir_fd=tfd, dst_dir_fd=out)
-            finally:
-                os.close(tfd)
-            os.rmdir(tmpn, dir_fd=out)
+                os.rename(top, tmpn, src_dir_fd=out, dst_dir_fd=out)
+            except FileNotFoundError:                   # only links in it so far (they're made further down): nothing to move up
+                tmpn = None
+            if tmpn:
+                tfd = os.open(tmpn, O_DIR, dir_fd=out)
+                try:
+                    for n in [de.name for de in os.scandir(tfd)]:
+                        os.rename(n, n, src_dir_fd=tfd, dst_dir_fd=out)
+                finally:
+                    os.close(tfd)
+                os.rmdir(tmpn, dir_fd=out)
             dirs = {k[1:]: v for k, v in dirs.items()}
             links = [(a, p[1:], t) for a, p, t in links]
             hards = [(a, p[1:], t) for a, p, t in hards]
@@ -3422,7 +3481,7 @@ def unzip_run(j):
                                     break
                                 write_all(df, b)
                                 progress(len(b))
-                            os.fchmod(df, os.fstat(sf).st_mode & 0o777)
+                            set_mode(df, os.fstat(sf).st_mode & 0o777)
                         finally:
                             os.close(df)
                     finally:
@@ -3458,19 +3517,21 @@ def unzip_run(j):
             finally:
                 os.close(pfd)
         # folder modes and dates last (a read-only folder in the archive would otherwise block its own files)
-        for key in sorted(dirs, key=len, reverse=True):
-            mode, mtime = dirs[key]
+        # many archives don't list the folders their files are in: those get the usual permissions, or only you could open them
+        unlisted = {key[:i] for key in seen | set(dirs) | {tuple(p) for _, p, _ in links} for i in range(1, len(key))} - set(dirs)
+        for key in sorted(unlisted | set(dirs), key=len, reverse=True):
+            mode, mtime = dirs.get(key, (0, None))
             try:
-                fd = _mkdirs(out, list(key))
+                fd = _mkdirs(out, list(key), key in dirs)
             except OSError:
                 continue
             try:
-                os.fchmod(fd, _safe_mode(mode, "dir"))
+                set_mode(fd, _safe_mode(mode, "dir"))
                 _set_time(fd, mtime)
             finally:
                 os.close(fd)
         if () not in dirs:
-            os.fchmod(out, CFG["new_dir_mode"])
+            set_mode(out, CFG["new_dir_mode"])
 
         def count_dirs(fd):
             n = 0
@@ -4846,10 +4907,17 @@ def self_update_run(j):
     _jlog(j, "$ sudo ./setup.sh --keep-settings")
     argv = ["/bin/bash", runner, top, v, SELF_DIR]
     if _systemd():                                      # its own unit: outside this helper's limits, and it outlives our restart
-        subprocess.run([tool("systemd-run"), "--quiet", "--collect", "--unit=pi-manager-update-%d" % int(time.time()),
-                        "-p", "Description=Pi-Manager update to " + v, "--working-directory=" + top] +
-                       ["--setenv=%s=%s" % kv for kv in sorted(env.items())] + ["--"] + argv,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+        try:
+            r = subprocess.run([tool("systemd-run"), "--quiet", "--collect", "--unit=pi-manager-update-%d" % int(time.time()),
+                                "-p", "Description=Pi-Manager update to " + v, "--working-directory=" + top] +
+                               ["--setenv=%s=%s" % kv for kv in sorted(env.items())] + ["--"] + argv,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+            why = r.stderr.decode("utf-8", "replace").strip()[-200:] or "code %d" % r.returncode if r.returncode else ""
+        except (OSError, TypeError) as e:
+            why = os_msg(e) if isinstance(e, OSError) else "systemd-run isn't there"
+        if why:                                         # (else the page would wait for a setup that never started)
+            os.unlink(os.path.join(SELF_DIR, "status.json"))
+            raise Fail(500, "The new version's setup couldn't be started (%s), so nothing was changed." % why)
     else:
         subprocess.Popen(argv, cwd=top, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, close_fds=True)
@@ -5787,28 +5855,45 @@ def pm_op(disk, d):
         e = (end + 1) // MIB * MIB - 1                             # and the end down
         if e - s + 1 < MIB:
             raise Fail(400, "The partition must be at least 1 MiB.")
+        kind = "primary"
+        if info["table"] == "msdos":
+            ext = next((x for x in info["parts"] if any(p["partn"] == x["partn"] and p["ext"] for p in disk["parts"])), None)
+            if ext and ext["start"] <= s and e <= ext["end"]:
+                kind = "logical"           # inside the extended one, where each partition has its own entry just before it
+                if any(p["end"] < s and s - p["end"] <= MIB for p in info["parts"]) or s - ext["start"] < MIB:
+                    s += MIB
+                after = next((f["end"] for f in info["free"] if f["start"] <= s <= f["end"]), e)
+                if after < e <= after + MIB:
+                    e = (after + 1) // MIB * MIB - 1
+                if e - s + 1 < MIB:
+                    raise Fail(400, "That space is too small for a partition.")
+            elif sum(1 for p in info["parts"] if p["partn"] <= 4) >= 4:
+                raise Fail(400, "MBR drives can hold only 4 partitions. Use a GPT table for more.")
         if not any(f["start"] <= s and e <= f["end"] for f in info["free"]):
             raise Fail(400, "That space isn't free (it overlaps a partition or runs past the end of the drive).")
-        if info["table"] == "msdos" and len(info["parts"]) >= 4:
-            raise Fail(400, "MBR drives can hold only 4 partitions. Use a GPT table for more.")
-        before = {p["partn"] for p in info["parts"]}
+        before = {p["start"] for p in info["parts"]}
         name = _label(fs or "ext4", d.get("label")) or "data"
         hint = {"ext4": "ext4", "fat32": "fat32", "exfat": "ntfs", "ntfs": "ntfs"}.get(fs, "ext4")
-        parted_run(disk["path"], ["unit", "B", "mkpart"] + (['"%s"' % name] if info["table"] == "gpt" else ["primary"]) +
+        parted_run(disk["path"], ["unit", "B", "mkpart"] + (['"%s"' % name] if info["table"] == "gpt" else [kind]) +
                    [hint, str(s), str(e)])                      # quoted: names may have spaces
-        new = [p["partn"] for p in parted_info(disk["path"])["parts"] if p["partn"] not in before]
+        new = [p for p in parted_info(disk["path"])["parts"] if p["start"] not in before]
         if not new:
             raise Fail(500, "The partition wasn't created.")
-        n = new[0]
+        n = new[0]["partn"]
         _reread(disk)
         _wait_parts(disk["name"], len(before) + 1)
         dev = part_path(disk["name"], n)
         if fs:
             make_fs(dev, fs, d.get("label"))
             set_part_type(disk, n, fs)                         # (after it: older parteds go by the file system they find)
-        return {"partn": n, "path": dev}
+        return {"partn": n, "path": dev, "start": new[0]["start"]}
     p = pm_part(disk, d)
+    if p["ext"] and op != "delete" and op != "flag":
+        raise Fail(400, "%s is an extended partition: it only holds other ones, so it can't be formatted or resized." % p["path"])
     if op == "delete":
+        if p["ext"] and any(x["partn"] > 4 for x in disk["parts"]):
+            raise Fail(409, "%s is an extended partition, and deleting it would delete the ones inside it too (%s). Delete those first."
+                       % (p["path"], ", ".join(x["path"] for x in disk["parts"] if x["partn"] > 4)))
         _free_to_change(disk, p, "deleted")
         run_root(["wipefs", "-a", p["path"]], ok=None)
         parted_run(disk["path"], ["rm", p["partn"]])
@@ -5947,6 +6032,21 @@ def fs_room(path, fs):
     return None
 
 
+def _ext_end(dev, start, logsec):
+    """Where the extended partition that starts at this byte ends, from the MBR itself -> its last byte, or None"""
+    try:
+        with open(dev, "rb") as fh:
+            b = fh.read(512)
+    except OSError:
+        return None
+    for i in range(446, 510, 16):
+        if len(b) == 512 and b[i + 4] in (5, 0xf, 0x85):
+            lba, count = struct.unpack_from("<II", b, i + 8)
+            if lba * logsec == start:
+                return start + count * logsec - 1
+    return None
+
+
 def disks():
     """Every drive with its partitions, mounts, usage, free space and whether it may be changed."""
     prot = protected_disks()
@@ -5994,6 +6094,7 @@ def disks():
             _fill(p, c.get("path") or "/dev/" + ck, ("fstype", "label", "uuid", "partlabel", "parttype", "partuuid"))
             p.update(name=ck, path=c.get("path") or "/dev/" + ck, size=int(c.get("size") or 0), start=start,
                      partn=int(_sys("/sys/class/block/%s/partition" % ck, "0") or 0), mounts=mnt.get(ck, []))
+            p["ext"] = disk["pttype"] == "msdos" and str(p.get("parttype") or "").lower() in ("0x5", "0xf", "0x85")    # holds the logical ones (5 and up)
             p["systemMount"] = any(not m.startswith(USER_AREAS) for m in p["mounts"])
             p["inUse"] = p["systemMount"] or ck in swaps          # the running system needs it: never changed, even unlocked
             if p["mounts"]:
@@ -6007,6 +6108,9 @@ def disks():
                 p["room"] = fs_room(p["path"], p.get("fstype"))
             parts.append(p)
         parts.sort(key=lambda p: p["start"])
+        ext = next((p for p in parts if p["ext"]), None)
+        if ext:
+            ext["extEnd"] = _ext_end(disk["path"] or "/dev/" + n, ext["start"], logsec)      # (the kernel gives it a size of 1 KB)
         disk["parts"] = parts
         disk["ventoy"] = any(p["partn"] == 2 and p.get("label") == "VTOYEFI" for p in parts)
         # free space (1 MiB aligned) between partitions
@@ -6020,6 +6124,11 @@ def disks():
             cur = max(cur, -(-(p["start"] + p["size"]) // MIB) * MIB)
         if disk.get("pttype") and hi - cur >= MIB:
             free.append({"start": cur, "end": hi - 1, "size": hi - cur})
+        if ext and ext["extEnd"]:                             # free space that runs across the end of the extended one is two pieces
+            cut = (ext["extEnd"] + 1) // MIB * MIB
+            free = [g for f in free for g in ([{"start": f["start"], "end": cut - 1, "size": cut - f["start"]},
+                                               {"start": cut, "end": f["end"], "size": f["end"] + 1 - cut}]
+                                              if f["start"] < cut <= f["end"] else [f]) if g["size"] >= MIB]
         disk["free"] = free
         out.append(disk)
     out.sort(key=lambda x: ({"sd": 0, "nvme": 1, "usb": 2, "sata": 3}.get(x["kind"], 5), x["name"]))
@@ -9900,7 +10009,7 @@ SSH_MAIN = SSH_DIR + "/sshd_config"
 SSH_D = SSH_DIR + "/sshd_config.d"
 SSH_DROP = SSH_D + "/00-pi-manager.conf"
 SSH_BACKUPS = "/var/backups/pi-manager-ssh"
-SSH_KEEP = 30                                    # backups kept (the oldest go first)
+SSH_BK_KEEP = 30                                 # backups kept (the oldest go first)
 SSH_BK_RE = re.compile(r"^ssh-config-\d{8}-\d{6}(-[a-z-]{1,24})?\.tar\.gz\Z")
 YN = ("yes", "no")
 SSH_OPTS = (("PermitRootLogin", ("no", "prohibit-password", "yes")), ("PasswordAuthentication", YN), ("KbdInteractiveAuthentication", YN),
@@ -10127,7 +10236,7 @@ def ssh_backup(tag=""):
         raw.flush()
         os.fsync(raw.fileno())
     os.replace(tmp, os.path.join(SSH_BACKUPS, name))
-    for b in ssh_backups()[SSH_KEEP:]:
+    for b in ssh_backups()[SSH_BK_KEEP:]:
         try:
             os.unlink(os.path.join(SSH_BACKUPS, b["name"]))
         except OSError:
@@ -11282,7 +11391,13 @@ class H(BaseHTTPRequestHandler):
         return True
 
     def _q(self, k):
-        return urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get(k, [""])[0]
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if k == "p" and "p64" in q:                      # a name that isn't UTF-8: lighttpd refuses its bytes in an address
+            try:
+                return base64.urlsafe_b64decode(q["p64"][0]).decode("utf-8", "surrogateescape")
+            except ValueError:
+                raise Fail(400, "Invalid path.")
+        return q.get(k, [""])[0]
 
     # -- dispatch
     def _route(self):
@@ -11322,16 +11437,25 @@ class H(BaseHTTPRequestHandler):
             return self._static(sub)
         try:
             self._api(sub)
-        except Fail as f:
-            if self.command in ("POST", "PUT"):
-                self._drain()
-            d = {"error": f.msg}
-            d.update(f.extra)
-            self._json(f.code, d)
         except (BrokenPipeError, ConnectionResetError):  # the browser went away (a download stopped part-way): nothing to answer
             self.close_connection = self._cut = True
-        except OSError as e:
-            self._json(500 if e.errno not in (errno.EACCES, errno.EPERM) else 403, {"error": "Failed: " + os_msg(e) + "."})
+        except Exception as e:  # noqa
+            if self._code is not None:                   # part of the answer is out already (a drive pulled during a download):
+                log("cut off:", sub, repr(e))            # end it here, so the browser sees that it isn't whole
+                self.close_connection = self._cut = True
+            elif isinstance(e, Fail):
+                if self.command in ("POST", "PUT"):
+                    self._drain()
+                d = {"error": e.msg}
+                d.update(e.extra)
+                self._json(e.code, d)
+            elif isinstance(e, OSError):
+                self._json(500 if e.errno not in (errno.EACCES, errno.EPERM) else 403, {"error": "Failed: " + os_msg(e) + "."})
+            else:
+                import traceback
+                log("error in", sub + ":", traceback.format_exc())
+                self.close_connection = True
+                self._json(500, {"error": "Something went wrong on the Pi (%s). Details: sudo journalctl -u pi-manager -u pi-manager-admin -n 50" % type(e).__name__})
         if not ADMIN:
             try:
                 self._activity(sub)
@@ -11525,14 +11649,14 @@ class H(BaseHTTPRequestHandler):
         if ADMIN:
             return self._admin_api(ep)
         tok = self._token()
-        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job", "storage/power", "versions/autorefresh", "requests"))   # polling doesn't keep you signed in
+        sess = get_session(tok, touch=ep not in ("sysinfo", "procs", "services", "term", "term/read", "net", "net/job", "storage", "storage/power", "versions/autorefresh", "requests"))   # polling doesn't keep you signed in
         # admin mode as the request came in, for the activity log: a one-change unlock has ended by the time it's logged
         self._act_admin = (("system" if sess.get("elev_sys") else "once" if sess.get("elev_once") else "timed")
                            if sess and elev_left(sess) else None)
 
         if ep == "state" and m in ("GET", "HEAD"):
             d = {"auth": bool(sess), "version": VERSION, "passwordSet": bool(auth_rec()), "names": any("folder" not in u for u in users().values()), "portal": signup_on() or any("folder" in u for u in users().values()), "days": sess_cfg()[2], "signup": signup_on(), "pwMin": PW_MIN,
-                 "maxUpload": CFG["max_upload_mb"] << 20, "https": self._https(), "ca": bool(ca_cert())}
+                 "maxUpload": CFG["max_upload_mb"] << 20, "https": self._https(), "ca": bool(ca_cert()), "finishing": self_update_finishing()}
             g = guest(sess)
             if g:                                        # a guest's page needs to know this much and no more
                 d.update(csrf=sess["csrf"], user=sess["user"], guest={"name": g["parts"][-1] if g["parts"] else "", "write": g["write"]})
@@ -12765,35 +12889,43 @@ class H(BaseHTTPRequestHandler):
 
     def api_disk_apply(self, d):
         """The Partition Manager's queue, like GParted: every change in order, after one confirmation. Stops at the first
-        one that fails and says how many were done. A new partition's number, as the page guessed it, is mapped to the
-        real one for the changes after it."""
+        one that fails and says how many were done. The numbers are the page's: a new partition's is the one it guessed."""
         ops = d.get("ops")
         if not isinstance(ops, list) or not 1 <= len(ops) <= 40 or any(not isinstance(o, dict) or o.get("op") not in PM_OPS for o in ops):
             raise Fail(400, "Bad request.")
         disk = disk_for_change(d, sys=True)
         _claim(disk["name"], "applying %d change%s" % (len(ops), "" if len(ops) == 1 else "s"))
-        done, nmap, results = 0, {}, []
+        # Which partition each number on the page means, by where it starts: on an MBR drive, deleting partition 5 makes
+        # 6 into 5, so a number alone would point at the wrong one after that.
+        done, where, results = 0, {p["partn"]: p["start"] for p in disk["parts"]}, []
         try:
             (_unmount_user if disk["protect"] else _unmount_all)(disk)
             for o in ops:
                 o = dict(o)
-                if "partn" in o:
-                    try:
-                        o["partn"] = nmap.get(int(o["partn"]), int(o["partn"]))
-                    except (TypeError, ValueError):
-                        raise Fail(400, "Bad request.")
                 cur = find_disk(disk["name"])
                 if not cur:
                     raise Fail(404, "The drive went away.")
                 try:
+                    if "partn" in o:
+                        try:
+                            n = int(o["partn"])
+                        except (TypeError, ValueError):
+                            raise Fail(400, "Bad request.")
+                        o["partn"] = next((p["partn"] for p in cur["parts"] if p["start"] == where.get(n)), None)
+                        if o["partn"] is None:
+                            raise Fail(404, "That partition isn't there any more.", refresh=True)
                     r = pm_op(cur, o) or {}
                 except Fail as f:
                     f.extra.update(done=done, step=done + 1)
                     f.msg = "Change %d of %d (%s) failed: %s" % (done + 1, len(ops), PM_OPS[o["op"]], f.msg)
                     raise
-                if o["op"] == "create" and "want" in o and r.get("partn"):
+                if o["op"] == "table":
+                    where = {}
+                elif o["op"] == "delete":
+                    where.pop(n, None)
+                elif o["op"] == "create" and "want" in o:
                     try:
-                        nmap[int(o["want"])] = r["partn"]
+                        where[int(o["want"])] = r.get("start")
                     except (TypeError, ValueError):
                         pass
                 results.append(r)
@@ -13583,8 +13715,12 @@ class H(BaseHTTPRequestHandler):
             now = time.time()
             with lock:
                 zip_prune(now)
-                if sum(1 for z in zips.values() if not z.get("finished")) >= ZIP_MAX_RUNNING:
-                    raise Fail(429, "%d jobs are already running. Wait for one to finish." % ZIP_MAX_RUNNING)
+                full = sum(1 for z in zips.values() if not z.get("finished")) >= ZIP_MAX_RUNNING
+            if full:                                         # (what was on the same drive has been moved already)
+                failed += [{"name": n, "error": "%d jobs are already running, wait for one to finish" % ZIP_MAX_RUNNING, "code": 429} for n in later]
+                later = []
+        if later:
+            with lock:
                 jid = secrets.token_hex(8)
                 j = {"id": jid, "kind": "copy" if cp else "move", "targets": targets, "state": "scanning", "phase": "scan", "name": later[0] if len(later) == 1 else "%d items" % len(later),
                      "dir": rel_str(dest), "dirParts": parts, "destParts": dest, "items": later, "moved": [], "kept": [],
@@ -13989,7 +14125,7 @@ class H(BaseHTTPRequestHandler):
                 extra["Content-Range"] = "bytes %d-%d/%d" % (start, end, size)
             name = parts[-1]
             ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
-            extra["Content-Disposition"] = "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, urllib.parse.quote(name, safe=""))
+            extra["Content-Disposition"] = "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, urllib.parse.quote(name, safe="", errors="replace"))
             extra["Accept-Ranges"] = "bytes"
             length = max(0, end - start + 1)
             if self.command == "GET" and start == 0 and end >= size - 1:     # a whole download (not a resume or a peek)
@@ -14063,7 +14199,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 name = tk["name"]
                 ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
-                self._headers(200, "application/zip", None, {"Content-Disposition": "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, urllib.parse.quote(name, safe="")),
+                self._headers(200, "application/zip", None, {"Content-Disposition": "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_name, urllib.parse.quote(name, safe="", errors="replace")),
                                                              "X-PFM-Stream": "1"})
                 if self.command == "HEAD":
                     return
@@ -14121,9 +14257,10 @@ class H(BaseHTTPRequestHandler):
         content = d.get("content")
         if not isinstance(content, str):
             raise Fail(400, "Bad request.")
-        if d.get("eol") != "crlf":
-            content = content.replace("\r\n", "\n")
-        new = content.encode("utf-8", "strict")
+        try:
+            new = content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Fail(400, "The text holds a character that can't be saved as UTF-8.")
         if b"\0" in new:
             raise Fail(400, "Text can't contain NUL characters.")
         fd = self._open_file(parts, os.O_RDWR)
@@ -14138,6 +14275,7 @@ class H(BaseHTTPRequestHandler):
                 if not b:
                     break
                 cur += b
+            new = keep_line_ends(cur, content)
             if not hmac.compare_digest(hashlib.sha256(cur).hexdigest(), str(d.get("hash", ""))):
                 if cur == new:           # a save whose answer got lost, sent again: it's there already
                     return self._json(200, {"ok": True, "hash": hashlib.sha256(new).hexdigest()})
@@ -14178,7 +14316,7 @@ class H(BaseHTTPRequestHandler):
             inherit_owner(fd, name)
             sub = os.open(name, O_DIR, dir_fd=fd)
             try:
-                os.fchmod(sub, CFG["new_dir_mode"])
+                set_mode(sub, CFG["new_dir_mode"])
                 self._owner_note(os.fstat(sub))
             finally:
                 os.close(sub)
@@ -14206,7 +14344,7 @@ class H(BaseHTTPRequestHandler):
             except FileExistsError:
                 raise Fail(409, '"%s" already exists.' % name)
             try:
-                os.fchmod(f, CFG["new_file_mode"])
+                set_mode(f, CFG["new_file_mode"])
                 write_all(f, text)
             except OSError as e:
                 os.unlink(name, dir_fd=fd)
@@ -14268,9 +14406,21 @@ class H(BaseHTTPRequestHandler):
             if src.lstat() is None:
                 raise Fail(404, "That file or folder does not exist.")
             with Entry(dest) as dst:
-                if dst.lstat() is not None:
+                there = dst.lstat()
+                if there is not None and parts[:-1] == dest[:-1] and src.name.lower() == dst.name.lower() and dst.name not in os.listdir(dst.dfd):
+                    # a drive that doesn't tell capitals apart (FAT, exFAT) finds the file itself under its new name, and
+                    # Linux then does nothing at all: it takes a name in between
+                    tmp = ".pfm-case-" + secrets.token_hex(8)
+                    os.rename(src.name, tmp, src_dir_fd=src.dfd, dst_dir_fd=src.dfd)
+                    try:
+                        os.rename(tmp, dst.name, src_dir_fd=src.dfd, dst_dir_fd=dst.dfd)
+                    except OSError:
+                        os.rename(tmp, src.name, src_dir_fd=src.dfd, dst_dir_fd=src.dfd)
+                        raise
+                elif there is not None:
                     raise Fail(409, 'Something already exists at "%s".' % rel_str(dest))
-                os.rename(src.name, dst.name, src_dir_fd=src.dfd, dst_dir_fd=dst.dfd)   # keeps owner/mode/times
+                else:
+                    os.rename(src.name, dst.name, src_dir_fd=src.dfd, dst_dir_fd=dst.dfd)   # keeps owner/mode/times
         self._track(e="mv", p=rel_str(parts), to=rel_str(dest))
         return self._json(200, {"ok": True})
 
@@ -14430,7 +14580,7 @@ class H(BaseHTTPRequestHandler):
                 # permissions and owner of a fresh upload
                 f = os.open(pname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
                 try:
-                    os.fchmod(f, CFG["new_file_mode"])
+                    set_mode(f, CFG["new_file_mode"])
                     os.fsync(f)
                 finally:
                     os.close(f)
@@ -14471,7 +14621,7 @@ class H(BaseHTTPRequestHandler):
             else:
                 f = os.open(pname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
                 try:
-                    os.fchmod(f, CFG["new_file_mode"])
+                    set_mode(f, CFG["new_file_mode"])
                     os.fsync(f)
                 finally:
                     os.close(f)

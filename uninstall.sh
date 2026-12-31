@@ -39,6 +39,22 @@ yesno() {
         case "$ans" in [Yy]|[Yy][Ee][Ss]) return 0 ;; [Nn]|[Nn][Oo]) return 1 ;; esac
     done
 }
+# Run in Pi-Manager's own Terminal? It closes when Pi-Manager stops or restarts, and this script would be cut off halfway with
+# it. Not when it runs inside tmux or screen, or with nohup: those keep going. (sudo clears this script's own environment, so
+# the programs it was started from are looked at.)
+own_terminal() {
+    local p="$PPID" n=0 found=1 hup
+    hup="$(awk '/^SigIgn:/ {print $2}' /proc/$$/status 2>/dev/null || true)"
+    case "$hup" in *[13579bdf]) return 1 ;; esac                # a closing terminal is ignored
+    while [ "${p:-0}" -gt 1 ] && [ "$n" -lt 40 ]; do
+        n=$((n + 1))
+        case "$(cat "/proc/$p/comm" 2>/dev/null || true)" in tmux*|screen*|SCREEN*|zellij*|dtach*|abduco*) return 1 ;; esac
+        case "$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" || true)" in *filemanager-server.py*) break ;; esac
+        if tr '\0' '\n' 2>/dev/null <"/proc/$p/environ" | grep -x 'PFM_TERMINAL=1' >/dev/null; then found=0; fi
+        p="$(awk '/^PPid:/ {print $2}' "/proc/$p/status" 2>/dev/null || true)"
+    done
+    return "$found"
+}
 has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
 restart_lighttpd() {
     if has_systemd; then systemctl restart lighttpd && sleep 1 && systemctl is-active --quiet lighttpd
@@ -50,6 +66,12 @@ restart_lighttpd() {
 }
 
 [ "$(id -u)" -eq 0 ] || die "Please run with sudo."
+if own_terminal; then
+    die "This is Pi-Manager's own Terminal. It closes when Pi-Manager stops, which would cut the uninstaller off halfway.
+  Nothing was removed. Run it over SSH, or inside tmux, which keeps going:
+      tmux new -s remove      (no tmux yet? sudo apt install tmux)
+  and then this same command again."
+fi
 
 PFM_DATA_DIR=""; PFM_ENABLED_PROXY=0; PFM_CREATED_DATA_DIR=0; PFM_INSTALLED_PKGS=""; PFM_MARKED=""
 # shellcheck disable=SC1091

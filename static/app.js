@@ -112,7 +112,28 @@
   function parent(p) { var i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); }
   function base(p) { return p.slice(p.lastIndexOf('/') + 1); }
   function show(p) { return S.whole ? '/' + p : (p || 'top folder'); }      // how a path is shown to you
-  function hashOf(p) { return '#/' + encodeURIComponent(p).replace(/%2F/g, '/'); }
+  // Paths in addresses. A file name can hold bytes that aren't UTF-8 (from an old system or a damaged drive): the Pi sends
+  // each as one odd character (\udc80 to \udcff), which encodeURIComponent() and decodeURIComponent() refuse.
+  function odd(p) { return /[\ud800-\udfff]/.test(String(p).replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')); }
+  function enc(p) {
+    if (!odd(p)) return encodeURIComponent(p);
+    return String(p).replace(/[\ud800-\udbff][\udc00-\udfff]|[\s\S]/g, function (c) {
+      var n = c.charCodeAt(0);
+      return c.length === 1 && n >= 0xd800 && n <= 0xdfff ? '%' + (n >= 0xdc80 && n <= 0xdcff ? n - 0xdc00 : 63).toString(16).toUpperCase() : encodeURIComponent(c);
+    });
+  }
+  function dec(t) {
+    try { return decodeURIComponent(t); } catch (e) { /* bytes that aren't UTF-8 */ }
+    return t.replace(/(?:%[0-9a-f]{2})+/gi, function (run) {
+      for (var out = '', i = 0, n; i < run.length;) {
+        for (n = 12; n; n -= 3) try { if (i + n <= run.length) { out += decodeURIComponent(run.substr(i, n)); i += n; break; } } catch (e) { /* shorter */ }
+        if (!n) { out += String.fromCharCode(0xdc00 + parseInt(run.substr(i + 1, 2), 16)); i += 3; }
+      }
+      return out;
+    });
+  }
+  function pathHash(p) { return enc(p).replace(/%2F/g, '/'); }
+  function hashOf(p) { return '#/' + pathHash(p); }
   function perm(mode, type) {
     var s = type === 'dir' ? 'd' : type === 'link' ? 'l' : '-', r = 'rwxrwxrwx';
     for (var i = 0; i < 9; i++) s += (mode & (256 >> i)) ? r[i] : '-';
@@ -190,7 +211,18 @@
     }
     return once();
   }
-  function q(p) { return '?p=' + encodeURIComponent(p); }
+  // For looking something up: never rejects. No answer (the connection dropped, the phone slept, the Pi is restarting) comes back
+  // as status 0 with the reason, after one more try, so what waits for it can say so or try again.
+  function get(ep, opts) {
+    return api(ep, undefined, Object.assign({ retry: 1 }, opts)).catch(function () {
+      return { status: 0, net: true, error: 'The Pi didn\u2019t answer. Check your connection and try again.' };
+    });
+  }
+  function noReply(d) { return d.status === 0 || d.status >= 502; }       // nothing about the thing asked for: ask again later
+  function q(p) {                                  // (lighttpd refuses an address with such bytes in it, so they go in base64 there)
+    if (!odd(p)) return '?p=' + encodeURIComponent(p);
+    return '?p64=' + btoa(enc(p).replace(/%([0-9A-F]{2})/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); })).replace(/\+/g, '-').replace(/\//g, '_');
+  }
 
   // ---------------------------------------------------------------- light / dark
   // The page follows the device until the toggle is used; the choice is kept in a cookie so the Pi
@@ -227,7 +259,7 @@
       $('modalField').hidden = o.input === false;
       $('modalLabel').textContent = o.label || '';
       $('modalPre').hidden = !o.pre; $('modalPre').textContent = o.pre || ''; $('modalPre').classList.toggle('log', !!o.preLog);
-      if (o.preLog && o.pre) logPaint($('modalPre'), o.pre);
+      if (o.preLog && o.pre) logPaint($('modalPre'), o.pre); else if (o.preMd && o.pre) mdPaint($('modalPre'), o.pre);
       $('modalForm').classList.toggle('wide', !!o.wide); $('modalCancel').hidden = !!o.info;
       $('modalField2').hidden = !o.label2; $('modalLabel2').textContent = o.label2 || ''; $('modalInput2').value = o.value2 || '';
       inp.type = o.type || 'text'; inp.value = o.value || '';
@@ -266,6 +298,7 @@
     $('rememberTxt').textContent = 'Keep me signed in on this device for ' + (S.days === 1 ? '1 day' : (S.days || 30) + ' days');
   }
   function showLogin(msg, ok) {
+    if (S.updTo && /^Your session ended/.test(msg || '')) { updSeen(msg); return; }
     if (S.selfUpd) return;            // updating Pi-Manager: the new version signs everyone out, but "it's installed" comes first
     if (!$('login').hidden && /^Your session ended/.test(msg || '')) return;   // a late reply after signing out: keep the message
     S.csrf = ''; stopPoll(); wakeSync(); $('app').hidden = true; $('login').hidden = false; barPaint();
@@ -294,7 +327,7 @@
     $('login').hidden = true; $('app').hidden = false; route(); wakeSync(); reqPoll();
     zipRestore();                                // compress / extract / move / copy still running, or finished and not dismissed
     if (S.adminAvailable) { actImgPoll(true); actOneRestore(); }   // the same for Ventoy, SD Imager, firewall and installs
-    if (S.view !== 'dash') api('sysinfo').then(function (x) { if (x.status === 200) { $('hostName').textContent = x.hostname; $('hostModel').textContent = x.model; } });
+    if (S.view !== 'dash') get('sysinfo').then(function (x) { if (x.status === 200) { $('hostName').textContent = x.hostname; $('hostModel').textContent = x.model; } });
   }
   $('loginForm').addEventListener('submit', function (e) {
     e.preventDefault();
@@ -319,7 +352,9 @@
     if (!ok) return;
     if (!(await leaveOk())) return;
     termHide();                                                  // stop the terminal's reads first
-    api('logout', {}).then(function () { showLogin('Signed out.', true); });
+    var d = await api('logout', {});
+    if (d.status === 200 || d.status === 401) { showLogin('Signed out.', true); return; }
+    flash('error', 'You may still be signed in: ' + (d.error || 'the Pi didn\u2019t answer.')); if (S.view === 'term') route();
   });
 
   // ---------------------------------------------------------------- keep the screen on
@@ -366,16 +401,75 @@
     return fetch('api/state', { credentials: 'same-origin' }).then(parse).then(function (d) {
       S.ca = !!d.ca; S.names = !!d.names; S.portal = !!d.portal; S.days = d.days;
       if (d.version && !S.pageVer) S.pageVer = d.version;
-      else if (d.version && d.version !== S.pageVer && !S.selfUpd) { newVersion(d.version); return null; }
+      else if (d.version && d.version !== S.pageVer) {
+        if (d.version === S.updTo) { updDone(); return null; }                     // this page's own update: it says so first
+        if (!S.selfUpd) { newVersion(d.version); return null; }
+      }
       if (d.auth) { S.csrf = d.csrf; applyState(d); }
       return d;
     }, function () { return null; });
   }
   // A new Pi-Manager signs everyone out (since 2.22.2). A page still running the old version's code reloads itself
   // to the sign-in page of the new one, which says why.
-  function newVersion(v) {
+  async function newVersion(v) {
+    if (S.reloads) return;
+    S.reloads = true;
     try { sessionStorage.setItem('pfm.updated', v); } catch (e) { /* private mode: no note, still reloads */ }
+    for (var i = 0; i < 40; i++) {                   // not while its setup restarts the web server
+      var d = await get('state', { quiet: true, timeout: 5000 });
+      if (d.status === 200 && !d.finishing) break;
+      await sleep(1500);
+    }
     location.reload();                               // the page is never cached, and its files carry the version in their address
+  }
+  // Updating Pi-Manager from this page: S.updTo is the version it installs, S.updJob its job (null: no such update runs). The
+  // new version signs everyone out, so what the page first hears from it is "not signed in" or a new version number, and not
+  // always in the answer the update itself waits for: a restart can fit between two of its questions, and a phone that slept
+  // through it asks for something else first. Whoever sees it calls this, and "it's installed" shows once.
+  // It waits for the last steps of the new version's setup, which restart the web server for a moment: an OK pressed then
+  // would end on the browser's "can't connect" page, and only after them has the update really worked.
+  async function updDone() {
+    if (updOver()) return;
+    var ver = S.updTo, waited = 0, last = Date.now(), old = 0; S.updEnd = S.selfUpd = true;
+    VER.polling = false; VER.sig = ''; stopPoll();
+    actOne('ver', Object.assign({}, S.updJob, { state: 'running', step: 'restart', item: 'self', pct: null, done: null, total: null, phase: 'Pi-Manager ' + ver + ' is running. Its setup is at the last steps\u2026' }));
+    while (waited < 120000) {
+      var d = await get('state', { quiet: true, timeout: 5000 });
+      if (d.status === 200 && d.version === ver && !d.finishing) break;
+      if (d.status === 200 && d.version !== ver && ++old > 1) { updFail(ver, S.updJob, 'Pi-Manager ' + ver + '\u2019s setup stopped at its last steps and put the version you had back.'); refreshState(); return; }
+      await sleep(1000); waited += Math.min(Date.now() - last, 10000); last = Date.now();
+    }
+    S.updTo = null; S.updEnd = false;                                               // (selfUpd stays: nothing shows the sign-in page before OK)
+    actOne('ver', Object.assign({}, S.updJob, { state: 'done', item: 'self', ended: Date.now() / 1000, pct: null, error: null }));
+    ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, info: true, ok: 'OK',
+      text: 'The update finished and your settings were kept.\n' + W('Press OK to sign out. Then sign in again on the new version.') }).then(function () {
+      api('logout', {}, { quiet: true, timeout: 3000 }).catch(function () {}).then(function () { newVersion(ver); });
+    });
+  }
+  function updOver() { return !S.updTo || !!S.updEnd; }
+  function updFail(ver, j, err) {
+    err = err || 'Pi-Manager ' + ver + ' didn\u2019t come up.';
+    VER.polling = false; VER.sig = '';
+    actOne('ver', Object.assign({}, j, { state: 'error', ended: Date.now() / 1000, pct: null, error: err + ' Details: sudo cat /var/cache/pi-manager-update/update.log' }));
+    S.selfUpd = S.updEnd = false; S.updTo = null; updMark('');
+    flash('error', err + ' If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
+  }
+  // "Not signed in" while such an update runs: was it the new version, or did the session simply end? -> true: the window
+  // shows, false: the old version answers, null: nothing does
+  async function updSeen(msg) {
+    var d = await get('state', { quiet: true, timeout: 5000 });
+    if (updOver()) return true;
+    if (d.status !== 200) return null;                                              // restarting: verPoll keeps asking
+    if (d.version === S.updTo) { updDone(); return true; }
+    if (!d.auth && msg) { S.updTo = null; S.selfUpd = false; updMark(''); showLogin(msg); }
+    return false;
+  }
+  // Remembered in this browser for a day: a phone may throw the page away meanwhile, and it opens on the new version's sign-in page
+  function updMark(v) {
+    try { if (v) localStorage.setItem('pfm.updating', JSON.stringify({ v: v, t: Date.now() })); else localStorage.removeItem('pfm.updating'); } catch (e) { /* private mode */ }
+  }
+  function updMarked() {
+    try { var m = JSON.parse(localStorage.getItem('pfm.updating') || 'null'); return m && Date.now() - m.t < 86400000 ? m : null; } catch (e) { return null; }
   }
   // Phones keep a page in memory when you switch apps or tabs, and show it again as it was (with the old code).
   // Coming back to one: if Pi-Manager was updated meanwhile, load the new one.
@@ -395,7 +489,7 @@
   setInterval(function () {
     if (!S.csrf) return;
     var was = !$('adminBar').hidden; paintAdmin();
-    if (was && !adminLeft()) { flash('ok', 'Admin mode has locked again.'); if (S.view === 'files') list(S.path); }
+    if (was && !adminLeft()) { flash('ok', 'Admin mode has locked again.'); relist(); }
   }, 1000);
   // Unlock admin mode. The "Unlock admin" button (once = false) opens it for 10 minutes. Anything else that
   // needs it asks for the password as a pop-up (once = true): admin mode is on only for that one change and
@@ -418,7 +512,7 @@
         S.admin = d.admin; S.adminAt = Date.now(); ONCE.on = once; ONCE.last = Date.now(); paintAdmin();
         if (!once) {
           clearFlash(); flash('ok', 'Admin mode is on for 10 minutes.');
-          if (S.view === 'files') list(S.path);
+          relist();
         }
         return true;
       }
@@ -434,7 +528,7 @@
     // once: only a one-change unlock ends (the Pi may already have ended it, and given back admin mode that was on before)
     return api('admin/lock', { once: true }).then(function (d) {
       if (d && d.admin) { S.admin = d.admin; S.adminAt = Date.now(); paintAdmin(); }
-      if (S.view === 'files') list(S.path);
+      relist();
       return d;
     });
   }
@@ -444,11 +538,15 @@
   }, 500);
   $('adminBtn').addEventListener('click', function () { unlockAdmin(false); });
   $('adminLockBtn').addEventListener('click', function () {
-    api('admin/lock', {}).then(function () { S.admin = 0; S.adminSys = false; paintAdmin(); flash('ok', 'Admin mode locked.'); if (DV.view) driveRender(); if (S.view === 'files') list(S.path); });
+    api('admin/lock', {}).then(function (d) {
+      if (d.status === 401) return;
+      if (d.status !== 200) { flash('error', 'Admin mode may still be on: ' + (d.error || 'the Pi didn\u2019t answer.')); return; }
+      S.admin = 0; S.adminSys = false; paintAdmin(); flash('ok', 'Admin mode locked.'); if (DV.view) driveRender(); relist(); });
   });
 
   // ---------------------------------------------------------------- routing: #dash  #/folder/path  #edit/file/path
   function setView(v) {
+    if (v !== 'files') { LS.n++; fSpin(false); }     // a folder still loading must not pull you back to Files when it arrives
     if (v !== 'files') { LS.n++; fSpin(false); }          // a folder still on its way doesn't pull you back to Files
     S.view = v;
     $('dash').hidden = v !== 'dash'; $('browse').hidden = v !== 'files'; $('editor').hidden = v !== 'edit'; $('procs').hidden = v !== 'procs';
@@ -611,7 +709,7 @@
     if (page) AL.page = page;
     if (AL.busy) return; AL.busy = true; $('alogRefresh').disabled = true;
     var ask4 = AL.cat + '|' + AL.q;
-    var d = await api('activity?page=' + AL.page + '&limit=' + AL.per + (AL.cat ? '&cat=' + AL.cat : '') + (AL.q ? '&q=' + encodeURIComponent(AL.q) : ''));
+    var d = await get('activity?page=' + AL.page + '&limit=' + AL.per + (AL.cat ? '&cat=' + AL.cat : '') + (AL.q ? '&q=' + encodeURIComponent(AL.q) : ''));
     AL.busy = false; $('alogRefresh').disabled = false;
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     if (ask4 !== AL.cat + '|' + AL.q) { alogLoad(1); return; }            // the kind or the search changed meanwhile
@@ -653,7 +751,7 @@
   function route() {
     if (!S.csrf) return;
     var raw = location.hash.replace(/^#/, ''), h;
-    try { h = decodeURIComponent(raw); } catch (e) { h = raw; }
+    h = dec(raw);
     // (uploads used to keep you in Files, where their rows were; their progress is in Notifications now, on every tab)
     if (h === '' || h === 'dash') { setView('dash'); return; }
     if (h === 'activity' || h === 'dash/activity') { setView('activity'); return; }
@@ -674,7 +772,8 @@
   // first, whether you go to another tab or sub tab, sign out, reload or close the page. Each place registers
   // {name, count, items, save, discard, keeps(hash)}: items() says what will change: [what, 'old -> new'] each. The bar shows on the
   // pages keeps() is true for. here: {count, discard} when the bar is about less than everything (one drive); extra: one more
-  // button. A window with its own Save (permissions) has no items, so it never gets the bar; it only asks before you leave.
+  // button. A window with its own Save (permissions, the text editor) has no items, so it never gets the bar; it only asks
+  // before you leave, in its own words if it has say().
   var UNSAVED = [], lastHash = location.hash;
   function unsavedHere(toHash) {
     return UNSAVED.filter(function (u) { return u.count() > 0 && !(toHash !== undefined && u.keeps(toHash)); })[0];
@@ -684,7 +783,7 @@
     var n = u.count(); navOpen(false);             // the phone menu would sit on top of the question
     var a = await ask({ title: u.items ? 'Apply your changes?' : 'Save your changes?', input: false, ok: u.items ? 'Apply changes' : 'Save',
       alt: u.items ? 'Discard changes' : 'Don\u2019t save', cancel: 'Stay here',
-      text: n + ' ' + u.name + (n === 1 ? ' change isn\u2019t ' : ' changes aren\u2019t ') + (u.items ? 'applied' : 'saved') + ' yet.' });
+      text: u.say ? u.say() : n + ' ' + u.name + (n === 1 ? ' change isn\u2019t ' : ' changes aren\u2019t ') + (u.items ? 'applied' : 'saved') + ' yet.' });
     if (a === 'alt') { u.discard(); return leaveOk(toHash); }
     if (a === true) return (await u.save()) ? leaveOk(toHash) : false;
     return false;
@@ -1346,7 +1445,7 @@
   }
   async function netUpnp() {
     NT.upnpBusy = true; netRender();
-    var d = await api('net/upnp');
+    var d = await get('net/upnp');
     NT.upnpBusy = false;
     NT.upnp = d.status === 200 ? d : { error: d.error || 'The router check failed.' };
     NT.upnpAt = Date.now();
@@ -1371,13 +1470,17 @@
   async function netRunJob(ep, body) {               // its progress, result and output show in Notifications
     var d = await api(ep, body);
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); netLoad(true); return false; }
-    var job = d.job; actOne('net', job); NT.busy = true;
+    var job = d.job, miss = 0; actOne('net', job); NT.busy = true;
     try {
       while (job && job.state === 'running') {
         await sleep(1000);
-        var j = await api('net/job');
-        if (j.status === 200 && j.job && j.job.id === job.id) { job = j.job; actOne('net', job); }
-        else if (j.status !== 200 && j.status !== 503) break;
+        var j = await get('net/job', { timeout: 20000 });
+        if (j.status === 200 && j.job && j.job.id === job.id) { job = j.job; miss = 0; actOne('net', job); }
+        else if (j.status === 401) break;
+        else if (j.status === 200 || ++miss > 60) {
+          job = Object.assign({}, job, { state: 'error', ended: Date.now() / 1000, error: 'The Pi lost track of this change (did it restart?). The page shows how things stand now.' });
+          actOne('net', job);
+        }
       }
     } finally { NT.busy = false; }
     var good = job && job.state === 'done';
@@ -1402,7 +1505,7 @@
     image: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><circle cx="12" cy="14" r="2.5"/>',
     def: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5.2 13l2-7.5h9.6l2 7.5"/><path d="M16.5 16.5h.01"/>'
   };
-  function fsName(p) { return p.fstype ? ({ vfat: 'FAT32', exfat: 'exFAT', ntfs: 'NTFS', iso9660: 'ISO 9660', swap: 'swap' }[p.fstype] || p.fstype) : 'no file system'; }
+  function fsName(p) { return p.fstype ? ({ vfat: 'FAT32', exfat: 'exFAT', ntfs: 'NTFS', iso9660: 'ISO 9660', swap: 'swap' }[p.fstype] || p.fstype) : p.ext ? 'extended (holds the partitions from 5 up)' : 'no file system'; }
   function partName(p) { return p.label || p.partlabel || p.name; }
   function diskIcon(kind) { var x = document.createElement('span'); x.className = 'disk-icon'; x.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + (DICON[kind] || DICON.def) + '</svg>'; return x; }
   function seg(el2, color) { el2.style.setProperty('--seg', color); return el2; }
@@ -1440,18 +1543,18 @@
     var n = el('td', { cls: 'pnm' }); n.appendChild(seg(el('span', { cls: 'swatch' }), FS_COLOR[p.fstype] || '#6b7385'));
     n.appendChild(el('strong', { text: partName(p) })); n.appendChild(el('div', { cls: 'muted mono', text: p.path }));
     var ids = !p.pend && idLine(p, disk); if (ids) n.appendChild(ids);
-    var fs = el('td', { cls: 'pfs' }, [el('div', { text: fsName(p) }), el('div', { cls: 'muted', text: fmt(p.size) })]);
+    var fs = el('td', { cls: 'pfs' }, [el('div', { text: fsName(p) }), el('div', { cls: 'muted', text: fmt(p.ext && p.extEnd ? p.extEnd + 1 - p.start : p.size) })]);
     var u = el('td', { cls: 'use' });
     var r = roomOf(p);
     if (r) {
       u.appendChild(el('div', {}, [el('b', { cls: 'pfree', text: fmt(r.avail) + ' free' })]));
       u.appendChild(el('div', { cls: 'muted', text: fmt(r.used) + ' used of ' + fmt(r.total) }));
       u.appendChild(roomBar(r, FS_COLOR[p.fstype] || '#6b7385'));
-    } else u.appendChild(el('span', { cls: 'muted', text: p.pend || p.mounts.length ? '' : p.fstype === 'swap' ? '' : 'free space not known (not mounted)' }));
+    } else u.appendChild(el('span', { cls: 'muted', text: p.pend || p.ext || p.mounts.length ? '' : p.fstype === 'swap' ? '' : 'free space not known (not mounted)' }));
     return [n, fs, u, el('td', { cls: 'mp', text: p.mounts.join(', ') })];
   }
   async function driveLoad() {
-    var d = await api('storage');
+    var d = await get('storage');
     if (d.status !== 200) { if (d.status !== 401) $('stSum').textContent = d.error || 'Couldn\u2019t list the drives.'; return null; }
     DV.data = d;
     idIndex();
@@ -1717,9 +1820,15 @@
     var cur = MIB; v.free = [];
     v.parts.forEach(function (p) { if (p.start - cur >= MIB) v.free.push({ start: cur, end: p.start - 1, size: p.start - cur }); cur = Math.max(cur, Math.ceil((p.start + p.size) / MIB) * MIB); });
     if (v.pttype && hi - cur >= MIB) v.free.push({ start: cur, end: hi - 1, size: hi - cur });
+    var x = extOf(v), cut = x && x.extEnd ? Math.floor((x.extEnd + 1) / MIB) * MIB : 0;      // where the extended partition ends, free space does too
+    v.free = v.free.reduce(function (a, f) {
+      return a.concat(f.start < cut && cut <= f.end ? [{ start: f.start, end: cut - 1, size: cut - f.start }, { start: cut, end: f.end, size: f.end + 1 - cut }] : [f]);
+    }, []).filter(function (f) { return f.size >= MIB; });
     return v;
   }
-  function pmNextN(v) { var n = 1; while (v.parts.some(function (p) { return p.partn === n; })) n++; return n; }
+  function extOf(v) { return v.parts.filter(function (p) { return p.ext; })[0]; }         // MBR: the one that holds partitions 5 and up
+  function inExt(v, f) { var x = extOf(v); return !!x && f.start > x.start && f.start <= x.extEnd; }
+  function pmNextN(v, from) { var n = from || 1; while (v.parts.some(function (p) { return p.partn === n; })) n++; return n; }
   function bootName(k) {                             // the drive the Pi runs from, in words
     var b = k.copyOf ? diskByName(k.copyOf) : DV.data && DV.data.disks.filter(function (x) { return /starts from/.test(x.protect || ''); })[0];
     return b ? (b.kind === 'sd' ? 'the SD card' : b.model) + ' (' + b.path + ')' : 'the drive it started from';
@@ -1877,17 +1986,16 @@
     var b = function (label, fn, cls) { btns.appendChild(el('button', { type: 'button', cls: 'btn small ' + (cls || ''), text: label })).addEventListener('click', fn); };
     if (p) {
       box.appendChild(el('h4', { text: partName(p) + (p.pend === 'new' ? ' (new)' : p.pend ? ' (changed)' : '') }));
-      box.appendChild(kvList([['Device', p.path, 'mono'], ['File system', fsName(p)], ['Size', fmt(p.size)], ['Starts at', fmt(p.start)],
-        ['Free space', roomOf(p) ? el('b', { cls: 'pfree', text: fmt(roomOf(p).avail) }) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
+      box.appendChild(kvList([['Device', p.path, 'mono'], ['File system', fsName(p)], ['Size', fmt(p.ext && p.extEnd ? p.extEnd + 1 - p.start : p.size)], ['Starts at', fmt(p.start)],
+        ['Free space', p.ext ? null : roomOf(p) ? el('b', { cls: 'pfree', text: fmt(roomOf(p).avail) }) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
         ['Used', roomOf(p) ? fmt(roomOf(p).used) + ' of ' + fmt(roomOf(p).total) : p.pend ? '\u2013' : null],
-        ['Mounted at', p.mounts.join(', ') || 'not mounted', p.mounts.length ? 'mono' : ''], ['Label', p.label || '\u2013'],
+        ['Mounted at', p.ext ? null : p.mounts.join(', ') || 'not mounted', p.mounts.length ? 'mono' : ''], ['Label', p.label || '\u2013'],
         ['PARTUUID', !p.pend && p.partuuid ? idChip('PARTUUID', p.partuuid, k.name, true) : null],
         ['UUID', !p.pend && p.uuid ? idChip('UUID', p.uuid, k.name, true) : null]], 'pm-kv'));
       if (p.inUse) box.appendChild(el('p', { cls: 'pm-inuse', text: 'In use: the running system needs this partition (' + (p.mounts.join(', ') || 'swap') + '), so it can\u2019t be changed while the Pi runs from it.' }));
       else if (!locked) {
         if (!p.pend && !q) { if (p.mounts.length) b('Unmount', function () { stMount(k, p, false); }, 'ghost'); else if (p.fstype) b('Mount', function () { stMount(k, p, true); }, 'ghost'); }
-        b('Format\u2026', function () { ptFormat(k, v, p); });
-        b('Resize\u2026', function () { ptResize(k, v, p); });
+        if (!p.ext) { b('Format\u2026', function () { ptFormat(k, v, p); }); b('Resize\u2026', function () { ptResize(k, v, p); }); }
         if (p.pend !== 'new') b('Flags\u2026', function () { ptFlags(k, v, p); });
         b('Delete\u2026', function () { ptDelete(k, v, p); }, 'ghost danger-text');
       }
@@ -1951,7 +2059,8 @@
   }
   $('ptTable').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (k && !pmLocked(k)) ptTable(k); });
   async function ptCreate(k, v, f) {
-    if (v.pttype === 'msdos' && v.parts.length >= 4) { flash('error', 'MBR drives can hold only 4 partitions. Use a GPT table for more.'); return; }
+    var inside = inExt(v, f);
+    if (v.pttype === 'msdos' && !inside && v.parts.filter(function (p) { return p.partn <= 4; }).length >= 4) { flash('error', 'MBR drives can hold only 4 partitions. Use a GPT table for more.'); return; }
     var max = Math.floor(f.size / MIB), fs = fSelect('File system', fsOptions(true), (DV.data.tools || {}).ext4 ? 'ext4' : ''), lab = fText('Name (label)', '', 32), size = fSize('Size', 1, max, max);
     var note = el('p', { cls: 'dop-note' });
     var upd = function () { var m = (DV.data.labelMax || {})[fs.input.value] || 16; lab.input.maxLength = m; note.textContent = 'Labels can be up to ' + m + ' characters' + (fs.input.value === 'fat32' ? ', and FAT labels are stored in capitals.' : '.'); };
@@ -1959,7 +2068,7 @@
     if (!(await dop({ title: 'New partition on ' + k.name, fields: [size, fs, lab, note], ok: 'Add to the list',
       warn: 'A new partition goes in the free space' + (fs.input.value ? ' and is formatted' : '') + ' when you apply the list. Other partitions are not changed.',
       check: function () { var x = size.value(); return x < 1 || x > max ? 'Choose a size between 1 and ' + max + ' MiB.' : ''; } }))) return;
-    var end = size.value() === max ? f.end : f.start + size.value() * MIB - 1, n = pmNextN(v);
+    var end = size.value() === max ? f.end : f.start + size.value() * MIB - 1, n = pmNextN(v, inside ? 5 : 1);
     DV.sel = { disk: k.name, key: 'p' + n };
     pmQueue(k, { op: 'create', want: n, start: f.start, end: end, fs: fs.input.value, label: lab.input.value,
       desc: [pmPartPath(k, n), 'new \u2192 ' + fmt(end - f.start + 1) + ', ' + (fs.input.value ? fsName({ fstype: fs.input.value === 'fat32' ? 'vfat' : fs.input.value }) : 'unformatted') + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '')] });
@@ -1972,10 +2081,13 @@
       desc: ['Format ' + p.path, fsName(p) + ' \u2192 ' + fsName({ fstype: fs.input.value === 'fat32' ? 'vfat' : fs.input.value }) + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') + ' ' + W('(erases its files)')] });
   }
   async function ptDelete(k, v, p) {
+    if (p.ext && v.parts.some(function (x) { return x.partn > 4; })) { flash('error', p.path + ' is an extended partition, and the ones from ' + pmPartPath(k, 5) + ' up are inside it. Delete those first.'); return; }
     if (!(await dop({ title: 'Delete ' + partName(p) + ' (' + p.path + ')', ok: 'Add to the list',
       warn: W('When applied, the partition and every file on it (' + fmt(p.size) + ', ' + fsName(p) + ') are deleted.') }))) return;
     if (p.pend === 'new') {                // a partition that only exists in the list: take it (and its changes) out instead
-      DV.qs[k.name] = DV.qs[k.name].filter(function (o) { return !(o.op === 'create' && o.want === p.partn) && o.partn !== p.partn; });
+      var made = DV.qs[k.name].map(function (o) { return o.op === 'create' && o.want === p.partn; }).lastIndexOf(true), fp = DV.qs[k.name].fp;
+      DV.qs[k.name] = DV.qs[k.name].filter(function (o, i) { return i < made || (i > made && o.partn !== p.partn); });   // (what's before it was for another one with that number)
+      DV.qs[k.name].fp = fp;
       if (!DV.qs[k.name].length) delete DV.qs[k.name];
       DV.sel = { disk: k.name }; ptRender(); return;
     }
@@ -1998,7 +2110,7 @@
   }
   async function ptFlags(k, v, p) {
     if (!k.protect && !(await needAdmin('Reading the flags'))) return;      // (a system drive's flags can be read without it)
-    var lay = await api('disk/layout?dev=' + encodeURIComponent(k.name) + '&fp=' + encodeURIComponent(k.fp));
+    var lay = await get('disk/layout?dev=' + encodeURIComponent(k.name) + '&fp=' + encodeURIComponent(k.fp));
     if (lay.status !== 200) { if (lay.status !== 401) errorFlash(lay); return; }
     var mine = (lay.parts.filter(function (x) { return x.partn === p.partn; })[0] || {}).flags || [];
     pmOps(k).forEach(function (o) { if (o.op === 'flag' && o.partn === p.partn) { mine = mine.filter(function (x) { return x !== o.flag; }); if (o.on) mine.push(o.flag); } });
@@ -2019,7 +2131,7 @@
   async function pickOpen(path) {
     var P = PICK; if (!P) return;
     $('pickTitle').textContent = P.title;
-    var d = await api('list' + q(path));
+    var d = await get('list' + q(path));
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     $('pickPath').textContent = show(path);
     var list = $('pickList'); list.textContent = '';
@@ -2101,7 +2213,7 @@
     btn.dataset.busy = ''; await reload(); VER.sig = ''; verQuiet();
   }
   async function sdLoad() {
-    var d = await api('sdimg/info');
+    var d = await get('sdimg/info');
     if (d.status !== 200) return;
     SD.info = d; sdMissPaint(); sdCheck();
   }
@@ -2276,17 +2388,24 @@
     return j.op === 'backup' ? j.dev + ' is saved as ' + show((j.dest || '').replace(/^\//, '')) + (j.size ? ' (' + fmt(j.size) + ')' : '') + '.' : j.op === 'restore' ? (j.src || '').split('/').pop() + ' is on ' + j.dest + '.'
       : j.op === 'shrink' ? (j.src || '').split('/').pop() + ' is shrunk' + (j.size ? ' to ' + fmt(j.size) : '') + '.' : j.op === 'expand' ? (j.src || '').split('/').pop() + ' grows to fill the card the first time a Pi starts from it.' : (j.src || '').split('/').pop() + ' checks out' + (j.dev2 ? ' and matches ' + j.dev2 : '') + '.';
   }
+  // the Pi doesn't know the job any more: its helper restarted, and jobs live in its memory
+  function jobLost(j) {
+    return Object.assign({}, j, { status: 200, state: 'error', ended: Date.now() / 1000,
+      error: 'The Pi lost track of this job, most likely because Pi-Manager or the Pi restarted. Check what it was working on before you use it.' });
+  }
   function sdPoll() {
     clearTimeout(SD.timer);
     if (!SD.job || SD.job.state !== 'running') return;
     SD.timer = setTimeout(async function () {
-      var d = await api('image/status?id=' + SD.job.id);
+      var id = SD.job.id, d = await get('image/status?id=' + id);
+      if (!SD.job || SD.job.id !== id) return;
+      if (d.status === 404) d = jobLost(SD.job);
       if (d.status === 200) { SD.job = d; sdJobPaint(); if (d.state !== 'running') { await driveLoad(); driveRender(); } }
       sdPoll();
     }, document.hidden || DV.view !== 'sdimg' ? 4000 : 1000);
   }
   async function sdPollJobs() {
-    var d = await api('image/status');
+    var d = await get('image/status');
     if (d.status !== 200 || !d.jobs) return;
     var js = d.jobs.filter(function (j) { return j.kind === 'sdimg'; });
     var j = js.filter(function (x) { return x.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0];
@@ -2321,7 +2440,7 @@
     isoCheck();
   }
   async function isoLoad() {
-    var d = await api('isoimager/info');
+    var d = await get('isoimager/info');
     if (d.status !== 200) return;
     ISO.info = d; isoInstPaint();
   }
@@ -2361,13 +2480,15 @@
     clearTimeout(ISO.timer);
     if (!ISO.job || ISO.job.state !== 'running') return;
     ISO.timer = setTimeout(async function () {
-      var d = await api('image/status?id=' + ISO.job.id);
+      var id = ISO.job.id, d = await get('image/status?id=' + id);
+      if (!ISO.job || ISO.job.id !== id) return;
+      if (d.status === 404) d = jobLost(ISO.job);
       if (d.status === 200) { ISO.job = d; isoJobPaint(); if (d.state !== 'running') { await driveLoad(); driveRender(); } }
       isoPoll();
     }, document.hidden || DV.view !== 'isoimager' ? 4000 : 1000);
   }
   async function isoPollJobs() {
-    var d = await api('image/status');
+    var d = await get('image/status');
     if (d.status !== 200 || !d.jobs) return;
     var js = d.jobs.filter(function (j) { return j.kind === 'isoimager'; });
     var j = js.filter(function (x) { return x.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0];
@@ -2434,7 +2555,7 @@
   function ipOk(e) { return e.type === 'dir' || e.type === 'file'; }
   async function ipList(path) {                      // every entry, hidden ones too: a ticked folder takes them all
     if (IP.lists[path]) return IP.lists[path];
-    var d = await api('list' + q(path) + '&hidden=1');
+    var d = await get('list' + q(path) + '&hidden=1');
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return null; }
     IP.lists[path] = d.entries; return d.entries;
   }
@@ -2615,15 +2736,19 @@
   var VT = { info: null, dlTimer: null, disk: null, check: {}, was: {}, job: null, timer: null };
   var VT_STYLE = { mbr: 'Works with nearly every PC, old and new. Sticks up to 2 TB.', gpt: 'For drives over 2 TB, or PCs that only start from GPT drives.' };
   async function vtPollJobs() {                    // a Ventoy job that is running, or the newest one, after a reload
-    var d = await api('image/status');
+    var d = await get('image/status');
     if (d.status !== 200 || !d.jobs) return;
     var js = d.jobs.filter(function (j) { return j.kind === 'ventoy'; });
     var vrun = js.filter(function (j) { return j.state === 'running'; })[0] || js.sort(function (a, b) { return b.started - a.started; })[0];
-    if (vrun && (!VT.job || VT.job.id === vrun.id || vrun.state === 'running')) { VT.job = vrun; vtJobPaint(); vtPoll(); }
+    if (vrun && !vrun.dismissed && (!VT.job || VT.job.id === vrun.id || vrun.state === 'running')) { VT.job = vrun; vtJobPaint(); vtPoll(); }
   }
   async function vtLoad() {
-    var d = await api('ventoy/info');
-    if (d.status !== 200) { if (d.status !== 401) $('vtState').textContent = d.error || 'Couldn\u2019t check for Ventoy.'; return; }
+    var d = await get('ventoy/info');
+    if (d.status !== 200) {
+      if (noReply(d) && VT.info && VT.info.download && VT.info.download.state === 'running') { clearTimeout(VT.dlTimer); VT.dlTimer = setTimeout(vtLoad, 3000); return; }
+      if (d.status !== 401) $('vtState').textContent = d.error || 'Couldn\u2019t check for Ventoy.';
+      return;
+    }
     VT.info = d; vtPaintInfo();
   }
   function vtPaintInfo() {
@@ -2684,7 +2809,7 @@
     var c = VT.check[k.name];
     if (k.ventoy && adminLeft() && VT.info && VT.info.installed && (!c || c.fp !== k.fp)) {
       VT.check[k.name] = c = { fp: k.fp, loading: true };
-      api('ventoy/disk?dev=' + encodeURIComponent(k.name)).then(function (d) {
+      get('ventoy/disk?dev=' + encodeURIComponent(k.name)).then(function (d) {
         VT.check[k.name] = d.status === 200 ? { fp: k.fp, v: d.known ? d.ventoy : undefined } : { fp: k.fp, err: d.error };
         if (VT.disk === k.name) vtPick(false);
       });
@@ -2740,7 +2865,9 @@
     clearTimeout(VT.timer);
     if (!VT.job || VT.job.state !== 'running') return;
     VT.timer = setTimeout(async function () {
-      var d = await api('image/status?id=' + VT.job.id);
+      var id = VT.job.id, d = await get('image/status?id=' + id);
+      if (!VT.job || VT.job.id !== id) return;
+      if (d.status === 404) d = jobLost(VT.job);
       if (d.status === 200) { VT.job = d; vtJobPaint(); if (d.state !== 'running') { delete VT.check[d.dev]; await driveLoad(); driveRender(); } }
       vtPoll();
     }, document.hidden || DV.view !== 'ventoy' ? 4000 : 1000);
@@ -3017,7 +3144,9 @@
     if (t.sending) return;
     t.sending = true;
     while (t.q) {
-      var data = t.q; t.q = '';
+      var n = Math.min(t.q.length, 30000);          // the Pi takes at most 64 KB at a time
+      if (n < t.q.length && /[\ud800-\udbff]/.test(t.q.charAt(n - 1))) n--;            // (not through the middle of an emoji)
+      var data = t.q.slice(0, n); t.q = t.q.slice(n);
       var d = await api('term/write', { id: t.id, data: data });
       if (d.status === 403 && d.viewOnly) { S.admin = 0; paintAdmin(); termPaint(); t.q = ''; break; }
       if (d.status === 404 || d.status === 409) { t.alive = false; termTabs(); t.q = ''; break; }
@@ -3040,7 +3169,7 @@
     return d;
   }
   async function termClose(t) {
-    if (t.alive && !(await ask({ title: 'Close ' + (t.root ? 'root' : '') + ' terminal ' + t.n + '?', danger: true, input: false, ok: 'Close',
+    if (t.alive && !(await ask({ title: 'Close ' + (t.root ? 'root ' : '') + 'terminal ' + t.n + '?', danger: true, input: false, ok: 'Close',
       text: W('Anything still running in it is stopped') + ', except programs in tmux or screen, or started with nohup.' }))) return;
     var d = await api('term/close', { id: t.id });
     if (d.status !== 200 && d.status !== 404) { if (d.status !== 401) errorFlash(d); return; }
@@ -3091,7 +3220,7 @@
   function procTick() {
     if (document.hidden || !S.csrf || S.pr.paused || S.view !== 'procs' || menuFrom) return;
     if (S.pr.view === 'svcs') { svcTick(); return; }
-    api('procs').then(function (d) { if (d.status === 200) { S.pr.data = d; paintProcs(); } else if (d.status !== 401) errorFlash(d); });
+    api('procs').then(function (d) { if (d.status === 200) { S.pr.data = d; paintProcs(); } else if (d.status !== 401) errorFlash(d); }, function () { /* the next tick asks again */ });
   }
   var svcN = 0;
   function svcTick(force) {                                   // services change rarely: every other tick (6 s)
@@ -3099,7 +3228,7 @@
     api('services').then(function (d) {
       if (d.status === 200) { S.pr.svc = d; paintSvcs(); }
       else if (d.status !== 401) { $('procSum').textContent = d.error || 'Services are not available.'; $('svcRows').textContent = ''; }
-    });
+    }, function () { /* the next tick asks again */ });
   }
   var pvQ = { procs: '', svcs: '' };                           // Processes and Services are two tabs on one page; each keeps its own filter text
   function setPv(v) {
@@ -3195,7 +3324,7 @@
     return items;
   }
   async function svcStatus(unit, name) {
-    var d = await api('services/status?u=' + encodeURIComponent(unit));
+    var d = await get('services/status?u=' + encodeURIComponent(unit));
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     ask({ title: name, input: false, ok: 'Close', wide: true, info: true, pre: d.text, preLog: true,
       text: adminLeft() ? '' : 'Unlock admin to see every log line (without it, some lines may be hidden).' });
@@ -3846,7 +3975,14 @@
   }
   // The changelog is wrapped at 120 characters, with a bullet's next lines indented: join those back into one line,
   // so the box wraps them to its own width (on a phone too) instead of breaking each line twice.
-  function verUnwrap(t) { return String(t || '').replace(/\n[ \t]{2,}(?=\S)/g, ' '); }
+  function verUnwrap(t) { return String(t || '').replace(/\n[ \t]{2,}(?![-*] )(?=\S)/g, ' '); }
+  // the changelog's **bold** and `code`, everything else as plain text
+  function mdPaint(node, text) {
+    node.textContent = '';
+    text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).forEach(function (t, i) {
+      if (t) node.appendChild(i % 2 ? el(t[0] === '*' ? 'b' : 'code', { text: t[0] === '*' ? t.slice(2, -2) : t.slice(1, -1) }) : document.createTextNode(t));
+    });
+  }
   // ver: only that version (the Changelog button on an update in Activity or in Notifications)
   async function verChanges(what, name, b, ver) {
     if (b) b.disabled = true;
@@ -3855,7 +3991,7 @@
     if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
     if (ver) {
       var it = d.items[0];
-      ask({ title: 'What changed in ' + name + ' ' + ver, input: false, info: true, ok: 'Close', wide: true,
+      ask({ title: 'What changed in ' + name + ' ' + ver, input: false, info: true, ok: 'Close', wide: true, preMd: true,
         pre: it ? it.version + (it.title ? ' (' + it.title + ')' : '') + '\n' + verUnwrap(it.text) : '',
         text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
           : it ? 'From ' + name + '\u2019s changelog on GitHub:'
@@ -3864,7 +4000,7 @@
     }
     var txt = d.items.map(function (x) { return x.version + (x.title ? ' (' + x.title + ')' : '') + '\n' + verUnwrap(x.text); }).join('\n\n');
     var vd = VER.data || {}, upd = what === 'self' ? !!(vd.self && vd.self.newer) : !!(vd[what] && vd[what].remote);   // a newer one is out
-    ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, pre: txt,
+    ask({ title: 'What\u2019s new in ' + name, input: false, info: true, ok: 'Close', wide: true, preMd: true, pre: txt,
       text: d.error ? d.error + ' The changes are also listed at github.com/' + d.repo + '/commits/main.'
         : d.newer ? (d.newer === 1 ? 'One version is' : d.newer + ' versions are') + ' newer than yours' + (d.installed ? ' (' + d.installed + ')' : '') + ':'
         : upd ? 'A newer version is out, but its changelog doesn\u2019t list it yet. The latest changes it has:'
@@ -4071,53 +4207,54 @@
   // the old helper can still say), then the new version answers (done). A setup that stops ends it with its error.
   async function verSelfWait(j, why) {
     var ver = j.version, was = j;
-    S.selfUpd = true;
+    S.selfUpd = true; S.updTo = ver; S.updJob = j;
     VER.polling = true; VER.sig = '';
     function step(ph, more) { j = Object.assign({}, was, { state: 'running', step: 'restart', item: 'self', pct: null, done: null, total: null, phase: ph }, more || {}); actOne('ver', j); }
     step(why === 'gone' ? 'Pi-Manager is restarting. This page reconnects by itself\u2026' : 'Setup finished. Pi-Manager restarts now\u2026');
     flash('ok', 'Installing Pi-Manager ' + ver + '. The site is restarting\u2026');
-    var t0 = Date.now(), seen = false, err = null;
-    while (Date.now() - t0 < 600000) {
+    var err = null, waited = 0, last = Date.now();
+    while (waited < 600000) {                        // time the page was awake: a phone that slept through it still looks again
       await sleep(3000);
+      if (updOver()) return;                         // seen elsewhere on the page meanwhile
       var d = await api('state', undefined, { quiet: true, timeout: 5000 }).catch(function () { return null; });
-      if (d && d.status === 200 && d.version === ver) { seen = true; break; }
+      waited += Math.min(Date.now() - last, 10000); last = Date.now();
+      if (updOver()) return;
+      if (d && d.status === 200 && d.version === ver) { S.updJob = j; updDone(); return; }
       if (!d || d.status !== 200) { step('Pi-Manager is restarting. This page reconnects by itself\u2026'); continue; }
       var jb = await api('versions/job', undefined, { quiet: true, timeout: 5000 }).catch(function () { return null; });
       var cur = jb && jb.status === 200 && jb.job && jb.job.id === was.id ? jb.job : null;
       if (cur && cur.state === 'error') { err = cur.error; break; }
       if (cur && cur.state === 'running') { was = cur; actOne('ver', cur); continue; }   // the old helper still follows setup
       step('Pi-Manager answers again (still ' + (d.version || S.pageVer) + '). Waiting for ' + ver + '\u2026');
-      if (Date.now() - t0 > 20000) {               // back up but still the old one: did setup fail?
+      if (waited > 20000) {               // back up but still the old one: did setup fail?
         var c = await api('versions/check', undefined, { quiet: true }).catch(function () { return null; });
-        var last = c && c.status === 200 && c.self && c.self.last;
-        if (last && last.version === ver && last.state === 'error') { err = 'Pi-Manager ' + ver + '\u2019s setup stopped with code ' + last.rc + '.'; break; }
+        var res = c && c.status === 200 && c.self && c.self.last;
+        if (res && res.version === ver && res.state === 'error') { err = 'Pi-Manager ' + ver + '\u2019s setup stopped with code ' + res.rc + '.'; break; }
       }
     }
-    VER.polling = false; VER.sig = '';
-    actOne('ver', Object.assign({}, j, { state: seen ? 'done' : 'error', ended: Date.now() / 1000, pct: null,
-      error: seen ? null : (err || 'Pi-Manager ' + ver + ' didn\u2019t come up.') + ' Details: sudo cat /var/cache/pi-manager-update/update.log' }));
-    if (seen) {                                      // first say so here; OK goes to the new version's sign-in page (it signed everyone out)
-      stopPoll();
-      ask({ title: 'Pi-Manager ' + ver + ' is installed', input: false, info: true, ok: 'OK',
-        text: 'The update finished and your settings were kept.\n' + W('Press OK to sign out. Then sign in again on the new version.') }).then(function () {
-        api('logout', {}, { quiet: true, timeout: 3000 }).catch(function () {}).then(function () { newVersion(ver); });
-      });
-      return;
-    }
-    S.selfUpd = false;
-    flash('error', (err || 'Pi-Manager ' + ver + ' didn\u2019t come up.') + ' If setup stopped, the version you had keeps running with its settings. Details are in the Versions card, or on the Pi: sudo cat /var/cache/pi-manager-update/update.log');
+    if (updOver()) return;
+    updFail(ver, j, err);
     await verQuiet();
   }
   function verRefresh() { verStart('versions/refresh', {}, 'Refreshing the package lists'); }
   async function verPoll(j) {                        // its progress, result and apt's output show in Notifications
     VER.polling = true; clearTimeout(VER.back);
     var selfish = j.kind === 'self' || (j.items || []).indexOf('self') >= 0;   // Pi-Manager itself (alone, or last in Update all)
+    if (selfish) { S.updTo = j.version; updMark(j.version); }
     if (j.kind === 'self') S.selfUpd = true;       // from now on the new version's sign-out mustn't show the sign-in page first (Update all: once it gets to Pi-Manager)
     var misses = 0;
     actOne('ver', j);
     for (;;) {
       await sleep(1500);
-      var d = await api('versions/job').catch(function () { return null; });
+      if (selfish && updOver()) return;               // the new version was seen elsewhere on the page, and says so
+      S.updJob = j;
+      var d = await api('versions/job', undefined, { quiet: selfish, timeout: 20000 }).catch(function () { return null; });
+      if (selfish && updOver()) return;
+      if (selfish && d && (d.status === 401 || (d.status === 200 && (!d.job || d.job.id !== j.id)))) {     // is that the new version?
+        var seen = await updSeen();
+        if (seen) return;
+        if (seen === null && ++misses <= 80) continue;
+      }
       if ((j.kind === 'self' || (selfish && j.item === 'self')) && (!d || d.status >= 500 || d.status === 0 || (d.status === 200 && (!d.job || d.job.id !== j.id)))) {
         VER.polling = false; verSelfWait(j, 'gone'); return;   // setup took over and restarted it
       }
@@ -4137,7 +4274,7 @@
       break;
     }
     VER.polling = false;
-    if (selfish) S.selfUpd = false;
+    if (selfish) { S.selfUpd = false; S.updTo = null; updMark(''); }
     if (VER.view === 'list') await verCheck();   // shows the new state, then goes back to the short view 15 s later
     else if (VER.view === 'info') { await verFetch(); verPaint(); VER.sig = ''; }
     else {
@@ -4293,7 +4430,7 @@
     var br = setBtn('Browse', function (e) {
       e.preventDefault();
       PICK = { title: 'Choose the folder to share', re: null, folder: true, cb: function (rel) { f.value = show(rel); $('dopErr').textContent = ''; } };
-      var at = sdRel(f.value); api('list' + q(at)).then(function (r) { pickOpen(r.status === 200 ? at : S.home); });
+      var at = sdRel(f.value); get('list' + q(at)).then(function (r) { pickOpen(r.status === 200 ? at : S.home); });
     });
     var w = setCheck('May upload, create and delete files', u ? u.guest.write : true, 'Without it they can only look and download.'), name = req ? req.name : u ? u.name : '', rel = '', miss = false;
     var fields = [setField('Folder', el('div', { cls: 'share-pick' }, [f, br]), 'They get this folder and everything inside it, and nothing else. It is made if it isn\u2019t there.'), w];
@@ -4995,6 +5132,8 @@
       (why || 'The Pi didn\u2019t answer.') + (!old ? '' : same ? ' The list may be out of date.' : ' You still see ' + show(S.path) + '.'));
     box.appendChild(setBtn('Try again', refreshFiles)); $('listErr').textContent = ''; $('listErr').appendChild(box);
   }
+  // After a change to files: show it, unless you went to another page meanwhile (Files loads the folder again when you come back)
+  function relist() { return S.view === 'files' ? list(S.path) : Promise.resolve(); }
   function refreshFiles() { return list(LS.want === null ? S.path || '' : LS.want); }
   $('fRefresh').addEventListener('click', refreshFiles);
   // back from a dropped connection: try by itself what didn't load
@@ -5043,7 +5182,7 @@
           if (e.type === 'file') {
             mi.push(e.lock ? { label: 'Download', icon: 'download', hint: 'needs admin mode', fn: function () { dlLocked(dl, e.name); } }
               : { label: 'Download', icon: 'download', href: dl, hint: fmt(e.size) });
-            if (!isZip(e.name)) mi.push({ label: 'Edit', icon: 'edit', href: '#edit/' + encodeURIComponent(p).replace(/%2F/g, '/') });
+            if (!isZip(e.name)) mi.push({ label: 'Edit', icon: 'edit', href: '#edit/' + pathHash(p) });
           }
         }
         // grouped: open / archive / manage / delete
@@ -5091,7 +5230,7 @@
         (d.hidden ? ' · ' + d.hidden + ' hidden' : '') + ' · ' + fmt(d.free) + ' free on this disk';
     }, function () { if (n === LS.n) { fSpin(false); listFail(path); } });
   }
-  function after(d, okMsg) { if (d.status === 200) flash('ok', okMsg); else if (d.status !== 401) errorFlash(d); return list(S.path); }
+  function after(d, okMsg) { if (d.status === 200) flash('ok', okMsg); else if (d.status !== 401) errorFlash(d); return relist(); }
 
   async function renameItem(p, name) {
     var v = await ask({ title: 'Rename or move', label: 'New name, a path from this folder (e.g. old/' + name + '), or a full path starting with /',
@@ -5131,7 +5270,7 @@
     }
     chip('Home', S.home || ''); if (S.whole) chip('/', '');
     if (!S.whole) return;
-    var d = await api('sysinfo');
+    var d = await get('sysinfo');
     if (d.status !== 200) return;
     (d.disks || []).forEach(function (k) {
       if (!/^\/(media|mnt|srv|run\/media)\//.test(k.mount)) return;
@@ -5143,8 +5282,8 @@
     Array.prototype.forEach.call($('mvPlaces').children, function (b) { b.classList.toggle('on', b.getAttribute('data-p') === MV.path); });
   }
   async function mvGo(path) {
-    var d = await api('list' + q(path) + hq());
-    if (d.status === 401) return;
+    var n0 = MV.n = (MV.n || 0) + 1, d = await get('list' + q(path) + hq());
+    if (d.status === 401 || n0 !== MV.n) return;          // (another folder was tapped meanwhile)
     if (d.status !== 200) { $('mvErr').textContent = d.error || 'Can\u2019t open that folder.'; return; }
     MV.path = d.path; $('mvErr').textContent = '';
     $('mvPath').textContent = show(d.path);
@@ -5192,7 +5331,7 @@
     if (d.failed.length) flash('error', (n ? 'Moved ' + n + '. ' : '') + (MV.copy ? 'Not copied: ' : 'Not moved: ') + d.failed.slice(0, 3).map(function (f) { return f.name + ' (' + f.error + ')'; }).join('; ') + (d.failed.length > 3 ? ' \u2026' : ''));
     else if (n) flash('ok', 'Moved ' + (n === 1 ? '\u201c' + d.moved[0] + '\u201d' : n + ' items') + ' to ' + show(dest) + (d.replaced.length ? ', replacing ' + d.replaced.length + ' file' + (d.replaced.length === 1 ? '' : 's') : '') + '.');
     if (d.job) trackZip(d.job);
-    list(S.path);
+    relist();
   });
 
   // ---------------------------------------------------------------- file info
@@ -5203,7 +5342,7 @@
     $('infoTitle').textContent = p.split('/').pop(); $('infoPath').textContent = '/' + p;
     kv.appendChild(el('dt', { text: 'Loading…' })); $('info').hidden = false;
     setTimeout(function () { $('infoClose').focus(); }, 30);
-    var d = await api('info' + q(p));
+    var d = await get('info' + q(p));
     if ($('info').hidden || $('infoPath').textContent !== '/' + p) return;
     kv.textContent = '';
     if (d.status !== 200) { kv.appendChild(el('dt', { text: d.error || 'Couldn’t read this.' })); return; }
@@ -5296,7 +5435,7 @@
   }
   async function openPerm(p, e) {
     if (!accounts) {
-      var a = await api('accounts');
+      var a = await get('accounts');
       if (a.status !== 200) { if (a.status !== 401) errorFlash(a); return; }
       accounts = a;
     }
@@ -5388,7 +5527,7 @@
     $('permSave').textContent = 'Save';
     closePerm();
     flash('ok', 'Saved "' + st.e.name + '": ' + og + ':' + gg + ', ' + perm(m, st.e.type) + ' (' + oct(m) + ')' + (rec ? ', and everything inside.' : '.'));
-    list(S.path);
+    relist();
   });
   // A folder with a drive mounted in it isn't deleted (the Pi refuses it). Unmount is offered only where the Storage page would
   // unmount it too, and only when nothing outside this folder goes with it. -> the partitions, or null: the plain message then.
@@ -5421,10 +5560,10 @@
     var lk = ONCE.on ? await onceLock() : null;    // that password was for unmounting only: the delete below has the rights you had before
     if (lk && lk.status !== 200) { flash('error', names + (many ? ' are' : ' is') + ' unmounted, but admin mode couldn\u2019t be locked again (' + (lk.error || 'no answer') + '). The folder wasn\u2019t deleted.'); return true; }
     // what the drive was covering up shows again now, and would go with the folder
-    function look(q) { return api('list?p=' + encodeURIComponent(q) + '&hidden=1', undefined, { quiet: true }).catch(function () { return {}; }); }
+    function look(p) { return api('list' + q(p) + '&hidden=1', undefined, { quiet: true }).catch(function () { return {}; }); }
     var left = [], gone = await look(p);
     if (gone.status === 401) return true;
-    if (gone.status === 404) { flash('ok', names + (many ? ' are' : ' is') + ' unmounted. ' + show(p) + ' was only the place it was mounted at, and is gone too.'); list(S.path); return true; }
+    if (gone.status === 404) { flash('ok', names + (many ? ' are' : ' is') + ' unmounted. ' + show(p) + ' was only the place it was mounted at, and is gone too.'); relist(); return true; }
     for (var j = 0; j < d.mounted.length; j++) {
       var l = await look(d.mounted[j].p);
       if (l.status === 200 && l.entries.length) left.push(show(d.mounted[j].p) + ' still has ' + l.entries.length + (l.entries.length === 1 ? ' item in it that the drive was covering up. It isn\u2019t on the drive, and' : ' items in it that the drive was covering up. They aren\u2019t on the drive, and') + ' would be deleted with the folder.');
@@ -5438,7 +5577,7 @@
     if (isDir) {
       var c = await ask({ title: 'Delete folder', danger: true, ok: 'Delete', label: 'Type DELETE to also remove everything inside it',
         text: (note ? note + '\n' : '') + show(p) + '\nLeave the box empty to delete it only if it is empty. ' + W('This cannot be undone.') });
-      if (c === null) { if (note) list(S.path); return; } rec = c.trim() === 'DELETE';
+      if (c === null) { if (note) relist(); return; } rec = c.trim() === 'DELETE';
     } else {
       var ok = await ask({ title: 'Delete file', text: show(p) + '\n' + W('This cannot be undone.'), input: false, danger: true, ok: 'Delete' });
       if (!ok) return;
@@ -5632,13 +5771,13 @@
     $('selZip').disabled = $('selDel').disabled = $('selMove').disabled = $('selCopy').disabled = !n;
     $('selDl').disabled = !picked().some(function (e) { return e.type === 'file' || e.type === 'dir'; });
   }
-  function setSelecting(on) { S.selecting = on; S.sel.clear(); list(S.path); }
+  function setSelecting(on) { S.selecting = on; S.sel.clear(); relist(); }
   $('selBtn').addEventListener('click', function () { setSelecting(!S.selecting); });
   $('selDone').addEventListener('click', function () { setSelecting(false); });
   $('selAll').addEventListener('change', function () {
     S.sel.clear();
     if ($('selAll').checked) S.entries.forEach(function (e) { S.sel.add(e.name); });
-    list(S.path);
+    relist();
   });
   // ⋯ on a row that is one of several ticked items: Compress and Delete act on all of them
   function selMenu(e, mi) {
@@ -5714,7 +5853,7 @@
     S.sel.clear();
     if (bad.length) flash('error', 'Deleted ' + ok + ' of ' + items.length + '. Not deleted: ' + bad.slice(0, 3).join('; ') + (bad.length > 3 ? ' …' : ''));
     else flash('ok', 'Deleted ' + ok + ' item' + (ok === 1 ? '' : 's') + '.');
-    list(S.path);
+    relist();
     for (var m = 0; m < mnt.length; m++) await mountedOffer(mnt[m][0], mnt[m][1]);      // (the message above stays when it can't be offered)
   });
   function pathIn(p) { return S.whole ? '/' + p : p; }                      // a folder path as typed in a box
@@ -5794,7 +5933,7 @@
     cmpClose({ name: n, dest: $('cmpDest').value, format: f, level: radio('cmpLv'), password: pw, enc: radio('cmpEnc') });
   });
   async function compressDialog(o) {
-    if (!cmpCaps) { var c = await api('zip/formats'); if (c.status === 401) return null; cmpCaps = c.status === 200 ? c : { '7z': false }; }
+    if (!cmpCaps) { var c = await get('zip/formats'); if (c.status !== 200) { if (c.status !== 401) errorFlash(c); return null; } cmpCaps = c; }
     if (cmpDone) cmpClose(null);
     var last = { f: 'zip', l: 'normal' }; try { last = JSON.parse(localStorage.getItem('pfm-cmp') || 'null') || last; } catch (e) { /* defaults */ }
     if (!CMP_EXT[last.f] || (last.f === '7z' && !cmpCaps['7z'])) last.f = 'zip';
@@ -5823,7 +5962,7 @@
   }
   async function unzipItem(p, name) {
     if (!(await mayTake(p, [name], 'Extracting'))) return;
-    var info = await api('unzip/info' + q(join(p, name)));
+    var info = await get('unzip/info' + q(join(p, name)));
     if (info.status !== 200) { if (info.status !== 401) errorFlash(info); return; }
     var kind = info.type === 'zip' ? 'zip' : info.type === '7z' ? '7z file' : 'archive', pw = '';
     if (info.needPassword) {          // ask for it, check it on the Pi (sent in the request body, never in the address)
@@ -5866,7 +6005,7 @@
     var text = 'Makes a dated archive of ' + show(p) + ', with its permissions, dates and links kept. Free space is checked first, and anything that can\u2019t be included is listed at the end. '
       + 'Owners are kept in .tar.gz only. To get them back, unpack it in Terminal with sudo tar -xpzf; Extract here gives everything to the owner of the folder it goes into.';
     if (p) zipItems(parent(p), [base(p)], name, 'Back up "' + label + '"', text);
-    else api('list' + q('') + '&hidden=1').then(function (d) {
+    else get('list' + q('') + '&hidden=1').then(function (d) {
       if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
       zipItems('', d.entries.map(function (e) { return e.name; }), name, 'Back up the top folder', text + ' Hidden files are included.');
     });
@@ -6197,14 +6336,14 @@
               (nk ? ' Copied what could be of ' + z.kept.join(', ') + '; some things inside couldn\u2019t be copied.' : nm ? '' : 'Nothing was copied.'));
             skippedList(z);
             if (nm) note('ok', 'Copied to ' + where + '.');
-            if (S.view === 'files') list(S.path);
+            relist();
             return;
           }
           end(nk ? 'err' : 'done', (nm ? 'Moved ' + nm + ' item' + (nm === 1 ? '' : 's') + ' (' + fmt(z.size) + ' copied to the other drive, originals deleted).' : 'Nothing was moved.') +
             (nk ? ' Copied what could be of ' + z.kept.join(', ') + ', and kept ' + (nk === 1 ? 'its original' : 'their originals') + ', because something inside couldn\u2019t be copied.' : ''));
           skippedList(z);
           if (nm) note('ok', 'Moved to ' + where + '.');
-          if (S.view === 'files') list(S.path);
+          relist();
           return;
         }
         if (z.state === 'done' && un) {
@@ -6239,35 +6378,45 @@
     var n = await ask({ title: 'New file', label: 'File name', ok: 'Create and edit' });
     if (!n) return;
     api('mkfile', { p: S.path, name: n }).then(function (d) {
-      if (d.status === 200) location.hash = '#edit/' + encodeURIComponent(d.path).replace(/%2F/g, '/');
+      if (d.status === 200) location.hash = '#edit/' + pathHash(d.path);
       else after(d, '');
     });
   });
 
   // ---------------------------------------------------------------- editor
+  function edChanged() { return S.view === 'edit' && !!S.editing && $('edText').value !== S.editing.text; }
+  UNSAVED.push({ name: 'text', count: function () { return edChanged() ? 1 : 0; }, say: function () { return 'What you changed in "' + base(S.editing.path) + '" isn\u2019t saved yet.'; },
+    save: function () { return save(false); }, discard: function () { $('edText').value = S.editing.text; }, keeps: function (h) { return !!S.editing && dec(h.slice(1)) === 'edit/' + S.editing.path; } });
   function openEditor(p) {
-    api('read' + q(p)).then(function (d) {
-      if (d.status === 401) return;
+    if (edChanged() && S.editing.path === p) return;        // signed in again with the text still here: keep it
+    get('read' + q(p)).then(function (d) {
+      if (d.status === 401 || dec(location.hash.slice(1)) !== 'edit/' + p) return;        // (went elsewhere meanwhile)
       if (d.status !== 200) { errorFlash({ status: d.status, error: '"' + base(p) + '": ' + d.error }); go(parent(p)); return; }
       S.editing = d; S.path = parent(p); setView('edit');
       $('edTitle').textContent = show(p); $('edState').textContent = '';
       $('edWarn').textContent = '';
       if (!d.writable) $('edWarn').appendChild(el('div', { cls: 'flash error', text: 'You can read this file but not save it' + (d.protected ? ': ' + d.protected + ' is protected here, also in admin mode.' : S.adminAvailable && !adminLeft() ? ' (unlock admin mode to edit it as root).' : '.') }));
-      $('edText').value = d.content;
+      $('edText').value = d.content; d.text = $('edText').value;       // (as the box holds it: it only knows one kind of line end)
       $('edCancel').href = hashOf(parent(p));
       $('edText').focus();
     });
   }
   function save(close) {
-    var d = S.editing; if (!d) return;
+    var d = S.editing; if (!d) return false;
+    var text = $('edText').value;
     $('edState').textContent = 'Saving…';
-    api('save', { p: d.path, content: $('edText').value, hash: d.hash, eol: d.eol }).then(function (r) {
+    return api('save', { p: d.path, content: text, hash: d.hash, eol: d.eol }).then(function (r) {      // -> true when it's saved
       if (r.status === 200) {
-        d.hash = r.hash; $('edState').textContent = 'Saved.';
-        if (close) { S.pending = 'Saved "' + base(d.path) + '".'; go(parent(d.path)); }
-      } else if (r.status !== 401) { $('edState').textContent = ''; errorFlash(r); }
-    }, function () { $('edState').textContent = 'The Pi didn\u2019t answer, so this may not be saved. Press Save again.'; });
+        d.hash = r.hash; d.text = text; $('edState').textContent = 'Saved.';
+        if (close && S.view === 'edit' && S.editing === d && !edChanged()) { S.pending = 'Saved "' + base(d.path) + '".'; go(parent(d.path)); }
+        return true;
+      }
+      $('edState').textContent = r.status === 401 ? '' : r.status === 0 ? 'The Pi didn\u2019t answer, so this may not be saved. Press Save again.' : 'Not saved.';
+      if (r.status !== 401 && r.status !== 0) errorFlash(r);
+      return false;
+    });
   }
+  $('edText').addEventListener('input', function () { if ($('edState').textContent === 'Saved.') $('edState').textContent = ''; });
   $('edSave').addEventListener('click', function () { save(false); });
   $('edSaveClose').addEventListener('click', function () { save(true); });
   $('edText').addEventListener('keydown', function (e) {
@@ -6280,7 +6429,8 @@
   });
 
   // ---------------------------------------------------------------- uploads in pieces (resume + retry)
-  function fail(d) { var e = new Error(d.error || ('HTTP ' + d.status)); e.fatal = [401, 403, 404, 413, 507].indexOf(d.status) >= 0; e.login = !!d.login; return e; }
+  function fail(d) { var e = new Error(d.error || ('HTTP ' + d.status)); e.fatal = [401, 403, 404, 413, 507].indexOf(d.status) >= 0; e.login = !!d.login;
+    e.done = d.status > 0 && d.status < 500 && d.status !== 429; return e; }          // done: the Pi said no, so sending it again changes nothing
   function upRow(f, dir, after) {
     var o = actRow('upload', 'Upload', f.name, 'to ' + show(dir));
     o.cancel = false; o.id = null; o.bar.max = f.size || 1; o.stat.textContent = 'Waiting\u2026';
@@ -6373,7 +6523,7 @@
           if (o.id) api('upload/cancel', { id: o.id }).catch(function () {});
         } else {
           failed++;
-          say(o, 'Failed: ' + err.message + (err.fatal ? '' : ' Choose the same file again to continue where it stopped.'), 'err'); upEnd(o);
+          say(o, 'Failed: ' + err.message + (err.fatal || err.done ? '' : ' Choose the same file again to continue where it stopped.'), 'err'); upEnd(o);
           if (err.login) { rows.slice(i + 1).forEach(function (r) { say(r, 'Not sent: signed out.', 'err'); upEnd(r); }); break; }
         }
       }
@@ -6395,15 +6545,27 @@
   dz.addEventListener('dragleave', function () { if (--depth <= 0) { depth = 0; dz.classList.remove('drag'); } });
   dz.addEventListener('drop', function (e) {
     e.preventDefault(); depth = 0; dz.classList.remove('drag');
-    var fs = Array.prototype.slice.call(e.dataTransfer.files || []).filter(function (f) { return f.size > 0 || f.type; });
+    var its = Array.prototype.slice.call(e.dataTransfer.items || []).filter(function (i) { return i.kind === 'file'; });
+    var fs = Array.prototype.slice.call(e.dataTransfer.files || []);
+    if (its.length === fs.length) fs = fs.filter(function (f, i) { var x = its[i].webkitGetAsEntry && its[i].webkitGetAsEntry(); return !(x && x.isDirectory); });
+    var dirs = (e.dataTransfer.files || []).length - fs.length;
+    if (dirs) flash('error', (dirs === 1 ? 'A folder' : dirs + ' folders') + ' can\u2019t be uploaded by dropping ' + (dirs === 1 ? 'it' : 'them') + ' here. Compress ' + (dirs === 1 ? 'it' : 'them') + ' first, upload that, and use Extract.');
+    if (S.uploading && fs.length) { flash('error', 'An upload is still running. Drop these again when it\u2019s done.'); return; }
     uploadFiles(fs);
   });
   window.addEventListener('beforeunload', function (e) { if (S.uploading) { e.preventDefault(); e.returnValue = ''; } });
 
   // ---------------------------------------------------------------- start
   refreshState().then(function (d) {
-    if (!d) { showLogin('The Pi did not answer.'); return; }
-    var upd = null; try { upd = sessionStorage.getItem('pfm.updated'); sessionStorage.removeItem('pfm.updated'); } catch (e) { /* private mode */ }
+    var upd = null, mark = updMarked(); try { upd = sessionStorage.getItem('pfm.updated'); sessionStorage.removeItem('pfm.updated'); } catch (e) { /* private mode */ }
+    if (!d || !d.version) {
+      if (mark && Date.now() - mark.t < 900000) {      // opened while the update this browser started restarts it
+        showLogin('Pi-Manager is being updated to ' + mark.v + ' and restarts. This page tries again by itself\u2026', true);
+        setTimeout(function () { location.reload(); }, 5000);
+      } else showLogin('The Pi did not answer.');
+      return;
+    }
+    if (mark && mark.v === d.version) { if (!d.auth) upd = mark.v; updMark(''); }
     if (d.auth) enter(d);
     else if (upd && upd === d.version) showLogin('Pi-Manager ' + upd + ' is installed and your settings were kept. Sign in again to carry on.', true);
     else showLogin(d.passwordSet === false ? 'No password is set on the Pi yet. Run: sudo pi-manager-passwd' : '');
