@@ -1,4 +1,4 @@
-# Pi-Manager v2.29.1
+# Pi-Manager v2.29.2
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: it only answers addresses in the networks you allow, and only over HTTPS.
@@ -28,7 +28,7 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 * **Network**: what's listening, who's connected, what your router has opened with UPnP, and a firewall (ufw) you
   can set up and edit without typing commands. Every change shows the exact commands before it runs.
 * **Storage** and **Partition Manager**: mount, unmount and safely remove drives. Create partition tables, create,
-  format, resize and delete partitions. Changes wait in a list until you press **Apply**, like GParted.
+  format, resize and delete partitions. Changes wait in a list until you press **Apply changes**, like GParted.
 * **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images, or only add
   auto-expand to one. It does the steps you'd do in GParted, with the same tools (parted and resize2fs), so an
   image comes out at the same size: the smallest its system can have, plus the free space you choose, or none.
@@ -53,8 +53,7 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 
 ## Screenshots
 
-From a test setup with example names and addresses, in dark mode. There's a light mode too. The pictures come from several
-versions, so some details look different now.
+From a test setup with example names and addresses, in dark mode. There's a light mode too.
 
 | | |
 |---|---|
@@ -235,7 +234,7 @@ These can erase data for good. Back up first.
   kernel updates then go there. Pi-Manager checks every time it starts and mounts them from the card again (the
   Storage page has a button for it too); `"boot_guard": false` in `conf/config.json` turns that off. A drive the
   boot files are mounted from can't be changed or written until then. Unplug copies before restarting the Pi.
-* **Partition Manager**: a new partition table, delete and format erase data. Nothing happens until **Apply**, and
+* **Partition Manager**: a new partition table, delete and format erase data. Nothing happens until **Apply changes**, and
   you type the drive's name to confirm. Don't unplug the drive while it runs.
 * **SD Imager → Restore**, **ISOImager → Write** and **Ventoy → Install** erase the whole card or stick. Stopping
   a restore leaves the card half-written, and stopping a write leaves the stick half-written.

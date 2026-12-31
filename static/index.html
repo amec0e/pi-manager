@@ -369,18 +369,13 @@ Every change is checked by the SSH server itself before it counts. If the server
             </div>
           </div>
           <div class="card net-card net-tablecard">
-            <div class="net-card-head"><h3>Who can reach what's running</h3><span class="tip">Change as many as you like, then press Save. Nothing changes until you've seen the commands and said yes.</span></div>
+            <div class="net-card-head"><h3>Who can reach what's running</h3><span class="tip">Change as many as you like, then press Apply changes. Nothing changes until you've seen the commands and said yes.</span></div>
             <div class="tablewrap">
               <table class="ntable" id="netPortsTable">
                 <thead><tr><th>Port</th><th>Program</th><th>Who can reach it</th></tr></thead>
                 <tbody id="netPorts"></tbody>
               </table>
             </div>
-          </div>
-          <div class="net-savebar" id="netSaveBar">
-            <span class="muted" id="netSaveTxt">No changes</span>
-            <button type="button" class="btn small ghost" id="netDiscard" disabled>Discard changes</button>
-            <button type="button" class="btn small primary" id="netSave" disabled>Save</button>
           </div>
         </div>
       </div>
@@ -389,7 +384,7 @@ Every change is checked by the SSH server itself before it counts. If the server
         <p class="net-off-note" id="netRuleOff" hidden>The firewall is off, so these rules are kept but don't apply until you turn it on.</p>
         <div id="netRuleWrap" hidden>
           <div class="card net-card">
-            <div class="net-card-head"><h3>Rules</h3><span class="tip">The firewall reads the rules from the top and uses the first one that matches, so the order matters. Press and hold a rule, then drag it to a new place, and press Save when the order is right. New blocks go to the top.</span></div>
+            <div class="net-card-head"><h3>Rules</h3><span class="tip">The firewall reads the rules from the top and uses the first one that matches, so the order matters. Press and hold a rule, then drag it to a new place, and press Apply changes when the order is right. New blocks go to the top.</span></div>
             <ul class="net-rules" id="netRuleList"></ul>
             <form id="narForm" class="nar" autocomplete="off">
               <h4>Add a rule</h4>
@@ -406,11 +401,6 @@ Every change is checked by the SSH server itself before it counts. If the server
               <pre id="narPre" class="nar-pre"></pre>
               <button type="submit" class="btn small primary" id="narGo" disabled>Add to the list</button>
             </form>
-            <div class="net-savebar" id="netOrderBar" hidden>
-              <span class="muted" id="netOrderTxt">New order not saved yet</span>
-              <button type="button" class="btn small ghost" id="netOrderDiscard">Discard changes</button>
-              <button type="button" class="btn small primary" id="netOrderSave">Save</button>
-            </div>
           </div>
         </div>
       </div>
@@ -455,7 +445,7 @@ Every change is checked by the SSH server itself before it counts. If the server
     <!-- partition manager -->
     <section id="parts" hidden>
       <div class="sec-head">
-        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from are shown read-only. Deleting or formatting isn't a secure wipe: recovery software may still find old files, so don't rely on it before you give a drive away.</span></h2></div>
+        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply changes; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from are shown read-only. Deleting or formatting isn't a secure wipe: recovery software may still find old files, so don't rely on it before you give a drive away.</span></h2></div>
         <button type="button" class="btn small ghost" id="ptRefresh">Refresh</button>
       </div>
       <div class="card pm-card">
@@ -469,12 +459,6 @@ Every change is checked by the SSH server itself before it counts. If the server
         <table id="ptList" class="ptable2 pm-list" aria-label="Partitions and free space"></table>
         <div id="ptSel" class="pm-sel"></div>
         <div class="pm-disk-actions"><button type="button" class="btn small ghost danger-text" id="ptTable">New partition table…</button></div>
-        <div class="pm-queue" id="ptQueue" hidden>
-          <b>Pending changes</b>
-          <ol id="ptQueueList" class="pm-qlist"></ol>
-          <p class="muted" id="ptQueueTxt"></p>
-          <div class="pm-btns"><button type="button" class="btn small ghost" id="ptUndo">Undo last</button><button type="button" class="btn small ghost" id="ptClear">Clear all</button><button type="button" class="btn small primary" id="ptApply">Apply…</button></div>
-        </div>
       </div>
     </section>
 
@@ -919,6 +903,12 @@ Every change is checked by the SSH server itself before it counts. If the server
       <button type="submit" class="btn primary" id="cmpOk">Compress</button>
     </div>
   </form>
+</div>
+<!-- changes that wait to be applied: the same bar on every page that collects them -->
+<div id="applyBar" class="applybar" role="region" aria-label="Changes not applied yet" hidden>
+  <ol id="applyList" class="apply-list" hidden></ol>
+  <span class="apply-txt"><b id="applyTxt" aria-live="polite"></b><button type="button" class="linkbtn" id="applyShow" aria-expanded="false" aria-controls="applyList">Show</button></span>
+  <span class="apply-btns"><button type="button" class="btn small ghost" id="applyExtra" hidden></button><button type="button" class="btn small ghost" id="applyDiscard">Discard changes</button><button type="button" class="btn small primary" id="applyGo">Apply changes</button></span>
 </div>
 <div id="who" class="modal" hidden>
   <form id="whoForm" class="modal-card cmp-card who-card" role="dialog" aria-modal="true" aria-labelledby="whoTitle">

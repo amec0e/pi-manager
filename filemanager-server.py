@@ -66,7 +66,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.29.1"
+VERSION = "2.29.2"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -632,7 +632,9 @@ def act_describe(ep, d, resp, note=None):
         return (verb + " " + " ".join(b for b in bits if b)).strip()[:300]
     if ep == "settings/session" and isinstance(d.get("signup"), bool) and "idle" not in d:
         return "Asking for access on the sharing page: turned " + ("on" if d["signup"] else "off")
-    if ep == "settings/session" and "ssh_keep" in d and "idle" not in d:
+    if ep == "settings/session" and "ssh_keep" in d and "idle" in d:
+        return "Changed the automatic sign-out and how long the Pi keeps a new private SSH key"
+    if ep == "settings/session" and "ssh_keep" in d:
         return "Changed how long the Pi keeps a new private SSH key" + (": " + _minsec(d["ssh_keep"]) if type(d["ssh_keep"]) is int else "")
     if ep.startswith("settings/users/") or ep == "signup" or ep in ("ssh/key/add", "ssh/key/delete", "ssh/key/make", "ssh/key/get"):
         return ("%s %s" % (verb, str(d.get("name") or d.get("user") or "")[:40])).strip()
@@ -9444,7 +9446,7 @@ def net_rule_plan(spec, fw, client_ip=""):
         parts = [net_rule_plan(x, fw, client_ip) for x in specs]
         argvs = [a for f in parts for a in f["argv"]]
         text = " ".join("%d. %s: %s" % (i + 1, f["title"], f["text"].replace(off, "").strip()) for i, f in enumerate(parts))
-        return _net_rule_out("Save %d firewall changes" % len(parts), text + off, argvs, any(f["danger"] for f in parts))
+        return _net_rule_out("Apply %d firewall changes" % len(parts), text + off, argvs, any(f["danger"] for f in parts))
     if kind == "port":
         try:
             port = int(spec.get("port"))
@@ -9654,7 +9656,7 @@ def net_rule_plan(spec, fw, client_ip=""):
         if not argvs:
             raise Fail(400, "Nothing has changed.")
         n = len(gone) + len(moved) + len(adds)
-        return _net_rule_out("Save %d rule change%s" % (n, "" if n == 1 else "s"),
+        return _net_rule_out("Apply %d rule change%s" % (n, "" if n == 1 else "s"),
                              " ".join(said) + " Rules are checked from the top, and the first one that matches wins." + off, argvs, danger)
     if kind == "policy":
         d, pol = spec.get("dir"), spec.get("policy")

@@ -268,7 +268,7 @@
   function showLogin(msg, ok) {
     if (S.selfUpd) return;            // updating Pi-Manager: the new version signs everyone out, but "it's installed" comes first
     if (!$('login').hidden && /^Your session ended/.test(msg || '')) return;   // a late reply after signing out: keep the message
-    S.csrf = ''; stopPoll(); wakeSync(); $('app').hidden = true; $('login').hidden = false;
+    S.csrf = ''; stopPoll(); wakeSync(); $('app').hidden = true; $('login').hidden = false; barPaint();
     $('loginMsg').textContent = '';
     if (msg) $('loginMsg').appendChild(el('div', { cls: 'flash ' + (ok ? 'ok' : 'error'), text: msg }));
     $('httpHint').hidden = location.protocol === 'https:';
@@ -474,6 +474,7 @@
     $('settings').hidden = v !== 'settings'; $('tabSet').classList.toggle('active', v === 'settings');
     if (v === 'ssh') sshLoad();
     if (v === 'settings') setLoad();
+    barPaint();
   }
   // ---------------------------------------------------------------- Activity (menu, under Dashboard)
   // The log the Pi keeps of everything done on this page and in its terminals. Pages of 25, 50 or 100;
@@ -668,8 +669,12 @@
     if (h.indexOf('edit/') === 0) openEditor(h.slice(5));
     else list(h.replace(/^\/+/, '').replace(/\/+$/, ''));
   }
-  // Settings you change and then Save (the firewall's): leaving with changes not saved asks first, whether you go to
-  // another tab or sub tab, sign out, reload or close the page. Each place registers {name, count, save, discard, keeps(hash)}.
+  // Pages that collect changes (firewall, rules, SSH, partitions, Settings) all use one floating bar, #applyBar: it's there
+  // only while something is changed, and has Discard changes and Apply changes. Leaving with changes not applied asks
+  // first, whether you go to another tab or sub tab, sign out, reload or close the page. Each place registers
+  // {name, count, items, save, discard, keeps(hash)}: items() says what will change: [what, 'old -> new'] each. The bar shows on the
+  // pages keeps() is true for. here: {count, discard} when the bar is about less than everything (one drive); extra: one more
+  // button. A window with its own Save (permissions) has no items, so it never gets the bar; it only asks before you leave.
   var UNSAVED = [], lastHash = location.hash;
   function unsavedHere(toHash) {
     return UNSAVED.filter(function (u) { return u.count() > 0 && !(toHash !== undefined && u.keeps(toHash)); })[0];
@@ -677,12 +682,45 @@
   async function leaveOk(toHash) {               // true: go ahead (saved or discarded); false: stay
     var u = unsavedHere(toHash); if (!u) return true;
     var n = u.count(); navOpen(false);             // the phone menu would sit on top of the question
-    var a = await ask({ title: 'Save your changes?', input: false, ok: 'Save', alt: 'Don\u2019t save', cancel: 'Stay here',
-      text: 'You changed ' + n + ' ' + u.name + (n === 1 ? ' setting' : ' settings') + ' and haven\u2019t saved ' + (n === 1 ? 'it' : 'them') + ' yet.' });
+    var a = await ask({ title: u.items ? 'Apply your changes?' : 'Save your changes?', input: false, ok: u.items ? 'Apply changes' : 'Save',
+      alt: u.items ? 'Discard changes' : 'Don\u2019t save', cancel: 'Stay here',
+      text: n + ' ' + u.name + (n === 1 ? ' change isn\u2019t ' : ' changes aren\u2019t ') + (u.items ? 'applied' : 'saved') + ' yet.' });
     if (a === 'alt') { u.discard(); return leaveOk(toHash); }
     if (a === true) return (await u.save()) ? leaveOk(toHash) : false;
     return false;
   }
+  var BAR = { u: null, open: true, busy: false };
+  try { BAR.open = localStorage.getItem('pfm.applyList') !== '0'; } catch (e) { /* private mode */ }
+  function barPaint() {
+    var box = $('applyBar'), u = !S.csrf ? null : UNSAVED.filter(function (x) { return x.items && x.keeps(location.hash) && barCount(x) > 0; })[0] || null;
+    BAR.u = u;
+    box.hidden = !u; document.body.classList.toggle('has-applybar', !!u);
+    if (!u) return;
+    var n = barCount(u), x = $('applyExtra'), ol = $('applyList'), t = n + ' ' + u.name + (n === 1 ? ' change' : ' changes') + (u.where ? u.where() : '') + ' not applied yet';
+    if ($('applyTxt').textContent !== t) $('applyTxt').textContent = t;                // (read out only when it says something new)
+    x.hidden = !u.extra; x.textContent = u.extra ? u.extra.text : '';
+    [x, $('applyDiscard'), $('applyGo')].forEach(function (b) { b.disabled = BAR.busy; });
+    $('applyShow').textContent = BAR.open ? 'Hide list' : 'Show list'; $('applyShow').setAttribute('aria-expanded', String(BAR.open));
+    ol.hidden = !BAR.open; ol.textContent = '';
+    if (BAR.open) u.items().forEach(function (i) { ol.appendChild(changeLi(i)); });
+    barRoom();
+  }
+  // the page can scroll far enough to show what's behind the bar
+  function barRoom() { if (!$('applyBar').hidden) document.documentElement.style.setProperty('--applyh', $('applyBar').offsetHeight + 28 + 'px'); }
+  window.addEventListener('resize', barRoom);
+  function changeLi(x) { return el('li', {}, [el('b', { text: x[0] }), ': ', rich(el('span'), x[1])]); }
+  function barCount(u) { return u.here ? u.here.count() : u.count(); }
+  $('applyShow').addEventListener('click', function () {
+    BAR.open = !BAR.open; try { localStorage.setItem('pfm.applyList', BAR.open ? '1' : '0'); } catch (e) { /* private mode */ }
+    barPaint();
+  });
+  $('applyExtra').addEventListener('click', function () { if (BAR.u && BAR.u.extra && !BAR.busy) { BAR.u.extra.fn(); barPaint(); } });
+  $('applyDiscard').addEventListener('click', function () { var u = BAR.u; if (!u || BAR.busy) return; (u.here || u).discard(); barPaint(); });
+  $('applyGo').addEventListener('click', async function () {
+    var u = BAR.u; if (!u || BAR.busy) return;
+    BAR.busy = true; barPaint();
+    try { await (u.here && u.here.save || u.save)(); } finally { BAR.busy = false; barPaint(); }
+  });
   var leaving = false;
   window.addEventListener('hashchange', async function () {
     var to = location.hash;
@@ -829,15 +867,20 @@
     netRulesRender();
   }
   var NWHO = { default: 'Main setting', local: 'Only this Pi', private: 'Private networks', anyone: 'Anyone', ips: 'Only certain addresses\u2026' };
-  // Changes to who can reach a port and to the defaults wait here until you press Save (then one window shows
+  // Changes to who can reach a port and to the defaults wait here until you press Apply changes (then one window shows
   // every command). The 5-second refresh redraws from the Pi's state with these on top, so nothing is lost.
   NT.pend = {};
   function netPendCount() { return Object.keys(NT.pend).length; }
-  function netPendPaint() {
-    var n = netPendCount();
-    $('netSaveTxt').textContent = n ? n + (n === 1 ? ' change' : ' changes') + ' not saved yet' : 'No changes';
-    $('netSave').disabled = !n; $('netDiscard').disabled = !n;
-    $('netSaveBar').classList.toggle('dirty', !!n);
+  function netMain() { var fw = NT.data.fw; return fw.active ? (fw.lanOnly ? 'private networks' : 'your rules') : 'firewall off, anyone who can reach the Pi'; }
+  function netPendItems() {                // each change as "what: how it is -> how it will be"
+    var fw = NT.data.fw, word = { allow: 'Allow', deny: 'Block (deny)', reject: 'Refuse (reject)' };
+    return Object.keys(NT.pend).sort().map(function (k) {
+      var p = NT.pend[k];
+      if (p.kind === 'policy') return ['Defaults, ' + p.dir, (word[fw[p.dir]] || fw[p.dir] || 'unknown') + ' \u2192 ' + word[p.policy]];
+      var r = NT.data.listen.filter(function (x) { return x.port === p.port && x.proto === p.proto; })[0] || {};
+      return ['Port ' + p.port + '/' + p.proto + (p.name ? ' (' + p.name + ')' : ''), (r.fwMode === 'ips' ? 'Only ' + (r.fwIps || []).join(', ') : netWhoText(r.fwMode || 'default', [], netMain())) + ' \u2192 ' +
+        (p.who === 'ips' ? 'Only ' + p.ips.join(', ') : netWhoText(p.who, [], netMain()))];
+    });
   }
   // Who can reach one port: a button on the row opens a card (like Compress) with every choice explained and
   // the whole address list in a box you can read and edit, however long it is.
@@ -873,7 +916,7 @@
       var who = cur, priv = netPrivList();
       $('whoTitle').textContent = 'Who can reach ' + r.port + '/' + r.proto + '?';
       var o = r.owner || {};
-      $('whoWhat').textContent = (o.name ? o.name + (o.unit ? ' (' + o.unit + ')' : '') + ' listens on this port. ' : '') + 'Changes wait for Save at the bottom of the page.';
+      $('whoWhat').textContent = (o.name ? o.name + (o.unit ? ' (' + o.unit + ')' : '') + ' listens on this port. ' : '') + 'The change waits until you press Apply changes.';
       $('whoErr').textContent = '';
       $('whoIps').value = ips.join('\n');
       var box = $('whoOpts'); box.textContent = '';
@@ -917,10 +960,10 @@
   function netRulesRender(force) {
     var d = NT.data, fw = d.fw, on = !!(fw && fw.ufw);
     $('netRulesWrap').hidden = !on; $('netRuleWrap').hidden = !on; $('netRuleNoUfw').hidden = on || !fw;
-    if (!on) { NT.pend = {}; netPendPaint(); return; }
+    if (!on) { NT.pend = {}; barPaint(); return; }
     if (NT.drag) return;                                                            // never redraw under a rule being dragged
     if (!force && (menuFrom || !$('modal').hidden || !$('who').hidden)) return;     // don't redraw under a menu or a question
-    var main = fw.active ? (fw.lanOnly ? 'private networks' : 'your rules') : 'firewall off, anyone who can reach the Pi';
+    var main = netMain();
     $('netRulesOff').hidden = !!fw.active; $('netRuleOff').hidden = !!fw.active;
     // who can reach what's running
     var tb = $('netPorts'); tb.textContent = '';
@@ -956,20 +999,19 @@
       li.item = it; li.rule = it.rule || it.show; ul.appendChild(li);
     });
     ul.classList.toggle('can-drag', (NT.rl ? NT.rl.length : fw.added.length) > 1);
-    netOrderPaint();
     netSvcFill();
     if (!$('narPre').textContent) netAddPreview();
-    netPendPaint();
+    barPaint();
   }
-  // Rules: press and hold one (mouse or finger), then drag it up or down. That only rearranges the list here: Save shows
-  // the ufw commands that make it so (take each moved rule out, put it back in its place), Discard puts it back.
-  // Every change on the Rules tab (move, remove, add) only changes the list here until Save. NT.rl is that list:
+  // Rules: press and hold one (mouse or finger), then drag it up or down. That only rearranges the list here:
+  // Apply changes shows the ufw commands that make it so (take each moved rule out, put it back in its place), Discard
+  // changes puts it back. Every change on the Rules tab (move, remove, add) only changes the list here until then. NT.rl is that list:
   // {rule} for a rule the Pi has, {rule, gone} for one to remove, {add, show} for a new one. null when nothing changed.
   NT.rl = null;
   function netRlBase() { return NT.data.fw.added.slice(); }
   function netRlKeep() { return (NT.rl || []).filter(function (x) { return x.rule && !x.gone; }).map(function (x) { return x.rule; }); }
   function netRlStart() { if (!NT.rl) NT.rl = netRlBase().map(function (l) { return { rule: l }; }); return NT.rl; }
-  function netRlMoved() {                 // the rules Save takes out and puts back (worked out the same way as on the Pi)
+  function netRlMoved() {                 // the rules that are taken out and puts back (worked out the same way as on the Pi)
     if (!NT.rl) return [];
     var cur = netRlBase().filter(function (l) { return NT.rl.some(function (x) { return x.rule === l && !x.gone; }); }), out = [];
     netRlKeep().forEach(function (l, i) {
@@ -991,15 +1033,20 @@
   }
   function netRlRemove(it) {
     var rl = netRlStart();
+    if (it.rule) it = rl.filter(function (x) { return x.rule === it.rule; })[0];     // (with nothing changed yet, the row isn't from this list)
+    if (!it) return;
     if (!it.rule) rl.splice(rl.indexOf(it), 1); else it.gone = !it.gone;
     if (!netRlCount()) NT.rl = null;
     netRulesRender(true);
   }
-  function netOrderPaint() {
-    var n = netRlCount();
-    $('netOrderBar').hidden = !n; $('netOrderBar').classList.toggle('dirty', !!n);
-    $('netOrderTxt').textContent = n + (n === 1 ? ' change' : ' changes') + ' not saved yet';
-    return n;
+  function netRlItems() {
+    var out = [], moved = netRlMoved(), left = (NT.rl || []).filter(function (x) { return !x.gone; });
+    (NT.rl || []).forEach(function (x) { if (x.gone) out.push([x.rule.replace(/^ufw /, ''), 'place ' + (netRlBase().indexOf(x.rule) + 1) + ' \u2192 removed']); });
+    left.forEach(function (x, i) {
+      if (!x.rule) out.push([x.show, 'new \u2192 place ' + (i + 1)]);
+      else if (moved.indexOf(x.rule) >= 0) out.push([x.rule.replace(/^ufw /, ''), 'place ' + (netRlBase().indexOf(x.rule) + 1) + ' \u2192 place ' + (i + 1)]);
+    });
+    return out;
   }
   async function netOrderSave() {
     if (!NT.rl) return true;
@@ -1008,7 +1055,7 @@
     if (ok) { NT.rl = null; netRulesRender(true); }
     return ok;
   }
-  async function netRlQueue(sp) {          // a rule made somewhere else (Connections): it joins the Rules list, and Save there applies it
+  async function netRlQueue(sp) {          // a rule made somewhere else (Connections): it joins the Rules list, and waits there for Apply changes
     var p = await api('net/rule/preview', { spec: sp });
     if (p.status !== 200) { if (p.status !== 401) errorFlash(p); return; }
     var rl = netRlStart(), it = { add: sp, show: p.title };
@@ -1016,10 +1063,6 @@
     location.hash = '#net/rules'; netRulesRender(true);
   }
   function netOrderDiscard() { NT.rl = null; if (NT.data) netRulesRender(true); }
-  $('netOrderSave').addEventListener('click', netOrderSave);
-  $('netOrderDiscard').addEventListener('click', netOrderDiscard);
-  UNSAVED.push({ name: 'rule', count: function () { return NT.data ? netRlCount() : 0; }, save: netOrderSave, discard: netOrderDiscard,
-    keeps: function (h) { return h.indexOf('#net') === 0; } });
   (function () {
     var ul = $('netRuleList'), hold = null, start = null, D = null;
     function rows() { return Array.prototype.filter.call(ul.children, function (x) { return x.rule; }); }
@@ -1049,7 +1092,7 @@
       else if (next && y > next.getBoundingClientRect().top + next.offsetHeight / 2) ul.insertBefore(li, next.nextSibling);
       var top = li.getBoundingClientRect().top - (parseFloat(li.style.transform.replace(/[^-\d.]/g, '')) || 0);
       li.style.transform = 'translateY(' + Math.round(y - D.dy - top) + 'px)';
-      if (y < 70) window.scrollBy(0, -12); else if (y > innerHeight - 90) window.scrollBy(0, 12);   // near an edge: scroll
+      if (y < 70) window.scrollBy(0, -12); else if (y > innerHeight - 90 - ($('applyBar').hidden ? 0 : $('applyBar').offsetHeight)) window.scrollBy(0, 12);   // near an edge: scroll
     }
     document.addEventListener('pointermove', function (e) {
       if (start && hold && !D && (Math.abs(e.clientX - start.x) > 8 || Math.abs(e.clientY - start.y) > 8)) cancelHold();   // that was a scroll
@@ -1067,7 +1110,7 @@
       if (cancel) { netRulesRender(true); return; }
       if (now.join('\n') === was.join('\n')) return;
       var map = rows().map(function (x) { return x.item; });
-      NT.rl = map; if (!netRlCount()) NT.rl = null; netRulesRender(true);       // only rearranged here; Save applies it
+      NT.rl = map; if (!netRlCount()) NT.rl = null; netRulesRender(true);       // only rearranged here until Apply changes
     }
     document.addEventListener('pointerup', function () { end(false); });
     document.addEventListener('pointercancel', function () { end(true); });
@@ -1090,10 +1133,11 @@
     return ok;
   }
   function netDiscard() { NT.pend = {}; if (NT.data) netRulesRender(true); }
-  $('netSave').addEventListener('click', netSave);
-  $('netDiscard').addEventListener('click', netDiscard);
-  UNSAVED.push({ name: 'firewall', count: netPendCount, save: netSave, discard: netDiscard,
+  UNSAVED.push({ name: 'firewall', count: netPendCount, items: netPendItems, save: netSave, discard: netDiscard,
     keeps: function (h) { return h === '#net' || h === '#net/firewall'; } });
+  // (after the firewall's, so on the Firewall tab its own changes come first; these keep on every Network tab)
+  UNSAVED.push({ name: 'rule', count: function () { return NT.data ? netRlCount() : 0; }, items: netRlItems, save: netOrderSave, discard: netOrderDiscard,
+    keeps: function (h) { return h.indexOf('#net') === 0; } });
   // Service: what's running on the Pi (from Open Ports) and a few common ones; picking one fills port, protocol and note
   var NSVC_COMMON = [['SSH', 22, 'tcp'], ['DNS', 53, 'any'], ['HTTP (web)', 80, 'tcp'], ['NTP (time)', 123, 'udp'], ['HTTPS (web)', 443, 'tcp'],
     ['Samba (Windows shares)', 445, 'tcp'], ['MQTT', 1883, 'tcp'], ['VNC', 5900, 'tcp'], ['WireGuard', 51820, 'udp']];
@@ -1153,7 +1197,7 @@
   ['narPort', 'narAddr', 'narNote'].forEach(function (id) { $(id).addEventListener('input', netAddPreview); });
   $('narForm').addEventListener('submit', async function (e) {
     e.preventDefault();
-    // goes into the list (blocks at the top, the rest at the bottom); nothing runs until Save
+    // goes into the list (blocks at the top, the rest at the bottom); nothing runs until Apply changes
     var sp = netAddSpec(), p = await api('net/rule/preview', { spec: sp }, { quiet: true });
     if (p.status !== 200) { $('narPre').textContent = p.error || 'That rule can\u2019t be made.'; $('narPre').classList.add('bad'); return; }
     var rl = netRlStart(), it = { add: sp, show: p.title };
@@ -1754,7 +1798,7 @@
     });
     var k = diskByName(want);
     if (!k) k = diskByName(first);
-    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptQueue').hidden = true; $('ptSys').hidden = true; return; }
+    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptSys').hidden = true; return; }
     sel.value = k.name;
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
     var v = pmSim(k), locked = pmLocked(k);
@@ -1778,7 +1822,7 @@
     ptRoomPaint(v);
     ptListPaint(k, v);
     if (!quiet || !DV.sel.key) ptSelPaint(k, v);
-    ptQueuePaint(k);
+    barPaint();
   }
   // the free space on the Pi's own system partition (rootfs), big and on its own; and what the colours in the bar mean
   function ptRoomPaint(v) {
@@ -1857,22 +1901,20 @@
     }
     box.appendChild(btns);
   }
-  function ptQueuePaint(k) {
-    var ops = pmOps(k), box = $('ptQueue');
-    box.hidden = !ops.length; if (!ops.length) return;
-    $('ptQueueTxt').textContent = ops.length + (ops.length === 1 ? ' change' : ' changes') + ' waiting. Nothing is done to the drive until you press Apply.';
-    var ol = $('ptQueueList'); ol.textContent = '';
-    ops.forEach(function (o) { ol.appendChild(rich(el('li'), o.desc)); });
+  // The bar is about one drive at a time: the one that's chosen, or if that has no changes, one that has
+  function pmHere() { var k = diskByName($('ptDisk').value); return pmOps(k).length ? k : diskByName(Object.keys(DV.qs)[0]); }
+  function pmUndo(all) {
+    var k = pmHere(), q = k && DV.qs[k.name]; if (!q) return;
+    if (!all) q.pop();
+    if (all || !q.length) delete DV.qs[k.name];
+    DV.sel = { disk: k.name }; ptRender();
   }
-  $('ptUndo').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (!k || !DV.qs[k.name]) return; DV.qs[k.name].pop(); if (!DV.qs[k.name].length) delete DV.qs[k.name]; DV.sel = { disk: k.name }; ptRender(); });
-  $('ptClear').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (!k) return; delete DV.qs[k.name]; DV.sel = { disk: k.name }; ptRender(); });
-  $('ptApply').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (k) pmApply(k); });
   async function pmApply(k) {
     var ops = pmOps(k); if (!ops.length) return true;
     if (!k.protect && !(await needAdmin('Applying the changes'))) return false;
     k = diskByName(k.name) || k;
     var erase = ops.some(function (o) { return /^(table|delete|format)$/.test(o.op); });
-    var ol = el('ol', { cls: 'pm-qlist' }); ops.forEach(function (o) { ol.appendChild(rich(el('li'), o.desc)); });
+    var ol = el('ol', { cls: 'pm-qlist' }); ops.forEach(function (o) { ol.appendChild(changeLi(o.desc)); });
     var m = mounted(k).filter(function (x) { return !k.parts.some(function (p) { return p.inUse && p.mounts.indexOf(x) >= 0; }); });
     if (!(await dop({ title: 'Apply ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.model + ' (' + k.name + ')?', fields: [ol], confirm: k.name, danger: true, ok: 'Apply changes',
       warn: (erase ? 'Are you sure? ' + W('Deleting or formatting a partition, or a new partition table, erases its files for good: there is no undo once it runs.') + ' ' : 'Are you sure? ') +
@@ -1889,7 +1931,9 @@
       (d.status >= 400 && d.status < 500 ? '' : ' The change that failed may be partly done, so look at the drive before you try again.') });
     return false;
   }
-  UNSAVED.push({ name: 'partition', count: pmCount, save: function () { var k = diskByName(Object.keys(DV.qs)[0]); return k ? pmApply(k) : true; },
+  UNSAVED.push({ name: 'partition', count: pmCount, items: function () { return pmOps(pmHere()).map(function (o) { return o.desc; }); }, where: function () { return ' to ' + pmHere().name; },
+    here: { count: function () { return DV.data ? pmOps(pmHere()).length : 0; }, save: function () { return pmApply(pmHere()); }, discard: function () { pmUndo(true); } },
+    extra: { text: 'Undo last', fn: function () { pmUndo(false); } }, save: function () { var k = diskByName(Object.keys(DV.qs)[0]); return k ? pmApply(k) : true; },
     discard: function () { DV.qs = {}; if (DV.data && DV.view === 'parts') ptRender(); }, keeps: function (h) { return h === '#parts'; } });
   function mounted(k) { return k.parts.filter(function (p) { return p.mounts.length; }).map(function (p) { return p.mounts[0]; }); }
   function warnText(k, what) {
@@ -1903,7 +1947,7 @@
     if (!(await dop({ title: 'New partition table on ' + k.model + ' (' + k.name + ')', fields: [t], ok: 'Add to the list',
       warn: W('When applied, this erases EVERYTHING on ' + k.name + ' (' + fmt(k.size) + '): all partitions and their files.') }))) return;
     DV.sel = { disk: k.name };
-    pmQueue(k, { op: 'table', table: t.input.value, desc: 'New ' + (t.input.value === 'gpt' ? 'GPT' : 'MBR') + ' partition table ' + W('(erases everything on ' + k.name + ')') });
+    pmQueue(k, { op: 'table', table: t.input.value, desc: ['Partition table of ' + k.name, (v.pttype === 'gpt' ? 'GPT' : v.pttype === 'msdos' ? 'MBR' : v.pttype || 'none') + ' \u2192 ' + (t.input.value === 'gpt' ? 'GPT' : 'MBR') + ' ' + W('(erases everything on ' + k.name + ')')] });
   }
   $('ptTable').addEventListener('click', function () { var k = diskByName($('ptDisk').value); if (k && !pmLocked(k)) ptTable(k); });
   async function ptCreate(k, v, f) {
@@ -1918,14 +1962,14 @@
     var end = size.value() === max ? f.end : f.start + size.value() * MIB - 1, n = pmNextN(v);
     DV.sel = { disk: k.name, key: 'p' + n };
     pmQueue(k, { op: 'create', want: n, start: f.start, end: end, fs: fs.input.value, label: lab.input.value,
-      desc: 'New partition ' + pmPartPath(k, n) + ': ' + fmt(end - f.start + 1) + ', ' + (fs.input.value ? ((DV.data.fsNames || {})[fs.input.value] || fs.input.value) : 'unformatted') + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') });
+      desc: [pmPartPath(k, n), 'new \u2192 ' + fmt(end - f.start + 1) + ', ' + (fs.input.value ? fsName({ fstype: fs.input.value === 'fat32' ? 'vfat' : fs.input.value }) : 'unformatted') + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '')] });
   }
   async function ptFormat(k, v, p) {
     var fs = fSelect('File system', fsOptions(false), p.fstype === 'vfat' ? 'fat32' : (['ext4', 'exfat', 'ntfs'].indexOf(p.fstype) >= 0 ? p.fstype : 'ext4')), lab = fText('Name (label)', p.label || '', 32);
     if (!(await dop({ title: 'Format ' + partName(p) + ' (' + p.path + ')', fields: [fs, lab], ok: 'Add to the list',
       warn: W('When applied, this erases every file on ' + p.path + ' (' + fmt(p.size) + ', ' + fsName(p) + ').') }))) return;
     pmQueue(k, { op: 'format', partn: p.partn, fs: fs.input.value, label: lab.input.value,
-      desc: 'Format ' + p.path + ' as ' + ((DV.data.fsNames || {})[fs.input.value] || fs.input.value) + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') + ' ' + W('(erases its files)') });
+      desc: ['Format ' + p.path, fsName(p) + ' \u2192 ' + fsName({ fstype: fs.input.value === 'fat32' ? 'vfat' : fs.input.value }) + (lab.input.value ? ', \u201c' + lab.input.value + '\u201d' : '') + ' ' + W('(erases its files)')] });
   }
   async function ptDelete(k, v, p) {
     if (!(await dop({ title: 'Delete ' + partName(p) + ' (' + p.path + ')', ok: 'Add to the list',
@@ -1936,7 +1980,7 @@
       DV.sel = { disk: k.name }; ptRender(); return;
     }
     DV.sel = { disk: k.name };
-    pmQueue(k, { op: 'delete', partn: p.partn, desc: 'Delete ' + p.path + ' (' + fmt(p.size) + ', ' + fsName(p) + ')' });
+    pmQueue(k, { op: 'delete', partn: p.partn, desc: [p.path, fmt(p.size) + ', ' + fsName(p) + ' \u2192 ' + W('deleted')] });
   }
   async function ptResize(k, v, p) {
     if (['ext4', 'ext3', 'ext2', 'ntfs'].indexOf(p.fstype) < 0) { flash('error', 'Resizing works for ext4 and NTFS partitions' + (p.fstype ? ' (this one is ' + fsName(p) + ').' : '.')); return; }
@@ -1950,7 +1994,7 @@
     if (!(await dop({ title: 'Resize ' + partName(p) + ' (' + p.path + ')', fields: [size, note], ok: 'Add to the list',
       warn: 'When applied, resizing rewrites the partition table and the file system. Files are kept, but ' + W('back up anything important first.'),
       check: function () { var x = size.value(); return x === cur ? 'Choose a different size.' : x > max ? 'At most ' + max + ' MiB.' : x < 8 ? 'That\u2019s too small.' : ''; } }))) return;
-    pmQueue(k, { op: 'resize', partn: p.partn, size: size.value() * MIB, desc: 'Resize ' + p.path + ' from ' + fmt(p.size) + ' to ' + fmt(size.value() * MIB) });
+    pmQueue(k, { op: 'resize', partn: p.partn, size: size.value() * MIB, desc: ['Size of ' + p.path, fmt(p.size) + ' \u2192 ' + fmt(size.value() * MIB)] });
   }
   async function ptFlags(k, v, p) {
     if (!k.protect && !(await needAdmin('Reading the flags'))) return;      // (a system drive's flags can be read without it)
@@ -1966,7 +2010,7 @@
     var note = el('p', { cls: 'dop-note', text: 'Flags tell computers how to use a partition, for example "boot" to start from it. Files are not touched.' });
     if (!(await dop({ title: 'Flags for ' + partName(p) + ' (' + p.path + ')', fields: [note, grid], ok: 'Add to the list' }))) return;
     var changed = names.filter(function (n) { return boxes[n].checked !== (mine.indexOf(n) >= 0); });
-    changed.forEach(function (n) { (DV.qs[k.name] = DV.qs[k.name] || []).push({ op: 'flag', partn: p.partn, flag: n, on: boxes[n].checked, desc: (boxes[n].checked ? 'Turn on' : 'Turn off') + ' the ' + n + ' flag on ' + p.path }); });
+    changed.forEach(function (n) { (DV.qs[k.name] = DV.qs[k.name] || []).push({ op: 'flag', partn: p.partn, flag: n, on: boxes[n].checked, desc: [n + ' flag on ' + p.path, boxes[n].checked ? 'off \u2192 on' : 'on \u2192 off'] }); });
     if (DV.qs[k.name]) DV.qs[k.name].fp = k.fp;
     ptRender();
   }
@@ -4149,7 +4193,7 @@
     if (d.status === 401) return;
     $('setErr').textContent = '';
     if (d.status !== 200) { $('setErr').appendChild(el('div', { cls: 'flash error', text: d.error || 'Couldn\u2019t read the settings.' })); return; }
-    ST.data = d; setAccount(); setUsers(); setSession();
+    ST.data = d; setAccount(); setUsers(); setSession(); barPaint();
   }
   function whoName(n) { return n || 'Main account'; }
   function setAccount() {
@@ -4360,6 +4404,45 @@
     flash('ok', 'Deleted ' + u.name + '.'); setLoad();
   }
   function spanTxt(s) { return s >= 86400 && s % 86400 === 0 ? s / 86400 + (s === 86400 ? ' day' : ' days') : s >= 3600 && s % 3600 === 0 ? s / 3600 + (s === 3600 ? ' hour' : ' hours') : Math.round(s / 60) + ' minutes'; }
+  // Session and Display: what you change waits in ST.form for Apply changes (This device's own switch works right away)
+  ST.form = {};
+  ST.names = { idle: 'Sign out when nothing is done', hours: 'Sign out at the latest after', days: '\u201cKeep me signed in\u201d lasts', keep: 'New private SSH keys are kept for' };
+  function setWord(k, v) { return k === 'idle' ? (v ? 'After ' + spanTxt(v) : 'Never') : k === 'hours' ? spanTxt(v * 3600) : k === 'days' ? v + (v === 1 ? ' day' : ' days') : minSec(v); }
+  function setKeep() {                   // the time typed in: {t: seconds} or {err: what's wrong with it}
+    var m = ST.form.keep[0] || '0', s = ST.form.keep[1] || '0', t = +m * 60 + +s;
+    if (!/^\d+$/.test(m) || !/^\d+$/.test(s)) return { err: 'Use whole numbers.' };
+    if (+s > 59) return { err: 'Seconds go from 0 to 59.' };
+    return t < 60 || t > 86400 ? { err: 'It can be from 1 minute to 1440 minutes (24 hours).' } : { t: t };
+  }
+  function setChanged() {
+    var d = ST.data; if (!d || !d.me.admin) return [];
+    return ['idle', 'hours', 'days', 'keep'].filter(function (k) {
+      if (ST.form[k] === undefined) return false;
+      return k === 'keep' ? !!d.sshKeep && setKeep().t !== d.sshKeep : ST.form[k] !== d.session[k];
+    });
+  }
+  function setItems() {
+    return setChanged().map(function (k) {
+      if (k !== 'keep') return [ST.names[k], setWord(k, ST.data.session[k]) + ' \u2192 ' + setWord(k, ST.form[k])];
+      var n = setKeep(); return [ST.names.keep, setWord(k, ST.data.sshKeep) + ' \u2192 ' + (n.err ? W('not a time that works') : setWord(k, n.t))];
+    });
+  }
+  async function setApply() {
+    var c = setChanged(), body = {}; if (!c.length) return true;
+    var keep = c.indexOf('keep') >= 0 ? setKeep() : null;
+    if (keep && keep.err) { if (ST.keepErr) ST.keepErr.textContent = keep.err; flash('error', ST.names.keep + ': ' + keep.err); return false; }
+    if (c.some(function (k) { return k !== 'keep'; })) ['idle', 'hours', 'days'].forEach(function (k) { body[k] = c.indexOf(k) >= 0 ? ST.form[k] : ST.data.session[k]; });
+    if (keep) body.ssh_keep = keep.t;
+    if (!(await needAdmin('Changing these settings'))) return false;
+    var r = await api('settings/session', body);
+    if (r.status !== 200) { userErr(r); return false; }
+    if (body.days) S.days = body.days;
+    ST.form = {};
+    flash('ok', 'Settings changed.' + (body.days ? ' The sign-out times count for everyone from now on.' : '') + (keep ? ' The Pi keeps the private half of keys you make from now on for ' + minSec(keep.t) + '.' : ''));
+    await setLoad(); return true;
+  }
+  UNSAVED.push({ name: 'settings', count: function () { return setChanged().length; }, items: setItems, save: setApply,
+    discard: function () { ST.form = {}; if (ST.data) setSession(); }, keeps: function (h) { return h.indexOf('#settings') === 0; } });
   function setSession() {
     var d = ST.data, se = d.session, box = $('setSession'); box.textContent = '';
     if (d.me.admin) {
@@ -4368,41 +4451,25 @@
       if (hours.indexOf(se.hours) < 0) hours.push(se.hours);
       if (days.indexOf(se.days) < 0) days.push(se.days);
       var num = function (a, b) { return a - b; };
-      var pi = setPick(idles.sort(num).map(function (x) { return [x, 'After ' + spanTxt(x)]; }).concat([[0, 'Never']]), se.idle, 'Sign out when nothing is done');
-      var ph = setPick(hours.sort(num).map(function (x) { return [x, spanTxt(x * 3600)]; }), se.hours, 'Longest sign-in');
-      var pd = setPick(days.sort(num).map(function (x) { return [x, x + ' days']; }), se.days, 'Remembered devices');
-      var save = setBtn('Save', async function () {
-        if (!(await needAdmin('Changing the automatic sign-out'))) return;
-        save.disabled = true;
-        var r = await api('settings/session', { idle: +pi.sel.value, hours: +ph.sel.value, days: +pd.sel.value });
-        save.disabled = false;
-        if (r.status !== 200) { userErr(r); return; }
-        S.days = +pd.sel.value; flash('ok', 'Saved. It counts for everyone from now on.'); setLoad();
-      }, 'primary');
-      save.disabled = !d.helper;
+      var pick = function (k, opts, now, label) {
+        var w = setPick(opts, ST.form[k] !== undefined ? ST.form[k] : now, label); w.sel.disabled = !d.helper;
+        w.sel.addEventListener('change', function () { ST.form[k] = +w.sel.value; barPaint(); }); return w;
+      };
       box.appendChild(setCard('Automatic sign-out', [el('div', { cls: 'set-form' }, [
-        setField('Sign out when nothing is done', pi), setField('Sign out at the latest after', ph), setField('\u201cKeep me signed in\u201d lasts', pd), save])],
+        setField(ST.names.idle, pick('idle', idles.sort(num).concat([0]).map(function (x) { return [x, setWord('idle', x)]; }), se.idle, ST.names.idle)),
+        setField(ST.names.hours, pick('hours', hours.sort(num).map(function (x) { return [x, setWord('hours', x)]; }), se.hours, ST.names.hours)),
+        setField(ST.names.days, pick('days', days.sort(num).map(function (x) { return [x, setWord('days', x)]; }), se.days, ST.names.days))])],
         'The first two are for devices that signed in without \u201cKeep me signed in\u201d. Looking at a page that updates itself doesn\u2019t count as doing something; pressing, opening or typing something does.\nA device that was remembered isn\u2019t signed out for doing nothing: it stays signed in for the days chosen here.\nThis device ' + (d.remembered ? 'is remembered.' : 'isn\u2019t remembered.')));
     }
     if (d.me.admin && d.sshKeep) {
-      var nf = function (v, max) { var i = el('input', { type: 'number', min: 0, max: max, step: 1, value: v }); i.setAttribute('inputmode', 'numeric'); return i; };
-      var km = nf(Math.floor(d.sshKeep / 60), 1440), ks = nf(d.sshKeep % 60, 59), ke = el('div', { cls: 'set-err' });
-      var kb = setBtn('Save', async function () {
-        ke.textContent = '';
-        var bad = km.validity.badInput || ks.validity.badInput, m = km.value.trim() || '0', s = ks.value.trim() || '0', t = +m * 60 + +s;
-        if (bad || !/^\d+$/.test(m) || !/^\d+$/.test(s)) { ke.textContent = 'Use whole numbers.'; return; }
-        if (+s > 59) { ke.textContent = 'Seconds go from 0 to 59.'; return; }
-        if (t < 60 || t > 86400) { ke.textContent = 'It can be from 1 minute to 1440 minutes (24 hours).'; return; }
-        if (!(await needAdmin('Changing how long private SSH keys are kept'))) return;
-        kb.disabled = true;
-        var r = await api('settings/session', { ssh_keep: t });
-        kb.disabled = false;
-        if (r.status !== 200) { userErr(r); return; }
-        flash('ok', 'Saved. The Pi keeps the private half of keys you make from now on for ' + minSec(t) + '.'); setLoad();
-      }, 'primary');
-      kb.disabled = !d.helper;
+      var f = ST.form.keep || [String(Math.floor(d.sshKeep / 60)), String(d.sshKeep % 60)], ke = el('div', { cls: 'set-err', role: 'alert' });
+      var nf = function (v, max) {
+        var i = el('input', { type: 'number', min: 0, max: max, step: 1, value: v }); i.setAttribute('inputmode', 'numeric'); i.disabled = !d.helper;
+        i.addEventListener('input', function () { ST.form.keep = [km, ks].map(function (x) { return x.validity.badInput ? '?' : x.value.trim(); }); ke.textContent = ''; barPaint(); }); return i;
+      };
+      var km = nf(f[0], 1440), ks = nf(f[1], 59); ST.keepErr = ke;
       box.appendChild(setCard('New SSH keys', [el('p', { cls: 'muted', text: 'How long the Pi keeps the private half of a key it made, so you can download it. After that the Pi deletes it.' }),
-        el('div', { cls: 'set-form' }, [el('div', { cls: 'set-two' }, [setField('Minutes', km), setField('Seconds', ks)]), ke, kb])],
+        el('div', { cls: 'set-form' }, [el('div', { cls: 'set-two' }, [setField('Minutes', km), setField('Seconds', ks)]), ke])],
         'From 1 minute to 24 hours, 30 minutes unless you change it. A key that\u2019s waiting already keeps the time it was made with. The public half isn\u2019t deleted.'));
     }
     var aw = setCheck('Keep the screen on', WAKE.on, 'While Pi-Manager is open and you\u2019re signed in, this phone or tablet doesn\u2019t dim or lock by itself. Low power mode too.');
@@ -4525,13 +4592,13 @@
     var o = Array.isArray(SSH_TXT[k][1]) && SSH_TXT[k][1].filter(function (x) { return x[0] === v; })[0];
     return o ? o[1] : String(v);
   }
-  // Under the settings, before Save: every change, and the file as Pi-Manager will write it. The Pi works the text out
+  // Under the settings, before you apply them: every change, and the file as Pi-Manager will write it. The Pi works the text out
   // with the code that writes it, so it's the same
   var pendN = 0;
   function sshPend(box, c) {
     var n = ++pendN, d = SH.data; box.hidden = !c.length;
     if (!c.length) { box.textContent = ''; return; }
-    var ul = el('ul', {}, c.map(function (k) { return el('li', {}, [el('b', { text: d.names[k] }), ': ' + sshWord(k, d.now[k]) + ' \u2192 ' + sshWord(k, SH.form[k])]); }));
+    var ul = el('ul', {}, sshItems().map(function (x) { return el('li', {}, [el('b', { text: x[0] }), ': ' + x[1]]); }));
     var old = box.querySelector('.ssh-lines'), lines = old || el('div', { cls: 'ssh-lines', role: 'status' });
     box.textContent = ''; box.appendChild(el('h4', { text: 'What will change' })); box.appendChild(ul); box.appendChild(lines);
     setTimeout(async function () {
@@ -4558,12 +4625,11 @@
   function sshHard() {
     var d = SH.data, box = $('sshHard'); box.textContent = '';
     if (!d.installed || d.error) return;
-    var rec = sshRec(), list = el('div', { cls: 'set-opts' }), foot = el('div', { cls: 'set-foot' }), msg = el('span', { cls: 'muted' }), pend = el('div', { cls: 'ssh-pend' });
-    var save = setBtn('Save', sshSave, 'primary'), undo = setBtn('Undo', function () { SH.form = {}; sshHard(); });
+    var rec = sshRec(), list = el('div', { cls: 'set-opts' }), pend = el('div', { cls: 'ssh-pend' });
     function paint() {
-      var c = sshChanged(); save.disabled = undo.disabled = !c.length; msg.textContent = c.length ? c.length + (c.length === 1 ? ' change' : ' changes') + ' not saved' : 'Nothing changed';
+      var c = sshChanged();
       Array.prototype.forEach.call(list.children, function (r) { r.classList.toggle('changed', c.indexOf(r.dataset.k) >= 0); });
-      sshPend(pend, c);
+      sshPend(pend, c); barPaint();
     }
     Object.keys(SSH_TXT).forEach(function (k) {
       var t = SSH_TXT[k], v = SH.form[k] !== undefined ? SH.form[k] : d.now[k], ctl;
@@ -4586,11 +4652,10 @@
       Object.keys(rec).forEach(function (k) { if (!((k === 'MaxAuthTries' && d.now[k] <= rec[k] && d.now[k] >= 3) || (k === 'LoginGraceTime' && d.now[k] <= rec[k]))) SH.form[k] = rec[k]; });
       sshHard();
     });
-    foot.appendChild(save); foot.appendChild(undo); foot.appendChild(msg);
     box.appendChild(setCard('Hardening', [
       sshHasKey() ? null : el('p', { cls: 'muted', text: 'There is no SSH key on the Pi yet, so the recommended settings leave signing in with a password on. Add your key under Keys first, then come back to turn passwords off.' }),
-      list, pend, foot, Object.keys(d.managed).length ? el('p', {}, [setBtn('Take back all of Pi-Manager\u2019s SSH settings\u2026', sshReset)]) : null],
-      'Nothing changes until you press Save. A backup is made first, the SSH server checks the new settings, and if anything is wrong they\u2019re taken back. Connections that are open now stay open, so keep one open while you try a new one.\nPi-Manager writes its settings in a file of its own, /etc/ssh/sshd_config.d/00-pi-manager.conf, and leaves your main file alone. Only if that one doesn\u2019t read the folder yet, it gets one line at the top, which is shown here before you save.', recBtn));
+      list, pend, Object.keys(d.managed).length ? el('p', {}, [setBtn('Take back all of Pi-Manager\u2019s SSH settings\u2026', sshReset)]) : null],
+      'Nothing changes until you press Apply changes and confirm. A backup is made first, the SSH server checks the new settings, and if anything is wrong they\u2019re taken back. Connections that are open now stay open, so keep one open while you try a new one.\nPi-Manager writes its settings in a file of its own, /etc/ssh/sshd_config.d/00-pi-manager.conf, and leaves your main file alone. Only if that one doesn\u2019t read the folder yet, it gets one line at the top, which is shown here before you apply the changes.', recBtn));
     paint();
   }
   // A change that would lock an account out comes back with its name: ask, then send it again
@@ -4620,13 +4685,14 @@
     if (set.PasswordAuthentication === 'no' && v('KbdInteractiveAuthentication') === 'yes' && d.pam) notes.push('\u201c' + d.names.KbdInteractiveAuthentication + '\u201d is still on, so a password can still be asked for that way.');
     if (set.PermitRootLogin === 'yes') notes.push(W('root can sign in with a password: the first account attackers try.'));
     if (set.PermitEmptyPasswords === 'yes') notes.push(W('Accounts without a password can sign in without one.'));
-    if (!(await ask({ title: 'Save ' + (c.length === 1 ? 'this SSH setting' : 'these ' + c.length + ' SSH settings') + '?', input: false, ok: 'Save', pre: c.map(function (k) { return d.names[k] + ': ' + ([].concat(d.now[k]).join(' ') || 'everyone') + '  \u2192  ' + ([].concat(set[k]).join(' ') || 'everyone'); }).join('\n'),
+    if (!(await ask({ title: 'Apply ' + (c.length === 1 ? 'this SSH change' : 'these ' + c.length + ' SSH changes') + '?', input: false, ok: 'Apply changes', pre: sshItems().map(function (x) { return x.join(': '); }).join('\n'),
       text: (notes.length ? notes.join(' ') + ' ' : '') + 'A backup of the settings is made first.' }))) return false;
     var r = await sshDo('ssh/apply', { set: set }, 'Changing the SSH settings');
     if (!r) return false;
-    flash('ok', 'SSH settings saved. ' + (r.message || '')); SH.form = {}; await sshLoad(); return true;
+    flash('ok', 'SSH settings changed. ' + (r.message || '')); SH.form = {}; await sshLoad(); return true;
   }
-  UNSAVED.push({ name: 'SSH', count: function () { return sshChanged().length; }, save: sshSave, discard: function () { SH.form = {}; if (SH.data) sshHard(); },
+  function sshItems() { return sshChanged().map(function (k) { return [SH.data.names[k], sshWord(k, SH.data.now[k]) + ' \u2192 ' + sshWord(k, SH.form[k])]; }); }
+  UNSAVED.push({ name: 'SSH', count: function () { return sshChanged().length; }, items: sshItems, save: sshSave, discard: function () { SH.form = {}; if (SH.data) sshHard(); },
     keeps: function (h) { return h.indexOf('#ssh') === 0; } });
   async function sshReset() {
     var k = Object.keys(SH.data.managed);

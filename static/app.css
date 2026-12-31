@@ -55,7 +55,7 @@ input.sr{position:absolute!important;width:1px!important;height:1px!important;mi
 .linkbtn.danger{color:var(--danger)}
 .field{display:block;margin:.6rem 0}
 .field span{display:block;font-size:.82rem;font-weight:550;color:var(--muted);margin-bottom:.3rem}
-input[type=text],input[type=password],input[type=number],input:not([type]){width:100%;font:inherit;padding:.62rem .75rem;border-radius:var(--r-sm);
+input[type=text],input[type=password],input[type=number],input[type=search],input:not([type]){width:100%;font:inherit;padding:.62rem .75rem;border-radius:var(--r-sm);
   border:1px solid var(--line2);background:var(--bg);color:var(--fg);outline:none}
 input:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-track)}
 .check{display:flex;gap:.5rem;align-items:center;font-size:.88rem;color:var(--muted);cursor:pointer}
@@ -162,6 +162,7 @@ body.nav-folded .nav-fold svg{transform:rotate(180deg)}
 .tile,.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
 .tile{padding:1rem 1.1rem 1.05rem;position:relative;min-height:150px;display:flex;flex-direction:column}
 .tile-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-height:1.6rem}
+@media (max-width:700px){.tile-head .chip{padding:.1rem .4rem;font-size:.72rem;gap:.3rem}.tile-head:has(.chip:not([hidden])){flex-wrap:wrap;row-gap:.15rem}}
 .label{font-size:.82rem;font-weight:600;color:var(--muted);text-transform:none}
 .sub{font-size:.8rem;color:var(--muted)}
 .mt{margin-top:.45rem}
@@ -398,7 +399,7 @@ body.nav-folded .nav-fold svg{transform:rotate(180deg)}
 /* processes */
 .proc-title{display:flex;align-items:baseline;gap:.8rem;flex-wrap:wrap;min-width:0}
 .proc-title h2{margin:0;font-size:1rem}
-.proc-filter{width:16rem;max-width:100%;padding:.38rem .7rem;font-size:.86rem}
+input.proc-filter{width:16rem;max-width:100%;padding:.38rem .7rem;font-size:.86rem}
 #procPause[aria-pressed="true"]{border-color:var(--warning);color:var(--warning)}
 .ptable th .sort{background:none;border:0;padding:0;font:inherit;color:inherit;letter-spacing:inherit;cursor:pointer}
 .ptable th .sort:hover{color:var(--fg)}
@@ -414,7 +415,7 @@ body.nav-folded .nav-fold svg{transform:rotate(180deg)}
 .ptable .bar i{display:block;height:100%;background:var(--accent);border-radius:99px}
 @media (max-width:700px){
 
-  .proc-filter{width:100%;flex:1 1 100%}
+  input.proc-filter{width:100%;flex:1 1 100%}
   .ptable thead{display:none}
   .ptable tr{display:grid;grid-template-columns:auto auto 1fr;column-gap:1.1rem;padding:.6rem 3rem .6rem .85rem}
   .ptable td{display:block;padding:0}
@@ -976,7 +977,6 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .net-rules li.rrow.gone code{text-decoration:line-through;opacity:.6}
 .net-rules li.rrow.new code{font-family:inherit}
 .rtag{flex:none;font-size:.72rem;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:var(--warning)}
-#netOrderBar{margin-top:.75rem}
 .net-rules.can-drag li.rrow{cursor:grab}
 .net-rules li.dragging{z-index:5;cursor:grabbing;border-color:var(--accent);box-shadow:var(--shadow);background:var(--surface);transition:none}
 .net-rules.dragging li.rrow:not(.dragging){transition:transform .12s}
@@ -1046,15 +1046,23 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
   .term-wrap{height:calc(100dvh - 466px)}
 }
 @media (max-width:360px){.topbar{column-gap:.4rem}.topbar .logo{display:none}}
-/* firewall settings: changed but not saved yet, and the Save bar */
+/* changed but not applied yet, and the bar to apply or discard the changes: the same one on every page */
 .nchanged .pick{border-color:var(--warning);box-shadow:0 0 0 1px var(--warning) inset}
-.net-savebar{position:sticky;bottom:.75rem;z-index:4;display:flex;align-items:center;justify-content:flex-end;gap:.6rem;flex-wrap:wrap;
-  margin:0 0 1rem;padding:.65rem .9rem;background:var(--surface);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
-.net-savebar span{margin-right:auto;font-size:.88rem}
-.net-savebar.dirty{border-color:var(--warning)}
-.net-savebar.dirty span{color:var(--fg);font-weight:600}
+.applybar{position:fixed;z-index:34;left:0;right:0;bottom:max(1rem,env(safe-area-inset-bottom));margin:0 auto;width:max-content;min-width:min(34rem,calc(100% - 1.5rem));max-width:min(46rem,calc(100% - 1.5rem));
+  display:flex;flex-wrap:wrap;align-items:center;gap:.55rem 1rem;padding:.7rem .9rem;background:var(--surface);border:1px solid var(--warning);border-radius:var(--r);box-shadow:0 12px 34px rgba(0,0,0,.35);animation:applyin .16s ease-out}
+.applybar[hidden],.applybar [hidden]{display:none}
+@keyframes applyin{from{transform:translateY(.8rem);opacity:0}}
+@media (prefers-reduced-motion:reduce){.applybar{animation:none}}
+.apply-list{flex:1 0 100%;width:0;margin:0;padding:0 0 .5rem 1.4rem;max-height:min(11rem,30vh);overflow:auto;overscroll-behavior:contain;border-bottom:1px solid var(--line);font-size:.86rem;overflow-wrap:anywhere}
+.apply-list li{margin:.15rem 0}
+.apply-txt{display:flex;flex-wrap:wrap;align-items:baseline;gap:.1rem .7rem;margin-right:auto;font-size:.88rem}
+.apply-btns{display:flex;flex-wrap:wrap;gap:.5rem}
+.has-applybar .content{padding-bottom:var(--applyh,7rem)}
+html:has(.has-applybar){scroll-padding-bottom:var(--applyh,7rem)}
+@media (min-width:901px){.applybar{left:214px}body.nav-folded .applybar{left:62px}}
+@media (max-width:700px){.applybar{padding:.65rem .75rem}.apply-list{max-height:min(7.5rem,22vh)}.apply-txt{flex:1 0 100%;justify-content:space-between}.apply-btns{flex:1 0 100%}.apply-btns .btn{flex:1 1 auto}}
 .ntable td .pick{min-width:14rem;max-width:22rem}
-@media (max-width:700px){.net-savebar{bottom:max(.6rem,env(safe-area-inset-bottom))}.net-savebar .btn{flex:1}.net-savebar span{flex:1 0 100%}.ntable td .pick{min-width:0;max-width:none}}
+@media (max-width:700px){.ntable td .pick{min-width:0;max-width:none}}
 /* phones: admin mode's red bar stays one line, so it never covers the top bar's first row (Sign out) */
 @media (max-width:700px){
   .adminbar{flex-wrap:nowrap;height:2.4rem;padding:0 .8rem;gap:.6rem;white-space:nowrap}
@@ -1091,8 +1099,6 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .pm-sys{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.6rem 0;padding:.7rem .9rem;border:1px solid var(--warning);border-radius:var(--r-sm);font-size:.88rem}
 .pm-sys span{flex:1 1 16rem}
 .pm-inuse{margin:.2rem 0 .6rem;font-size:.86rem;color:var(--warning)}
-.pm-queue{margin-top:.9rem;padding:.85rem 1rem;border:1px solid var(--warning);border-radius:var(--r-sm)}
-.pm-queue p{margin:.4rem 0 .6rem;font-size:.85rem}
 .pm-qlist{margin:.4rem 0 0;padding-left:1.3rem;font-size:.88rem}
 .pm-qlist li{margin:.15rem 0}
 .iw-head{display:flex;align-items:flex-start;justify-content:space-between;gap:.6rem}
@@ -1177,7 +1183,6 @@ body.is-admin .term-wrap.root{border-color:rgba(248,81,73,.55)}
 .set-chips{display:flex;flex-wrap:wrap;gap:.35rem;margin:.25rem 0}
 .set-opt>.set-pick,.set-opt>input{flex:0 0 13rem;width:13rem;min-width:0}
 .set-opt.changed .set-main b::after{content:" \2022";color:var(--accent)}
-.set-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .7rem;margin-top:.9rem;font-size:.85rem}
 .ssh-pend{margin-top:.9rem;padding-top:.8rem;border-top:1px solid var(--line);font-size:.85rem;overflow-wrap:anywhere}
 .ssh-pend h4{margin:0 0 .4rem;font-size:.92rem}.ssh-pend ul{margin:0 0 .7rem;padding-left:1.1rem;display:grid;gap:.2rem}.ssh-pend p{margin:.2rem 0}
 .ssh-diff{max-height:28rem;overflow:auto;font-family:var(--mono,ui-monospace,Menlo,monospace);white-space:pre-wrap}.ssh-diff>div{padding-left:2ch;text-indent:-2ch}.ssh-diff .m{user-select:none;-webkit-user-select:none}

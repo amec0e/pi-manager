@@ -4,6 +4,26 @@ Each version of Pi-Manager, newest first. The Versions card on the dashboard rea
 button) to show what's new before you update. Every new version adds its part at the top, under a
 `## x.y.z` heading.
 
+## 2.29.2 (one way to apply changes on every page, and a fix for removing firewall rules)
+
+**Fixes**
+
+- **Network, Rules**: **Remove** did nothing unless you had already moved or added a rule. It works on its own again.
+- The filter boxes on Processes, Services and Open Ports were plain grey. They now match the other boxes.
+- On a phone, the label on the dashboard's Temperature card stuck out past the edge of the card.
+
+**Changes you make before applying them**
+
+- The Firewall and Rules tabs, SSH hardening, Partition Manager and Settings (Session and Display) now all use the same
+  floating bar with **Discard changes** and **Apply changes**. It's only there while something is changed, so it no longer
+  covers part of the list when nothing is.
+- The bar lists every change with how it is now and how it will be, for example "Tries per connection: 6 → 4". You can
+  hide the list, and that's remembered in this browser.
+- The two cards under Settings, Session and Display are applied together, and leaving that page with changes that aren't
+  applied asks first, as the other pages did already.
+- Partition Manager keeps **Undo last**, and still asks for the drive's name before anything runs.
+- The question before SSH changes now uses the same words as the page, not the ones from the configuration file.
+
 ## 2.29.1 (what it says now matches what it does, and fixes for saving and replacing files)
 
 **Files: fixes that could lose data**
