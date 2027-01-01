@@ -1,4 +1,11 @@
-# Pi-Manager v2.29.4
+# Pi-Manager v2.30.0
+
+> ⚠ **Some parts are experimental.** Partition Manager, SD Imager, ISOImager and Ventoy can erase drives. They've been
+> tested on virtual drives, but not fully on real cards, sticks and readers. Back up first, check you've picked the right
+> drive, and don't swap or unplug it while a job is running. See
+> [what hasn't been fully tested](#what-hasnt-been-fully-tested).
+>
+> Pi-Manager is provided as is, without any warranty. See the [LICENSE](LICENSE).
 
 A password-protected web dashboard and file manager for a headless Raspberry Pi that already runs lighttpd.
 It's meant for your own network: it only answers addresses in the networks you allow, and only over HTTPS.
@@ -28,9 +35,10 @@ passes `/pi-manager` to, so it sits next to anything else your lighttpd already 
 * **Network**: what's listening, who's connected, what your router has opened with UPnP, and a firewall (ufw) you
   can set up and edit without typing commands. Every change shows the exact commands before it runs.
 * **Storage** and **Partition Manager**: mount, unmount and safely remove drives. Create partition tables, create,
-  format, resize and delete partitions. Changes wait in a list until you press **Apply changes**, like GParted.
-* **SD Imager**: back up a Pi card to a small image, restore it, shrink and verify images, or only add
-  auto-expand to one. It does the steps you'd do in GParted, with the same tools (parted and resize2fs), so an
+  format, resize and delete partitions. A bar shows the used, free and unallocated space, and you drag its edge to
+  resize. Changes wait in a list until you press **Apply changes**, like GParted.
+* **SD Imager**: back up a Pi card to a small image, restore it and verify images. **Edit image** changes the sizes of
+  the partitions in an image, shrinks it, or has the Pi fill the card the first time it starts. It does the steps you'd do in GParted, with the same tools (parted and resize2fs), so an
   image comes out at the same size: the smallest its system can have, plus the free space you choose, or none.
 * **ISOImager**: write Linux and Windows installer ISOs to USB sticks, check ISOs against checksums and signatures,
   make ISOs from files and folders and back up CDs and DVDs. Uses [ISOImager](https://github.com/amec0e/ISOImager),
@@ -76,8 +84,6 @@ On a phone the menu becomes a drawer behind the ☰ button:
 * Raspberry Pi OS (or Debian) with systemd and lighttpd from apt.
 * Python 3.7 or newer (it comes with Raspberry Pi OS). Tested with Python 3.13 and lighttpd 1.4.74.
 * Ventoy needs the 64-bit Raspberry Pi OS. Installing ISOImager, Ventoy and updates needs the Pi to be online.
-* A few parts (the terminals' use of `systemd-run`, mounting FAT and exFAT, and Ventoy's ARM tools) were tested
-  off the Pi, in a stand-in setup, rather than on a real Pi.
 
 ## Install
 
@@ -106,8 +112,9 @@ When it finishes it prints the address, for example `https://192.168.1.50/pi-man
 ## Updating
 
 * **When it checks**: every day at 03:00, unless you choose another time, every week, every month, or only when you
-  press **Check for updates** (**Settings → Updates**). The time is the Pi's own. Opening the page doesn't check. It
-  only checks: nothing is installed until you press **Update**.
+  check yourself (**Settings → Updates**). That tab also has **Check now** and lists the updates found. The time is the
+  Pi's own. Opening the page doesn't check. It only checks: nothing is installed until you press **Update** on the
+  Versions card.
 * **From the dashboard**: **Dashboard → Versions** shows **Update** when a newer version is on the main branch of
   [amec0e/pi-manager](https://github.com/amec0e/pi-manager). It needs the admin password. Every downloaded file is
   checked against GitHub's checksums before setup runs (that catches a damaged download, it isn't a signature), and
@@ -243,6 +250,8 @@ These can erase data for good. Back up first.
   you type the drive's name to confirm. Don't unplug the drive while it runs.
 * **SD Imager → Restore**, **ISOImager → Write** and **Ventoy → Install** erase the whole card or stick. Stopping
   a restore leaves the card half-written, and stopping a write leaves the stick half-written.
+* **SD Imager → Edit image** puts the changes in a new image and only reads the original, unless you choose to replace
+  it or to change the image itself. Changing the image itself can't be undone, so keep a copy.
 * **SD Imager backups** need the least room on an ext4 or NTFS drive. On exFAT there must be room for the whole card, and
   FAT32 can't hold files over 4 GB.
 * **Archive passwords** are never stored. If you forget one, the files can't be recovered.
@@ -251,6 +260,19 @@ These can erase data for good. Back up first.
   needs Linux 5.15 or newer (`uname -r` shows yours).
 * **One thing at a time**: while a drive is being changed, written or backed up, nothing else in Pi-Manager can mount,
   change or remove it, and Pi-Manager can't be updated.
+
+### What hasn't been fully tested
+
+Pi-Manager has been tested in virtual machines and on virtual drives. These parts haven't been fully tested on the real thing:
+
+* **Changing, writing and backing up drives** (Partition Manager, SD Imager, ISOImager and Ventoy) with real cards,
+  sticks and card readers, the Pi's built-in SD slot, and drives over 2 TB.
+* **Mounting FAT and exFAT drives** on a real Pi.
+* **Starting a Pi from an edited image** (SD Imager → Edit image). The images were checked and their files compared with
+  the original, but not started on a real Pi. Try one on a spare card first.
+* **Ventoy's tools for the Pi** (ARM). Setting up and updating a stick was tested on a PC.
+* **ISOImager**: copying a real CD or DVD, and starting real Windows Setup from a stick.
+* **Network**: the notes about tunnels, remote-access apps and Docker were only tested with made-up data.
 
 ## Where things live
 

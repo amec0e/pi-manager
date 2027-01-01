@@ -447,29 +447,32 @@ Every change is checked by the SSH server itself before it counts. If the server
     <!-- partition manager -->
     <section id="parts" hidden>
       <div class="sec-head">
-        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply changes; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from are shown read-only. Deleting or formatting isn't a secure wipe: recovery software may still find old files, so don't rely on it before you give a drive away.</span></h2></div>
+        <div><h2>Partition Manager<span class="tip">Make partition tables and partitions, format, set flags and resize. To resize an ext4 or NTFS partition, pick it, then drag its edge in the bar, use the slider, or type a size. Every partition change is made with parted, like GParted does. Each change waits in a list until you press Apply changes; then you type the drive's name to confirm, and they run in order. The drives the Pi runs from are shown read-only. Deleting or formatting isn't a secure wipe: recovery software may still find old files, so don't rely on it before you give a drive away.</span></h2></div>
         <button type="button" class="btn small ghost" id="ptRefresh">Refresh</button>
       </div>
+      <p class="exp-note"><b>Experimental.</b> Changing partitions hasn’t been fully tested on real drives. Back up first, check you’ve picked the right drive, and don’t unplug it while changes run.</p>
       <div class="card pm-card">
         <label class="field pm-pick"><span>Drive</span><select id="ptDisk"></select></label>
         <div class="pm-sys" id="ptSys" hidden><span id="ptSysTxt"></span></div>
         <p class="disk-why copy-warn" id="ptCopy" hidden></p>
         <div id="ptInfo" class="pm-info"></div>
         <div id="ptRoom" class="pm-room" hidden></div>
-        <div id="ptBar" class="pbar big" role="listbox" aria-label="Partitions"></div>
-        <div class="pm-legend" id="ptLegend" hidden><span class="lg-used">Used</span><span class="lg-free" id="ptLgFree">Free, inside a partition</span><span class="lg-none">Not partitioned</span></div>
+        <div class="pe-tothead"><strong id="ptTotL">Space on the drive</strong><span class="tip" data-at="ptTotL">Used, free and unallocated add up to the whole drive, counted like GParted does. Used includes what the file systems need for themselves, and Free includes the part ext4 keeps back for the system, so it can be more than the Storage page shows. Unallocated space is in no partition: you can make a new one there, or grow the partition before it.</span></div>
+        <div id="ptTot" class="pe-tot"></div>
+        <div id="ptBar"></div>
         <table id="ptList" class="ptable2 pm-list" aria-label="Partitions and free space"></table>
         <div id="ptSel" class="pm-sel"></div>
         <div class="pm-disk-actions"><button type="button" class="btn small ghost danger-text" id="ptTable">New partition table…</button></div>
       </div>
     </section>
 
-    <!-- SD Imager: back up / restore / shrink / auto-expand / verify Raspberry Pi cards and images -->
+    <!-- SD Imager: back up / restore / edit / verify Raspberry Pi cards and images -->
     <section id="sdimg" hidden>
       <div class="sec-head">
         <div><h2 id="sdH2">SD Imager</h2><span class="tip" id="sdLead" data-at="sdH2" data-title="SD Imager"></span><p class="muted" id="sdSum">Raspberry Pi system images, on SD cards and USB drives alike (sticks, and SSDs or disks in a USB case). Made with parted and resize2fs, the tools GParted uses.</p></div>
       </div>
-      <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/shrink" id="sdTabShrink">Shrink</a><a href="#sdimg/expand" id="sdTabExpand">Auto-expand</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
+      <p class="exp-note"><b>Experimental.</b> Not fully tested with real cards and readers, or by starting a Pi from an edited image. Check you’ve picked the right card, keep a copy of anything you need, and don’t swap or unplug it while a job runs.</p>
+      <nav class="net-tabs" id="sdTabs" aria-label="SD Imager"><a href="#sdimg/backup" id="sdTabBackup">Back up</a><a href="#sdimg/restore" id="sdTabRestore">Restore</a><a href="#sdimg/edit" id="sdTabEdit">Edit image</a><a href="#sdimg/verify" id="sdTabVerify">Verify</a></nav>
       <div class="card sd-inst" id="sdMiss" hidden><div><b>Some tools are missing.</b> <span id="sdMissTxt"></span></div><a class="btn primary" href="#dash">Open the dashboard</a></div>
       <div class="iw-grid" id="sdBackup" hidden>
         <div class="card iw-step">
@@ -526,37 +529,40 @@ Every change is checked by the SSH server itself before it counts. If the server
           <button type="button" class="btn primary danger-btn" id="sdRsGo" disabled>Erase and restore</button>
         </div>
       </div>
-      <div class="iw-grid" id="sdShrink" hidden>
+      <div id="sdEdit" class="sd-edit" hidden>
         <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image<span class="tip">A full-size .img, for example made with dd or Win32DiskImager. It’s shrunk in place, so the file itself gets smaller. If there’s a .sha256 file next to it, that is removed, because it no longer fits.</span></h3>
-          <div class="iw-file"><input id="sdShImg" placeholder="/home/pi/old-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdShBrowse">Browse…</button></div>
+          <h3><span class="stepn">1</span>Choose the image<span class="tip">An uncompressed .img of a whole card, made here or with another tool like dd or Win32DiskImager. Choosing it only reads it.</span></h3>
+          <div class="iw-file"><input id="sdEdImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdEdBrowse">Browse…</button></div>
+          <p class="pe-note" id="sdEdMsg" role="status" hidden></p>
         </div>
-        <div class="card iw-step iw-go">
-          <h3><span class="stepn">2</span>Shrink</h3>
-          <div class="cmp-set"><span class="cmp-l" id="sdShExtraL">Free space to leave in the image</span><span class="tip" data-at="sdShExtraL">How much empty space the image keeps on top of its data. The size comes out like in GParted: the smallest size its system can have (resize2fs works it out) plus exactly this much.</span>
-            <div class="cmp-seg wrap" id="sdShExtra">
-              <label><input type="radio" name="sdshextra" value="0"><span>None</span></label>
-              <label><input type="radio" name="sdshextra" value="512"><span>512 MB</span></label>
-              <label><input type="radio" name="sdshextra" value="1024" checked><span>1 GB</span></label>
-              <label><input type="radio" name="sdshextra" value="2048"><span>2 GB</span></label>
-              <label><input type="radio" name="sdshextra" value="4096"><span>4 GB</span></label>
-              <label><input type="radio" name="sdshextra" value="custom"><span>Custom</span></label>
-            </div>
-            <div class="sd-custom" id="sdShExtraBox" hidden><input id="sdShExtraN" inputmode="decimal" autocomplete="off" placeholder="1.5" aria-label="Free space"><div class="cmp-seg" id="sdShExtraU"><label><input type="radio" name="sdshextrau" value="1"><span>MB</span></label><label><input type="radio" name="sdshextrau" value="1024" checked><span>GB</span></label></div></div>
-            <p class="hint sd-extra-note" id="sdShExtraNote" hidden></p>
+        <div id="sdEdMain" class="sd-edit" hidden>
+          <div class="card iw-step">
+            <h3><span class="stepn">2</span>Change the sizes<span class="tip">Pick a partition, then drag its edge in the bar, use the slider, or type a size. Used, free and unallocated add up to the size of the image, counted like GParted does. Used includes what the file systems need for themselves. Unallocated space is in no partition.</span></h3>
+            <div id="sdEdSum" class="pe-sum"></div>
+            <div id="sdEdTot" class="pe-tot"></div>
+            <div id="sdEdBar"></div>
+            <table id="sdEdList" class="ptable2 pm-list" aria-label="Partitions and unallocated space"></table>
+            <div id="sdEdSel" class="pm-sel"></div>
           </div>
-          <label class="check"><input type="checkbox" id="sdShAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image: the Pi expands its main partition to use the whole card the first time it starts.</span></span></label>
-          <button type="button" class="btn primary" id="sdShGo" disabled>Shrink</button>
-        </div>
-      </div>
-      <div class="iw-grid" id="sdExpand" hidden>
-        <div class="card iw-step">
-          <h3><span class="stepn">1</span>Choose the image<span class="tip">An uncompressed .img of a Raspberry Pi system. It’s changed in place. If there’s a .sha256 file next to it, that is removed, because it no longer fits.</span></h3>
-          <div class="iw-file"><input id="sdExImg" placeholder="/home/pi/pi-backup.img" autocomplete="off" spellcheck="false" aria-label="Image"><button type="button" class="btn" id="sdExBrowse">Browse…</button></div>
-        </div>
-        <div class="card iw-step iw-go">
-          <h3><span class="stepn">2</span>Add auto-expand<span class="tip">Adds a small script that runs once, the first time a Pi starts from this image: it grows the main partition and its file system to fill the card, then removes itself. Nothing else in the image changes: not its size, its partitions or their IDs.</span></h3>
-          <button type="button" class="btn primary" id="sdExGo" disabled>Add auto-expand</button>
+          <div class="card iw-step">
+            <h3>Quick choices</h3>
+            <div class="pe-quick">
+              <div id="sdEdQs"><h4><span id="sdEdQsN"></span><span class="tip" data-title="Size of the system" data-at="sdEdQsN">The smallest size its files fit in, as resize2fs works it out, plus the free space you pick. That smallest size is usually a bit more than the space used, so slightly more can be free afterwards.</span></h4><div class="cmp-seg wrap" id="sdEdShrink"></div></div>
+              <div id="sdEdQb"><h4><span id="sdEdQbN"></span><span class="tip" data-title="Size of the boot partition" data-at="sdEdQbN">Newer Raspberry Pi OS images have a boot partition of 512 MB. Older ones often have 256 MB, which can be tight for updates. What comes after it moves along.</span></h4><div class="cmp-seg" id="sdEdBoot"></div></div>
+              <div id="sdEdQt"><h4 id="sdEdQtN"></h4><label class="check"><input type="checkbox" id="sdEdTrim"> <span>Cut it off<span class="tip">Makes the image file end right after its last partition. That always happens when a size changes, or when a new image is made.</span></span></label></div>
+              <div><h4>On the first start</h4><label class="check"><input type="checkbox" id="sdEdAuto"> <span>Grow to fill the card on first boot<span class="tip">For cards you write from this image with another tool, like Raspberry Pi Imager. It adds a small script that runs once, the first time a Pi starts from the image: it grows the main partition and its file system to fill the card, then removes itself. Restoring here grows it anyway.</span></span></label><p class="pe-note" id="sdEdAutoN" hidden></p></div>
+            </div>
+          </div>
+          <div class="card iw-step" id="sdEdSaveCard">
+            <h3><span class="stepn">3</span>Where to save it<span class="tip">A new image is made from the original, which is only read. Before it gets its name, its file systems are checked and compared with the original: every file on ext4 partitions, and byte for byte where nothing was resized (files on a system that wasn’t shut down cleanly can’t be compared, and it tells you). If you stop it or it fails, the unfinished one is deleted. If there’s a .sha256 file next to an image that’s changed itself, that is removed, because it no longer fits; for a new or replaced one it’s made again.</span></h3>
+            <div class="sel-one">
+              <label><input type="radio" name="sdedsave" value="new" checked><span>Save as a new image<small id="sdEdNewT"></small></span></label>
+              <label><input type="radio" name="sdedsave" value="rep"><span><span id="sdEdRepT"></span><small>The new image is made and checked first. Only then does it take the old one’s place.</small></span></label>
+              <label><input type="radio" name="sdedsave" value="self"><span><span id="sdEdSelfT"></span><small>Only for making the last partition smaller, cutting off what’s unused at the end, and growing on first boot. It’s the quickest, but there’s no going back.</small></span></label>
+            </div>
+            <label class="field" id="sdEdNameBox"><span>File name, in the same folder</span><input id="sdEdName" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="200"></label>
+            <p class="pe-note" id="sdEdRoom"></p>
+          </div>
         </div>
       </div>
       <div class="iw-grid" id="sdVerify" hidden>
@@ -588,6 +594,7 @@ Every change is checked by the SSH server itself before it counts. If the server
       <div class="sec-head">
         <div><h2 id="isoH2">ISOImager</h2><span class="tip" id="isoLead" data-at="isoH2" data-title="ISOImager"></span><p class="muted" id="isoSum">ISO files: Linux and Windows installers on USB sticks, checksums and signatures, ISOs made from files and folders, and copies of CDs and DVDs.</p></div>
       </div>
+      <p class="exp-note"><b>Experimental.</b> Not fully tested with real USB sticks and disc drives. Writing erases the stick, so check you’ve picked the right one, and don’t swap or unplug it while a job runs.</p>
       <nav class="net-tabs" id="isoTabs" aria-label="ISOImager"><a href="#isoimager/write" id="isoTabWrite">Write</a><a href="#isoimager/verify" id="isoTabVerify">Verify</a><a href="#isoimager/create" id="isoTabCreate">Create</a><a href="#isoimager/backup" id="isoTabBackup">Back up</a></nav>
       <div class="card sd-inst" id="isoInst" hidden>
         <div><span id="isoInstTitle"><b>ISOImager isn’t installed yet.</b></span> <span class="tip" id="isoInstTxt" data-title="ISOImager">Installing downloads it from its GitHub repository and checks the files against GitHub's checksums first.</span><small class="sd-inst-note muted" id="isoInstNote" hidden></small></div>
@@ -696,6 +703,7 @@ Every change is checked by the SSH server itself before it counts. If the server
       <div class="sec-head">
         <div><h2 id="vtH2">Ventoy</h2><p class="muted" id="vtLead">Make a USB stick that can start many ISO files (Linux and Windows installers, rescue tools): install Ventoy on it once, then copy .iso files onto it like normal files. To write a Raspberry Pi image to a card or USB drive, use SD Imager.</p></div>
       </div>
+      <p class="exp-note"><b>Experimental.</b> Not fully tested with real USB sticks, or on a real Pi. Installing erases the stick, so check you’ve picked the right one, and don’t swap or unplug it while it runs.</p>
       <div class="iw-grid" id="iwVt">
         <div class="card iw-step">
           <h3><span class="stepn">1</span>Ventoy on this Pi<span class="tip">Ventoy turns a USB stick into a boot stick for many ISO files: set it up once, then just copy .iso files onto it (Storage → mount, then Files). To write one image, like a Pi system card, use SD Imager instead.</span></h3>

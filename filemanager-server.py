@@ -54,6 +54,7 @@
 #                                       /approve, /decline, /delete, /password, /rights;  GET requests   accounts asked for
 #    GET  ssh        with admin mode: POST ssh/apply {set}, ssh/preview {set} (what apply would write), ssh/reset, ssh/key/add, /delete, /make, /get, /public, /done, /forget, ssh/backup/make, /restore, /delete
 #    GET  storage/power                 which hard disks sleep
+#    GET  sdimg/layout?p=               the partitions in an image, with their used and free space (only reads it)
 #    GET  versions/check                what's installed and what the last check for updates found (asks nobody by itself)
 #    POST versions/checknow {}          look for updates now;  GET versions/checknow   how far that is
 #    POST net/fix {id, sig}   GET net/job   run one fix (admin; refused if its commands changed); POST net/job {dismiss: id}
@@ -63,12 +64,13 @@ import base64, calendar, collections, ctypes, datetime, errno, fcntl, fnmatch, g
 import urllib.parse
 import tarfile
 import tempfile
+import uuid
 import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
-VERSION = "2.29.4"
+VERSION = "2.30.0"
 CONFIG_FILE = os.environ.get("PFM_CONFIG", "/var/www/html/pi-manager/conf/config.json")
 ADMIN = "--admin" in sys.argv[1:]          # the root helper (see the top of this file)
 ADMIN_MINUTES = 10
@@ -277,7 +279,7 @@ def upd_sched():
 def _sched_words(d):
     s = _sched(d)
     if s["mode"] == "manual":
-        return "only when someone presses Check for updates"
+        return "only when someone presses Check for updates or Check now"
     return "%s at %02d:%02d" % ({"daily": "every day", "weekly": "every " + WEEKDAYS[s["wday"]],
                                  "monthly": "every month on day %d" % s["mday"] + (" (or the last day)" if s["mday"] > 28 else "")}[s["mode"]], s["hour"], s["minute"])
 
@@ -902,11 +904,15 @@ def act_facts(ep, d, resp, note=None):
         add("Was open for", _took(note["open"]) if note.get("open") else None)
     elif ep in ("sdimg/start", "isoimager/start"):
         op = str(d.get("op") or "")
-        title = title + ": " + {"backup": "Back Up", "expand": "Grow on First Start"}.get(op, op.capitalize())
+        title = title + ": " + {"backup": "Back Up", "edit": "Edit Image", "expand": "Grow on First Start"}.get(op, op.capitalize())
         add("From" if resp.get("dest") else "Image", resp.get("src"))
         add("To", resp.get("dest"))
-        if op in ("backup", "shrink") and ep.startswith("sd"):
+        if op in ("backup", "shrink") and ep.startswith("sd") and d.get("size") is None:
             add("Free space left in it", (_hsize(int(d.get("extra", 1024)) << 20) if int(d.get("extra", 1024)) else "None") if str(d.get("extra", 1024)).isdigit() else None)
+        if op == "edit" and isinstance(d.get("sizes"), dict):
+            for n, z in list(d["sizes"].items())[:12]:
+                add("Partition %s" % str(n)[:4], _hsize(z) if type(z) is int else None)
+            add("Grows on the first start", "Yes" if d.get("autoexpand") else None)
         add("Compressed", d.get("compress"))
     elif cat == "drives":
         dev = d.get("dev") or d.get("disk") or resp.get("dev")
@@ -6543,8 +6549,19 @@ def _drives_idle():
     """Updating Pi-Manager restarts it, which would cut off whatever is being written to a drive."""
     with lock:
         busy = sorted(disk_busy.items())
+        img = [j for j in images.values() if j["state"] == "running" and j.get("kind") in ("sdimg", "isoimager")]
     if busy:
         raise Fail(409, "%s is busy (%s), and updating Pi-Manager would cut that off. Update when it's finished." % busy[0], noAdmin=True)
+    if img:                                          # (one that only works on a file has no drive in the list above)
+        raise Fail(409, "%s is working on %s, and updating Pi-Manager would cut that off. Update when it's finished." % (
+            "SD Imager" if img[0]["kind"] == "sdimg" else "ISOImager", str(img[0].get("src") or "").split("/")[-1] or "an image"), noAdmin=True)
+
+
+def _not_updating():
+    with lock:
+        up = upd_job.get("job") or {}
+        if up.get("state") == "running" and "self" in (up.get("items") or []):
+            raise Fail(409, "Pi-Manager is being updated and restarts at the end. Try again when that's done.")
 
 
 SWAPPED = "%s was unplugged or swapped for another drive, so this was stopped."
@@ -7251,7 +7268,7 @@ def ventoy_run(j):
 #  drive it. The card is never changed by a backup: it's only read, and the image file is what gets shrunk.
 #  Every job runs in a process of its own ("--sdimg-job" of this file, as its own systemd unit, in its own mount
 #  namespace), which prints its progress; Stop sends it SIGTERM and it cleans up (mounts, loop devices, a half-made file).
-SDIMG_OPS = ("backup", "restore", "shrink", "expand", "verify")
+SDIMG_OPS = ("backup", "restore", "edit", "shrink", "expand", "verify")
 SDIMG_IMG_EXT = (".img", ".img.gz", ".img.xz", ".img.zst")
 SD_COMP = {"gz": ("gzip", ".gz"), "xz": ("xz", ".xz"), "zstd": ("zstd", ".zst")}
 SD_EXTRA_MAX = 1 << 20                      # MiB of free space to leave: at most 1 TB
@@ -7353,6 +7370,15 @@ def _sd_prog(done, total, force=False):
     if force or t - _sd_pt[0] >= 0.5 or done >= total:
         _sd_pt[0] = t
         _sd_say("#P %d %d" % (done, max(total, 1)))
+
+
+class _sd_hold:
+    """Stop waits for the end of the block: what it makes and the note that it has to be cleaned up belong together."""
+    def __enter__(self):
+        self.was = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM, signal.SIGINT))     # (the tools it runs inherit it)
+
+    def __exit__(self, *_a):
+        signal.pthread_sigmask(signal.SIG_SETMASK, self.was)
 
 
 def _sd_nostop(on):
@@ -7590,6 +7616,325 @@ def gpt_fit(fd, total, ss=512):
     return True
 
 
+# ----------------------------------------------------------------------------- the partitions inside an image file
+#  Read from the file itself, only reading: no loop device, no mount and no root needed, so the page can show an image
+#  before anything is unlocked. A job that changes an image reads it again the same way and compares (img_fp).
+IMG_GAP = 16 * MIB                          # space between partitions up to this is copied along (some boards start from it)
+FAT_SCAN = 128 << 20                        # the largest file allocation table that's read to count what's used
+MBR_EXT = (0x05, 0x0f, 0x85)
+
+
+def _guid(b):
+    return str(uuid.UUID(bytes_le=bytes(b)))
+
+
+def img_table(fd):
+    """The partition table: {"table", "size", "raw" (what the fingerprint covers), "parts": [{"n", "start", "size", "type", "name",
+    "id"}], "why": why it can't be made again elsewhere, or ""}. Sizes in bytes."""
+    size = os.fstat(fd).st_size
+    m = os.pread(fd, 512, 0)
+    if len(m) < 512 or m[510:] != b"\x55\xaa":
+        raise Fail(400, "There's no partition table in it, so it isn't an image of a whole card.")
+    ents = [(i + 1, m[446 + i * 16 + 4], *struct.unpack_from("<II", m, 446 + i * 16 + 8)) for i in range(4)]
+    ents = [e for e in ents if e[1] and e[3]]
+    parts, why, raw = [], "", m
+    if any(e[1] == 0xee for e in ents):
+        h = os.pread(fd, 512, 512)
+        if h[:8] != b"EFI PART":
+            raise Fail(400, "Its partition table is damaged, or made for 4 KB sectors, which can't be read here.")
+        hs, (elba, num, esz, ecrc) = struct.unpack_from("<I", h, 12)[0], struct.unpack_from("<QIII", h, 72)
+        if not 92 <= hs <= 512 or not 1 <= num <= 1024 or not 128 <= esz <= 4096:
+            raise Fail(400, "Its partition table is damaged.")
+        chk = bytearray(h[:hs])
+        chk[16:20] = b"\0\0\0\0"
+        e = os.pread(fd, num * esz, elba * 512)
+        if zlib.crc32(bytes(chk)) & 0xffffffff != struct.unpack_from("<I", h, 16)[0] or zlib.crc32(e) & 0xffffffff != ecrc:
+            raise Fail(400, "Its partition table is damaged (its checksum is wrong).")
+        raw = m + h + e
+        for i in range(num):
+            x = e[i * esz:(i + 1) * esz]
+            if x[:16] == b"\0" * 16:
+                continue
+            a, z = struct.unpack_from("<QQ", x, 32)
+            parts.append({"n": i + 1, "start": a * 512, "size": (z + 1 - a) * 512, "type": _guid(x[:16]), "id": _guid(x[16:32]),
+                          "name": x[56:128].decode("utf-16-le", "replace").split("\0")[0]})
+        table, sig = "gpt", _guid(h[56:72])
+        if len(ents) > 1:
+            why = "it has two partition tables that belong together (a hybrid MBR)"
+        elif elba != 2:
+            why = "its partition table is laid out in an unusual way"
+    else:
+        table, sig = "msdos", "%08x" % struct.unpack_from("<I", m, 440)[0]
+        for n, t, a, c in ents:
+            parts.append({"n": n, "start": a * 512, "size": c * 512, "type": "%02x" % t, "name": "", "id": "%s-%02x" % (sig, n)})
+        ext = [p for p in parts if int(p["type"], 16) in MBR_EXT]
+        if ext:
+            why = "it has an extended partition"
+            at, n, seen = ext[0]["start"], 5, set()
+            while at not in seen and n < 64 and at + 512 <= size:       # each logical one has a small table of its own, which points to the next
+                seen.add(at)
+                b = os.pread(fd, 512, at)
+                if b[510:] != b"\x55\xaa":
+                    break
+                raw += b
+                t, a, c = b[450], *struct.unpack_from("<II", b, 454)
+                if t and c:
+                    parts.append({"n": n, "start": at + a * 512, "size": c * 512, "type": "%02x" % t, "name": "", "id": "%s-%02x" % (sig, n)})
+                    n += 1
+                t, a, c = b[466], *struct.unpack_from("<II", b, 470)
+                if t not in MBR_EXT or not c:
+                    break
+                at = ext[0]["start"] + a * 512
+            parts = [p for p in parts if p not in ext]
+    parts.sort(key=lambda p: p["start"])
+    if not parts:
+        raise Fail(400, "There are no partitions in it.")
+    end = 0
+    for p in parts:
+        if p["size"] <= 0 or p["start"] < max(end, 512):
+            raise Fail(400, "Its partition table is damaged (partitions overlap).")
+        end = p["start"] + p["size"]
+    if end > size:
+        raise Fail(400, "The image is cut short: its last partition ends at %s and the file is only %s." % (_hsize(end), _hsize(size)))
+    return {"table": table, "size": size, "id": sig, "raw": raw, "parts": parts, "why": why}
+
+
+def fat32_info(fd, at, size):
+    """What's needed of a FAT32 file system at this byte of a file -> dict, or None if it isn't one"""
+    b = os.pread(fd, 512, at)
+    if len(b) < 512 or b[510:] != b"\x55\xaa":
+        return None
+    ss, spc, rsv, nf, root, t16 = struct.unpack_from("<HBHBHH", b, 11)
+    f16, t32, fsz = struct.unpack_from("<H", b, 22)[0], struct.unpack_from("<I", b, 32)[0], struct.unpack_from("<I", b, 36)[0]
+    if ss != 512 or spc not in (1, 2, 4, 8, 16, 32, 64, 128) or not rsv or nf not in (1, 2) or root or f16 or t16 or not fsz or not t32 \
+            or t32 * 512 > size:
+        return None
+    data = t32 - rsv - nf * fsz
+    clusters = data // spc
+    if clusters < 1 or fsz * 128 < clusters + 2:
+        return None
+    return {"boot": b, "spc": spc, "rsv": rsv, "nf": nf, "fsz": fsz, "total": t32, "clusters": clusters, "data": rsv + nf * fsz,
+            "info": struct.unpack_from("<H", b, 48)[0], "back": struct.unpack_from("<H", b, 50)[0],
+            "active": (b[40] & 15) if b[40] & 0x80 else 0}
+
+
+def fat32_free(fd, at, f):
+    """Free clusters, counted in the table itself (the number the file system keeps is only a hint)."""
+    n = (f["clusters"] + 2) * 4
+    if n > FAT_SCAN:
+        return None
+    pos, done, free = at + (f["rsv"] + min(f["active"], f["nf"] - 1) * f["fsz"]) * 512, 0, 0
+    while done < n:
+        b = os.pread(fd, min(4 << 20, n - done), pos + done)
+        if not b or len(b) % 4:
+            return None
+        a = struct.unpack("<%dI" % (len(b) // 4), b)
+        free += sum(1 for x in (a if done else a[2:]) if not x & 0x0fffffff)      # (the first two entries aren't clusters)
+        done += len(b)
+    return free
+
+
+def _fat_label(b):
+    s = bytes(b).decode("latin-1").rstrip()
+    return "" if s == "NO NAME" or not s.isprintable() else s
+
+
+def img_fs(fd, p, size_min=True):
+    """What's in a partition of an image: adds "fs", "label", "uuid", "used" and "free" (None: not known), "min" (the smallest it can
+    be), "can" ("both", "grow" or "") and "why" it can't be resized."""
+    at, size = p["start"], p["size"]
+    b = os.pread(fd, 4096, at)
+    p.update(fs=None, label="", uuid="", used=None, free=None, min=size, can="", why="", dirty=False)
+    s = b[1024:2048]
+    if len(s) == 1024 and s[56:58] == b"\x53\xef":
+        def u32(o):
+            return struct.unpack_from("<I", s, o)[0]
+        ro, inc, hi = u32(100), u32(96), u32(96) & 0x80
+        bs = 1024 << min(u32(24), 6)
+        blocks = u32(4) | (u32(0x150) << 32 if hi else 0)
+        free = u32(12) | (u32(0x158) << 32 if hi else 0)
+        p["fs"] = "ext4" if inc & 0x2c0 or ro & 0x78 else "ext3" if u32(92) & 4 else "ext2"
+        p["label"], p["uuid"] = s[120:136].split(b"\0")[0].decode("utf-8", "replace"), str(uuid.UUID(bytes=s[104:120]))
+        if not 0 < blocks * bs <= size or free > blocks:
+            p["why"] = "its file system is damaged, or bigger than the partition"
+            return p
+        p["used"] = (blocks - free) * bs              # (with what the file system needs for itself, like GParted shows it)
+        p["free"] = size - p["used"]
+        p["bs"] = bs
+        p["dirty"] = not struct.unpack_from("<H", s, 58)[0] & 1 or bool(struct.unpack_from("<H", s, 58)[0] & 2) or bool(inc & 4)
+        if size_min:
+            need = ext_min(fd, at, bs)
+            if need is None:
+                p["why"] = "the tools on this Pi can't work with its file system (it may be damaged, or made by a newer system)"
+                return p
+            p["min"] = min(size, max(8 * MIB, -(-need // MIB) * MIB))
+        p["can"] = "both"
+        return p
+    f = fat32_info(fd, at, size)
+    if f:
+        p.update(fs="vfat", label=_fat_label(f["boot"][71:82]), uuid="%04X-%04X" % struct.unpack("<HH", f["boot"][67:71])[::-1], can="grow")
+        n = fat32_free(fd, at, f)
+        if n is not None:
+            p["free"] = n * f["spc"] * 512 + max(0, size - f["total"] * 512)
+            p["used"] = size - p["free"]
+        if f["boot"][42:44] != b"\0\0" or f["info"] in (0, 0xffff) or f["info"] >= f["rsv"]:
+            p.update(can="", why="its FAT32 file system is laid out in an unusual way")
+        return p
+    if b[510:512] == b"\x55\xaa" and b[54:59] in (b"FAT12", b"FAT16"):
+        p.update(fs="vfat", label=_fat_label(b[43:54]), why="it's an older kind of FAT (%s), which can't be resized here" % b[54:59].decode())
+    elif b[3:11] == b"NTFS    ":
+        p.update(fs="ntfs", why="NTFS in an image can't be resized here")
+    elif b[3:11] == b"EXFAT   ":
+        p.update(fs="exfat", why="exFAT can't be resized")
+    elif b[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
+        p.update(fs="swap", why="it's swap space")
+    elif b[:4] == b"hsqs":
+        p.update(fs="squashfs", why="its file system (squashfs) can't be resized")
+    elif b[:6] == b"LUKS\xba\xbe":
+        p.update(fs="crypto_LUKS", why="it's encrypted")
+    else:
+        p["why"] = "there's no file system in it that can be resized here"
+    return p
+
+
+def ext_min(fd, at, bs):
+    """The smallest an ext file system can be made (resize2fs's own number), in bytes, or None. -P only reads, and with -f it also
+    answers for one that wasn't shut down cleanly."""
+    exe = tool("resize2fs")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-f", "-P", "/proc/self/fd/%d?offset=%d" % (fd, at)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env={"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C"}, pass_fds=(fd,), timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(rb"minimum size of the filesystem:\s*(\d+)", r.stdout, re.I)
+    return int(m.group(1)) * bs if m else None
+
+
+def ext_grows(fd, at):
+    """Does the system in this ext partition already have the first-start growing (add_expand)? Nothing is written."""
+    exe = tool("debugfs")
+    if not exe:
+        return False
+    try:
+        r = subprocess.run([exe, "-R", "stat /etc/systemd/system/sysinit.target.wants/%s.service" % SD_EXP_NAME, "/proc/self/fd/%d?offset=%d" % (fd, at)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"PATH": TOOL_PATH, "LANG": "C", "LC_ALL": "C"},
+                           pass_fds=(fd,), timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"Inode:" in r.stdout
+
+
+def img_fp(t, st):
+    """Which image this is: its size, when it was last changed, its partition table and its file systems' IDs."""
+    h = hashlib.sha256(t["raw"])
+    h.update(json.dumps([st.st_size, st.st_mtime_ns, [[p["n"], p["start"], p["size"], p["fs"], p["uuid"], p["label"]] for p in t["parts"]]]).encode())
+    return h.hexdigest()[:32]
+
+
+def img_layout(fd, mins=True):
+    t, st = img_table(fd), os.fstat(fd)
+    for p in t["parts"]:
+        img_fs(fd, p, mins)
+    t["fp"] = img_fp(t, st)
+    return t
+
+
+def img_plan(t, want, trim=True):
+    """Where every partition goes when some get another size (want: {number: bytes}). The order stays. One that grows first
+    takes the space after it that no partition uses, and then moves the next ones along by whole MiBs; one that shrinks
+    pulls them back. trim: the image ends after the last one. -> ([{"n", "start", "size", "from", "old"}], bytes)"""
+    out, prev, old_prev = [], None, None
+    for p in t["parts"]:
+        start = p["start"]
+        if prev is not None:
+            d = prev - old_prev
+            start += -(-d // MIB * MIB) if d < 0 else -(-max(0, d - (p["start"] - old_prev)) // MIB) * MIB
+        size = int(want.get(p["n"], p["size"]))
+        out.append({"n": p["n"], "start": start, "size": size, "from": p["start"], "old": p["size"]})
+        prev, old_prev = start + size, p["start"] + p["size"]
+    end = out[-1]["start"] + out[-1]["size"]
+    if t["table"] == "gpt":
+        end = -(-end // MIB) * MIB + MIB              # the table's second copy goes at the end
+    if not trim and end <= t["size"]:
+        end = t["size"]
+    return out, end
+
+
+def img_need(t, plan, end, sparse):
+    """Room to make the new image next to the old one, at its fullest."""
+    if not sparse:                                    # (this kind of drive also writes the empty parts out)
+        return max([end] + [x["start"] + max(x["size"], x["old"]) for x in plan]) + (64 << 20)
+    by = {p["n"]: p for p in t["parts"]}
+    n = t["parts"][0]["start"] + (64 << 20)
+    for x in plan:
+        p = by[x["n"]]
+        n += p["used"] + max(0, x["size"] - x["old"]) // 50 if p["used"] is not None and str(p["fs"]).startswith("ext") and not p["dirty"] else p["size"]
+    return n
+
+
+def put_table(src, dst, t, plan, end):
+    """The original's partition table, with only the starts and sizes changed: disk ID, partition IDs, types, names and flags stay."""
+    m = bytearray(os.pread(src, 512, 0))
+    if t["table"] == "msdos":
+        for x in plan:
+            o = 446 + (x["n"] - 1) * 16
+            if (x["start"] + x["size"]) // 512 > 0xffffffff:
+                raise Fail(400, "This kind of partition table (MBR) can hold 2 TB at most.")
+            if (x["start"], x["size"]) != (x["from"], x["old"]):
+                m[o + 1:o + 4] = m[o + 5:o + 8] = b"\xfe\xff\xff"       # "too far for cylinders": the sector numbers count
+                struct.pack_into("<II", m, o + 8, x["start"] // 512, x["size"] // 512)
+        os.pwrite(dst, bytes(m), 0)
+        return
+    h = bytearray(os.pread(src, 512, 512))
+    hs, (elba, num, esz, _c) = struct.unpack_from("<I", h, 12)[0], struct.unpack_from("<QIII", h, 72)
+    e = bytearray(os.pread(src, num * esz, elba * 512))
+    for x in plan:
+        struct.pack_into("<QQ", e, (x["n"] - 1) * esz + 32, x["start"] // 512, (x["start"] + x["size"]) // 512 - 1)
+    struct.pack_into("<I", h, 88, zlib.crc32(bytes(e)) & 0xffffffff)
+    struct.pack_into("<Q", h, 32, end // 512 - 1)
+    h[16:20] = b"\0\0\0\0"
+    struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:hs])) & 0xffffffff)
+    os.pwrite(dst, bytes(m), 0)
+    os.pwrite(dst, bytes(h), 512)
+    os.pwrite(dst, bytes(e), elba * 512)
+    gpt_fit(dst, end)                                 # its second copy, at the new end
+
+
+def img_check(t, want):
+    """Can these partitions get these sizes? (want: {number: bytes}, only the ones that change)"""
+    by = {p["n"]: p for p in t["parts"]}
+    for n, size in want.items():
+        p = by.get(n)
+        if not p:
+            raise Fail(409, "Partition %d isn't in the image any more. Look at it again." % n)
+        if size == p["size"]:
+            continue
+        if not p["can"]:
+            raise Fail(400, "Partition %d can't be resized: %s." % (n, p["why"]))
+        if size % MIB or size < MIB:
+            raise Fail(400, "Choose a size in whole MB.")
+        if size < p["size"] and p["can"] != "both":
+            raise Fail(400, "Partition %d can only be made bigger." % n)
+        if size < p["min"]:
+            raise Fail(400, "The files on partition %d need at least %s. Choose a bigger size." % (n, _hsize(p["min"])))
+    end = img_plan(t, want)[1]
+    if end > 2 << 40:
+        raise Fail(400, "The image would be over 2 TB, which is the most it can be here.")
+
+
+def folder_fstype(fd):
+    """The kind of file system this open folder is on (empty: not known)"""
+    st, best = os.fstat(fd), ""
+    want = "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
+    for line in _sys("/proc/self/mountinfo").splitlines():
+        a = line.split(" - ")
+        if len(a) == 2 and a[0].split()[2] == want:
+            best = a[1].split()[0]
+    return best
+
+
 class SdJob:
     """One SD Imager job, in its own process."""
 
@@ -7612,36 +7957,40 @@ class SdJob:
             argv += ["--offset", str(start)]
         if size:
             argv += ["--sizelimit", str(size)]
-        _c, out = _sd_run(argv + ["/proc/%d/fd/%d" % (os.getpid(), fd)], quiet=True)
-        dev = out.strip().splitlines()[-1].strip()
-        self.loops.append(dev)
+        with _sd_hold():
+            _c, out = _sd_run(argv + ["/proc/%d/fd/%d" % (os.getpid(), fd)], quiet=True)
+            dev = out.strip().splitlines()[-1].strip()
+            self.loops.append(dev)
         return dev
 
     def unloop(self, dev):
         if dev in self.loops:
             for n in range(25):                       # (the kernel may still be letting go of it)
-                code, _o = _sd_run(["losetup", "-d", dev], ok=None, quiet=True)
-                if code == 0 or n == 24:
-                    break
+                with _sd_hold():                      # (let go of once only: its number may be another job's right after)
+                    code, _o = _sd_run(["losetup", "-d", dev], ok=None, quiet=True)
+                    if code == 0 or n == 24:
+                        self.loops.remove(dev)
+                        break
                 time.sleep(0.2)
-            self.loops.remove(dev)
 
     def mount(self, dev, opts, fs="ext4"):
         d = tempfile.mkdtemp(prefix="m-", dir=self.work)
-        _sd_run(["mount", "-t", fs, "-o", opts + ",nosuid,nodev,noexec", dev, d], quiet=True)
-        self.mnts.append(d)
+        with _sd_hold():
+            _sd_run(["mount", "-t", fs, "-o", opts + ",nosuid,nodev,noexec", dev, d], quiet=True)
+            self.mnts.append(d)
         return d
 
     def umount(self, d):
         if d in self.mnts:
             for n in range(25):
-                code, out = _sd_run(["umount", d], ok=None, quiet=True)
-                if code == 0:
-                    break
+                with _sd_hold():
+                    code, out = _sd_run(["umount", d], ok=None, quiet=True)
+                    if code == 0:
+                        self.mnts.remove(d)
+                        break
                 time.sleep(0.2)
             else:
                 raise Fail(500, "Couldn't unmount the image: " + out.strip()[-200:])
-            self.mnts.remove(d)
 
     def cleanup(self):
         for d in list(self.mnts):
@@ -7703,9 +8052,10 @@ class SdJob:
                 os.unlink(part, dir_fd=d)             # left behind by a power cut
         except FileNotFoundError:
             pass
-        fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
-        self.fds.append(fd)
-        self.part = (d, part)
+        with _sd_hold():
+            fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
+            self.fds.append(fd)
+            self.part = (d, part)
         return fd
 
     def own(self, fd):
@@ -7812,9 +8162,9 @@ class SdJob:
             return False
         return code == 0 or fix
 
-    def shrink_fs(self, fd, info, p, extra, auto):
-        """Make the last ext partition of the image as small as resize2fs allows, plus `extra` bytes. Steps and numbers as
-        in GParted: check, resize the file system, then move the partition's end. -> the image's new end (bytes)."""
+    def shrink_fs(self, fd, info, p, extra, auto, to=None):
+        """Make the last ext partition of the image as small as resize2fs allows, plus `extra` bytes (or exactly `to` bytes).
+        Steps and numbers as in GParted: check, resize the file system, then move the partition's end. -> the image's new end (bytes)."""
         dev = self.loop(fd, p["start"], p["size"])
         if not self.fsck(dev, True, "Checking the file system in the image"):
             raise Fail(500, "The file system in the image has errors that e2fsck couldn't repair.")
@@ -7830,7 +8180,15 @@ class SdJob:
         end = -(-(p["start"] + need + extra) // MIB) * MIB           # GParted rounds to a whole MiB too
         size = end - p["start"]
         _sd_say("  smallest size (resize2fs): %d blocks of %d = %s" % (int(m.group(1)), bs, _hsize(need)))
-        _sd_say("  plus free space: %s" % _hsize(extra))
+        if to:
+            if need > to + 64 * MIB:
+                raise Fail(400, "The files need at least %s. Choose a bigger size." % _hsize(-(-need // MIB) * MIB))
+            size = max(to, -(-need // MIB) * MIB)
+            end = p["start"] + size
+            if size > to:
+                self.warn("The partition is %s instead of %s, because its files need that much." % (_hsize(size), _hsize(to)))
+        else:
+            _sd_say("  plus free space: %s" % _hsize(extra))
         if size >= p["size"]:
             _sd_say("  that's no smaller than it is now (%s), so it stays as it is" % _hsize(p["size"]))
             self.unloop(dev)
@@ -7949,11 +8307,11 @@ class SdJob:
             self.umount(m)
 
     # -- comparing
-    def compare_trees(self, a, b, total):
+    def compare_trees(self, a, b, total, words=("the card", "the image", "The backup doesn't match the card: %s%s. The backup wasn't kept."), auto=None):
         """Every file, folder and link of the card (a) against the image (b): kind, owner, rights, size, time, contents."""
         bad, done, count, seen = [], 0, 0, {}
         ours = {"/etc/" + SD_EXP_NAME, "/etc/systemd/system/%s.service" % SD_EXP_NAME, "/etc/systemd/system/sysinit.target.wants",
-                "/etc/systemd/system/sysinit.target.wants/%s.service" % SD_EXP_NAME} if self.s.get("autoexpand") else set()
+                "/etc/systemd/system/sysinit.target.wants/%s.service" % SD_EXP_NAME} if (self.s.get("autoexpand") if auto is None else auto) else set()
 
         def xa(p):
             try:
@@ -7971,7 +8329,7 @@ class SdJob:
             for n in sorted(na ^ nb):
                 q = os.fsdecode(rel + b"/" + n)
                 if q not in ours:
-                    bad.append(q + (" isn't in the image" if n in na else " isn't on the card"))
+                    bad.append(q + (" isn't in " + words[1] if n in na else " isn't on " + words[0]))
             for n in sorted(na & nb):
                 q = rel + b"/" + n
                 name = os.fsdecode(q)
@@ -8010,7 +8368,7 @@ class SdJob:
         if bad:
             for l in bad:
                 _sd_say("  " + l)
-            raise Fail(500, "The backup doesn't match the card: %s%s. The backup wasn't kept." % (bad[0], " (and %d more)" % (len(bad) - 1) if len(bad) > 1 else ""))
+            raise Fail(500, words[2] % (bad[0], " (and %d more)" % (len(bad) - 1) if len(bad) > 1 else ""))
         _sd_say("  %d files, folders and links are the same" % count)
 
     def compare_bytes(self, a, b, at, n, base, total):
@@ -8169,12 +8527,7 @@ class SdJob:
         _sd_say("Saved %s (%s)" % (final, _hsize(size)))
 
     def fstype(self, dirfd):
-        st, best = os.fstat(dirfd), ""
-        want = "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
-        for line in _sys("/proc/self/mountinfo").splitlines():
-            a = line.split(" - ")
-            if len(a) == 2 and a[0].split()[2] == want:
-                best = a[1].split()[0]
+        best = folder_fstype(dirfd)
         if not best:
             code, out = _sd_run(["stat", "-f", "-c", "%T", "/proc/%d/fd/%d" % (os.getpid(), dirfd)], ok=None, quiet=True)
             best = {"ext2/ext3": "ext4"}.get(out.strip(), out.strip())
@@ -8395,11 +8748,282 @@ class SdJob:
             raise Fail(400, "The image's last partition isn't ext4.")
         self.space_note(_d)
         self.write_sidecar(_d, s["img"][-1], None)    # an old checksum doesn't fit any more, also if this is stopped part-way
-        end, need, _ch = self.shrink_fs(fd, info, p, s["extra"] * MIB, bool(s.get("autoexpand")))
+        end, need, _ch = self.shrink_fs(fd, info, p, s["extra"] * MIB, bool(s.get("autoexpand")), s.get("to"))
         after = self.cut(fd, info, end)
-        self.report(fd, need, s["extra"] * MIB)
+        self.report(fd, None if s.get("to") else need, None if s.get("to") else s["extra"] * MIB)
         _sd_say("#S %d" % after)
         _sd_say("%s: %s, was %s" % (s["img"][-1], _hsize(after), _hsize(before)))
+
+    # -- changing the partitions: always in a new image, made from the original, which is only read
+    def new_ext(self, src, fd, p, x, auto):
+        """An ext partition: its used blocks to the new place, then resized there. -> its final size"""
+        n = p["n"]
+        a = self.loop(src, p["start"], p["size"], ro=True)
+        head = self.ext_head(a)
+        ok = bool(head and head["clean"]) and self.fsck(a, False, "Checking partition %d (only reading)" % n)
+        _sd_step("Copying partition %d%s" % (n, " (the used space)" if ok else " (all of it)"))
+        os.ftruncate(fd, x["start"] + p["size"])
+        if ok:
+            def watch(out):
+                m = re.findall(rb"(\d+) / (\d+) blocks", out[-2000:])
+                if m:
+                    _sd_prog(int(m[-1][0]) * head["bs"], int(m[-1][1]) * head["bs"])
+            _sd_run(["e2image", "-r", "-a", "-p", "-O", str(x["start"]), a, "/proc/%d/fd/%d" % (os.getpid(), fd)], watch=watch)
+            os.ftruncate(fd, x["start"] + p["size"])  # (e2image cuts the file off after the last block it wrote)
+        else:
+            self.dirty.append(n)
+            self.shift(src, fd, p["start"], x["start"], p["size"])
+        self.unloop(a)
+        size = x["size"]
+        if ok and size == p["size"] and not auto:
+            return size
+        dev = self.loop(fd, x["start"], p["size"])
+        if not self.fsck(dev, True, "Checking the copy of partition %d" % n):
+            raise Fail(500, "The file system in partition %d has errors that e2fsck couldn't repair." % n)
+        if auto:
+            self.add_expand(dev, True)
+        if size < p["size"]:
+            _c, out = _sd_run(["resize2fs", "-P", dev])
+            m = re.search(r"minimum size of the filesystem:\s*(\d+)", out, re.I)
+            if not m:
+                raise Fail(500, "resize2fs didn't say how small the file system can be.")
+            need = -(-int(m.group(1)) * self.ext_head(dev)["bs"] // MIB) * MIB
+            if need > size + 64 * MIB:
+                raise Fail(400, "The files on partition %d need at least %s. Choose a bigger size." % (n, _hsize(need)))
+            if need > size:                           # (a repair, or the first-start growing, took a little)
+                self.warn("Partition %d is %s instead of %s, because its files need that much." % (n, _hsize(need), _hsize(size)))
+                size = min(need, p["size"])
+
+        def watch2(out):
+            t = out.rsplit(b"Begin pass", 1)[-1]
+            c, d = t.count(b"X"), t.rsplit(b"\n", 1)[-1].count(b"-")
+            if c:
+                _sd_prog(min(c, 40), max(c + d, 40))
+        if size != p["size"]:
+            _sd_step("%s partition %d to %s" % ("Shrinking" if size < p["size"] else "Growing", n, _hsize(size)))
+            if size > p["size"]:
+                self.unloop(dev)
+                os.ftruncate(fd, x["start"] + size)
+                dev = self.loop(fd, x["start"], size)
+            _sd_run(["resize2fs", "-p", dev, "%dK" % (size // 1024)], watch=watch2)
+        if not self.fsck(dev, True, "Checking partition %d again" % n):
+            raise Fail(500, "The file system in partition %d has errors after the change." % n)
+        self.unloop(dev)
+        return size
+
+    def new_fat(self, src, fd, p, x):
+        """A FAT32 partition made bigger: the same file system with a longer table, so every file keeps its place in it, and
+        its ID, label and cluster size stay (what a Pi starts from doesn't change)."""
+        f = fat32_info(src, p["start"], p["size"])
+        if not f:
+            raise Fail(500, "Partition %d isn't the FAT32 it was." % p["n"])
+        _sd_step("Making partition %d bigger (%s)" % (p["n"], _hsize(x["size"])))
+        total, fsz = min(x["size"] // 512, 0xffffffff), f["fsz"]
+        while True:
+            clusters = (total - f["rsv"] - f["nf"] * fsz) // f["spc"]
+            need = -(-(clusters + 2) // 128)
+            if need <= fsz:
+                break
+            fsz = need
+        if clusters > 0x0ffffff4:
+            raise Fail(400, "Partition %d can't be made that big: its FAT32 has too small clusters for it. Choose a smaller size." % p["n"])
+        os.ftruncate(fd, x["start"] + x["size"])
+        a, b, keep = p["start"], x["start"], (f["clusters"] + 2) * 4
+        self.shift(src, fd, a, b, f["rsv"] * 512)
+        for i in range(f["nf"]):
+            self.shift(src, fd, a + (f["rsv"] + i * f["fsz"]) * 512, b + (f["rsv"] + i * fsz) * 512, keep)
+        data = f["rsv"] + f["nf"] * fsz
+        self.shift(src, fd, a + f["data"] * 512, b + data * 512, f["clusters"] * f["spc"] * 512)
+        for at in [0] + ([f["back"]] if 0 < f["back"] < f["rsv"] else []):       # the first sector and its spare copy
+            s = bytearray(os.pread(fd, 512, b + at * 512))
+            if s[510:] != b"\x55\xaa" or s[11:32] != f["boot"][11:32]:
+                continue
+            struct.pack_into("<I", s, 32, total)
+            struct.pack_into("<I", s, 36, fsz)
+            if struct.unpack_from("<I", s, 28)[0] == a // 512:
+                struct.pack_into("<I", s, 28, b // 512)
+            os.pwrite(fd, bytes(s), b + at * 512)
+            i = bytearray(os.pread(fd, 512, b + (at + f["info"]) * 512))
+            if i[:4] == b"RRaA" and i[484:488] == b"rrAa" and at + f["info"] < f["rsv"]:
+                n = struct.unpack_from("<I", i, 488)[0]
+                if n <= f["clusters"]:
+                    struct.pack_into("<I", i, 488, n + clusters - f["clusters"])
+                    os.pwrite(fd, bytes(i), b + (at + f["info"]) * 512)
+        self.fats[p["n"]] = (f, fsz)
+
+    def shift(self, src, dst, a, b, n):
+        """n bytes from src at a to dst at b, skipping empty stretches"""
+        done, zero = 0, bytes(1 << 20)
+        while done < n:
+            c = os.pread(src, min(1 << 20, n - done), a + done)
+            if not c:
+                raise Fail(500, "The image couldn't be read at %s." % _hsize(a + done))
+            if c != zero[:len(c)]:
+                o = 0
+                while o < len(c):
+                    o += os.pwrite(dst, c[o:], b + done + o)
+            done += len(c)
+            _sd_prog(done, n)
+
+    def same_bytes(self, x, a, y, b, n):
+        done = 0
+        while done < n:
+            k = min(1 << 20, n - done)
+            c = os.pread(x, k, a + done)
+            if len(c) != k or c != os.pread(y, k, b + done):
+                return False
+            done += k
+            _sd_prog(done, n)
+        return True
+
+    def edit(self):
+        """Another size for some partitions of an image, the first-start growing, or both, in a new file."""
+        s = self.s
+        d, src = self.open_img(s["img"])
+        name, st = s["img"][-1], os.fstat(src)
+        _sd_step("Checking it's still the image you were shown")
+        t = img_layout(src)
+        if t["fp"] != s["fp"]:
+            raise Fail(409, "The image changed since the page showed it, so nothing was done. Look at it again.")
+        if t["why"]:
+            raise Fail(400, "Its partitions can't be moved to a new image, because %s." % t["why"])
+        by, want = {p["n"]: p for p in t["parts"]}, {int(k): int(v) for k, v in s["sizes"].items()}
+        img_check(t, want)
+        last = t["parts"][-1]
+        auto = bool(s.get("autoexpand"))
+        if auto and not str(last["fs"]).startswith("ext"):
+            raise Fail(400, "The image's last partition isn't ext4, so it can't grow by itself on the first start.")
+        plan, end = img_plan(t, want)
+        out = self.folder(s["out"][:-1])
+        final, replace = s["out"][-1], bool(s.get("replace"))
+        if not replace:
+            self.free_name(out, final)
+        vfs, fst = os.fstatvfs(out), self.fstype(out)
+        need, room = img_need(t, plan, end, fst in SD_SPARSE_FS), vfs.f_bavail * vfs.f_frsize
+        if fst in ("vfat", "msdos") and need - (64 << 20) >= 4 << 30:
+            raise Fail(400, "The drive you save to is FAT32, which can't hold files over 4 GB. Save to an ext4, NTFS or exFAT drive.")
+        if need > room:
+            raise Fail(507, "There isn't enough room for the new image: it needs about %s and %s is free. Nothing was changed." % (_hsize(need), _hsize(room)))
+        fd = self.new_part(out, final)
+        self.dirty, self.fats = [], {}
+        first = t["parts"][0]["start"]
+        _sd_step("Copying the start of the image")
+        os.ftruncate(fd, first)
+        self.shift(src, fd, 0, 0, first)
+        prev = None
+        for i, p in enumerate(t["parts"]):
+            plan, _end = img_plan(t, want)            # (again: one that had to be a little bigger moves the next ones)
+            x = plan[i]
+            if prev:                                  # the small space before it, which some boards start from
+                q, y = prev
+                gap = min(p["start"] - q["start"] - q["size"], x["start"] - y["start"] - y["size"])
+                if 0 < gap <= IMG_GAP:
+                    os.ftruncate(fd, x["start"])
+                    self.shift(src, fd, q["start"] + q["size"], y["start"] + y["size"], gap)
+            if str(p["fs"]).startswith("ext") and p["can"]:
+                got = self.new_ext(src, fd, p, x, auto and p is last)
+                if got != x["size"]:
+                    want[p["n"]] = x["size"] = got
+            elif x["size"] != p["size"]:
+                self.new_fat(src, fd, p, x)
+            else:
+                _sd_step("Copying partition %d" % p["n"])
+                os.ftruncate(fd, x["start"] + x["size"])
+                self.shift(src, fd, p["start"], x["start"], p["size"])
+            os.ftruncate(fd, x["start"] + x["size"])  # nothing of a bigger copy stays behind it
+            prev = (p, x)
+        plan, end = img_plan(t, want)
+        _sd_step("Writing the partition table")
+        os.ftruncate(fd, end)
+        put_table(src, fd, t, plan, end)
+        os.fsync(fd)
+        self.check_new(src, fd, t, plan, auto)
+        self.report(fd)
+        side = self.sidecar(d, name) is not None
+        digest = self.hash(fd, "Working out the checksum") if side else None
+        now = os.fstat(src)
+        if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            raise Fail(409, "The image was changed by something else while it was being copied, so the new one wasn't kept.")
+        self.own(fd)
+        try:
+            os.fchmod(fd, stat.S_IMODE(st.st_mode) & 0o777)
+        except OSError:
+            pass                                      # (FAT and exFAT have no permissions)
+        os.fsync(fd)
+        for x in (signal.SIGTERM, signal.SIGINT):     # from here it's a moment, and it's one step: Stop comes too late
+            signal.signal(x, signal.SIG_IGN)
+        if replace:
+            try:
+                at = os.stat(name, dir_fd=out, follow_symlinks=False)
+            except FileNotFoundError:
+                at = None
+            if not at or (at.st_dev, at.st_ino) != (st.st_dev, st.st_ino):
+                raise Fail(409, "Another file is called %s now, so it wasn't replaced. The new image wasn't kept." % name)
+        else:
+            self.free_name(out, final)
+        self.write_sidecar(out, final, None)          # (one that's left of an older image would no longer fit)
+        os.rename(self.part[1], final, src_dir_fd=out, dst_dir_fd=out)
+        self.part = None
+        self.write_sidecar(out, final, digest)
+        os.fsync(out)
+        _sd_say("#S %d" % end)
+        _sd_say("Saved %s (%s)" % (final, _hsize(end)))
+
+    def free_name(self, d, name):
+        try:
+            os.stat(name, dir_fd=d, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise Fail(409, "%s is already there. Choose another name." % name)
+
+    def check_new(self, src, fd, t, plan, auto):
+        """Is everything of the original in the new image, and is it where its table says?"""
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)               # read it back, not what's still in memory
+        got = img_layout(fd, False)
+        if [(p["n"], p["start"], p["size"], p["type"], p["id"], p["name"], p["fs"], p["uuid"], p["label"]) for p in got["parts"]] != \
+                [(p["n"], x["start"], x["size"], p["type"], p["id"], p["name"], p["fs"], p["uuid"], p["label"]) for p, x in zip(t["parts"], plan)] \
+                or got["id"] != t["id"]:
+            raise Fail(500, "The new image's partitions aren't what they should be. It wasn't kept.")
+        bad = "The new image doesn't match the original (partition %d is different). It wasn't kept."
+        for p, x in zip(t["parts"], plan):
+            n = p["n"]
+            if str(p["fs"]).startswith("ext") and p["can"]:
+                b = self.loop(fd, x["start"], x["size"], ro=True)
+                if not self.fsck(b, False, "Checking partition %d of the new image" % n):
+                    raise Fail(500, "Partition %d of the new image has file system errors. It wasn't kept." % n)
+                if n in self.dirty:
+                    self.warn("Partition %d wasn't shut down cleanly, so it was copied whole and repaired in the new image. Its files weren't compared one by one." % n)
+                else:
+                    _sd_step("Comparing every file on partition %d with the original" % n)
+                    a = self.loop(src, p["start"], p["size"], ro=True)
+                    ma, mb = self.mount(a, "ro,noload"), self.mount(b, "ro,noload")
+                    self.compare_trees(ma, mb, p["used"], ("the original", "the new image", "The new image doesn't match the original: %s%s. It wasn't kept."),
+                                       auto and p is t["parts"][-1])
+                    self.umount(mb)
+                    self.umount(ma)
+                    self.unloop(a)
+                self.unloop(b)
+                continue
+            _sd_step("Comparing partition %d with the original" % n)
+            if n not in self.fats:
+                if not self.same_bytes(src, p["start"], fd, x["start"], p["size"]):
+                    raise Fail(500, bad % n)
+                continue
+            f, fsz = self.fats[n]                     # the table and the files, each at their new place
+            for i in range(f["nf"]):
+                if not self.same_bytes(src, p["start"] + (f["rsv"] + i * f["fsz"]) * 512, fd, x["start"] + (f["rsv"] + i * fsz) * 512, (f["clusters"] + 2) * 4):
+                    raise Fail(500, bad % n)
+            if not self.same_bytes(src, p["start"] + f["data"] * 512, fd, x["start"] + (f["rsv"] + f["nf"] * fsz) * 512, f["clusters"] * f["spc"] * 512):
+                raise Fail(500, bad % n)
+            if tool("fsck.fat"):
+                b = self.loop(fd, x["start"], x["size"], ro=True)
+                a = self.loop(src, p["start"], p["size"], ro=True)
+                was, _o = _sd_run(["fsck.fat", "-n", a], ok=None, quiet=True)
+                now, _o = _sd_run(["fsck.fat", "-n", b], ok=None)
+                self.unloop(a)
+                self.unloop(b)
+                if now and not was:
+                    raise Fail(500, "Partition %d of the new image has file system errors. It wasn't kept." % n)
 
     def space_note(self, d):
         v = os.fstatvfs(d)
@@ -8408,6 +9032,8 @@ class SdJob:
 
     def img_ext(self, fd):
         _sd_step("Reading the image's partitions")
+        if self.s.get("fp") and img_layout(fd, False)["fp"] != self.s["fp"]:
+            raise Fail(409, "The image changed since the page showed it, so nothing was done. Look at it again.")
         dev = self.loop(fd, ro=True)
         info = self.layout(dev)
         self.unloop(dev)
@@ -8556,8 +9182,9 @@ def sdimg_job_main(spec):
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        j = SdJob(spec)
-        getattr(j, {"backup": "backup", "restore": "restore", "shrink": "shrink", "expand": "expand", "verify": "verify"}[spec["op"]])()
+        with _sd_hold():
+            j = SdJob(spec)
+        getattr(j, {"backup": "backup", "restore": "restore", "shrink": "shrink", "expand": "expand", "edit": "edit", "verify": "verify"}[spec["op"]])()
         code = 0
     except SdStop:
         code = 143
@@ -8784,6 +9411,7 @@ def sdimg_run(j):
         elif j["cancel"] or p.returncode in (143, -15):
             end = "cancelled"
             j["error"] = ("Stopped. The card is incomplete now: restore an image to it again before you use it." if j["op"] == "restore" and SD_WRITING in "\n".join(buf)
+                          else "Stopped. The original image wasn't touched, and nothing was left behind." if j["op"] == "edit"
                           else "Stopped. The image can still be used, but it may already have been changed." if j["op"] in ("shrink", "expand")
                           else "Stopped. Nothing was left behind.")
         elif not j.get("error"):
@@ -12980,7 +13608,7 @@ class H(BaseHTTPRequestHandler):
                   "services": self.api_services, "services/status": self.api_service_status,
                   "accounts": self.api_accounts, "storage": self.api_storage, "disk/layout": self.api_disk_layout,
                   "image/status": self.api_image_status,
-                  "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "isoimager/info": self.api_isoimg_info,
+                  "ventoy/info": self.api_ventoy_info, "ventoy/disk": self.api_ventoy_disk, "sdimg/info": self.api_sdimg_info, "sdimg/layout": self.api_sdimg_layout, "isoimager/info": self.api_isoimg_info,
                   "versions/check": self.api_versions_check, "versions/job": self.api_versions_job, "versions/checknow": self.api_versions_checknow, "versions/changes": self.api_versions_changes,
                   "net/state": self.api_net_state, "net/job": self.api_net_job, "storage/power": self.api_disk_power, "ssh": self.api_ssh, "ssh/backup/get": self.api_ssh_backup_get,
                   "ssh/key/get": self.api_ssh_key_get, "ssh/key/public": self.api_ssh_key_public}.get(ep)
@@ -13717,6 +14345,34 @@ class H(BaseHTTPRequestHandler):
     def api_sdimg_info(self):
         return self._json(200, sdimg_info())
 
+    def api_sdimg_layout(self):
+        """The partitions in an image, with what's used and free in each. Only reads the file, with your own rights to it."""
+        _img, parts = _sdimg_file(self._q("p"), (".img",), "an image")
+        with Entry(parts) as en:
+            fd = os.open(en.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=en.dfd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise Fail(400, "That isn't a regular file.")
+                t, vfs, fst = img_layout(fd), os.fstatvfs(en.dfd), folder_fstype(en.dfd)
+                last = t["parts"][-1]
+                grows = last["can"] == "both" and ext_grows(fd, last["start"])
+            finally:
+                os.close(fd)
+        keep = ("n", "start", "size", "fs", "label", "name", "id", "uuid", "used", "free", "min", "can", "why", "dirty")
+        return self._json(200, {"p": rel_str(parts), "name": parts[-1], "size": t["size"], "table": t["table"], "fp": t["fp"], "why": t["why"], "grows": grows,
+                                "parts": [{k: p[k] for k in keep} for p in t["parts"]],
+                                "room": {"free": vfs.f_bavail * vfs.f_frsize, "sparse": fst in SD_SPARSE_FS, "fat32": fst in ("vfat", "msdos")}})
+
+    def _img_sizes(self, d):
+        z = d.get("sizes") or {}
+        try:
+            z = {int(k): int(v) for k, v in z.items()}
+        except (AttributeError, TypeError, ValueError):
+            raise Fail(400, "Bad request.")
+        if len(z) > 128 or any(not 0 < k < 1025 or not 0 < v < 1 << 50 for k, v in z.items()):
+            raise Fail(400, "Bad request.")
+        return z
+
     def api_sdimg_start(self, d):
         if not ADMIN:
             raise Fail(403, "SD Imager needs admin mode. Unlock admin first.")
@@ -13756,16 +14412,35 @@ class H(BaseHTTPRequestHandler):
                 raise Fail(400, "The image is on %s itself, which would be erased. Copy it to another drive first." % disk["name"], noAdmin=True)
             spec.update(img=parts, expand=bool(d.get("expand", True)), verify=bool(d.get("verify", True)))
             src, dest = "/" + "/".join(parts), disk["name"]
-        elif op in ("shrink", "expand"):
+        elif op in ("shrink", "expand", "edit"):
             img, parts = _sdimg_file(d.get("img"), (".img",), "an image")
             with lock:
-                if any(j.get("img") == img and j["state"] == "running" for j in images.values()):
+                if any(img in (j.get("img"), j.get("out")) and j["state"] == "running" for j in images.values()):
                     raise Fail(409, "Another job is using that image.")
-            st = os.stat(os.path.dirname(img))
+            st = os.stat(img if op == "edit" else os.path.dirname(img), follow_symlinks=False)
             spec.update(img=parts, uid=st.st_uid, gid=st.st_gid)
+            fp = str(d.get("fp") or "")
+            if fp and not re.match(r"^[0-9a-f]{32}\Z", fp) or op == "edit" and not fp:
+                raise Fail(400, "Bad request.")
+            spec["fp"] = fp
             if op == "shrink":
                 spec["extra"] = _sdimg_extra(d)
+                if d.get("size") is not None:
+                    if type(d["size"]) is not int or not MIB <= d["size"] < 1 << 50:
+                        raise Fail(400, "Bad request.")
+                    spec["to"] = d["size"]
             src = "/" + "/".join(parts)
+            if op == "edit":
+                spec.update(sizes=self._img_sizes(d), replace=bool(d.get("replace")))
+                if not spec["sizes"] and not spec["autoexpand"]:
+                    raise Fail(400, "Nothing would change.")
+                name = parts[-1] if spec["replace"] else clean_name(str(d.get("name") or ""))
+                if not name.lower().endswith(".img"):
+                    raise Fail(400, "The new image's name should end in .img.")
+                spec["out"] = parts[:-1] + [name]
+                dest = "/" + "/".join(spec["out"])
+                if not spec["replace"] and os.path.lexists(os.path.join(ROOT, *spec["out"])):
+                    raise Fail(409, "%s is already there. Choose another name%s." % (name, ", or Replace" if name == parts[-1] else ""), noAdmin=True)
         else:
             _img, parts = _sdimg_file(d.get("img"), SDIMG_IMG_EXT, "an image")
             spec["img"] = parts
@@ -13775,6 +14450,12 @@ class H(BaseHTTPRequestHandler):
                     raise Fail(400, "The image is on %s itself. Choose the card it was written to or made from." % disk2["name"], noAdmin=True)
                 spec["dev"] = disk2["name"]
             src = "/" + "/".join(parts)
+        _not_updating()
+        made = os.path.join(ROOT, *spec["out"]) if spec.get("out") else None
+        if made:
+            with lock:
+                if any(j.get("out") == made and j["state"] == "running" for j in images.values()):
+                    raise Fail(409, "Another job is saving an image with that name.")
         dk = disk or disk2
         if dk:                                           # read or written as a whole, so nothing may change on it meanwhile
             _take(dk, "SD Imager is using it", use="used")
@@ -13783,7 +14464,7 @@ class H(BaseHTTPRequestHandler):
         j = {"id": jid, "kind": "sdimg", "op": op, "dev": disk and disk["name"], "dev2": disk2 and disk2["name"], "src": src, "dest": dest,
              "state": "running", "phase": "Starting\u2026", "done": 0, "total": 0, "written": 0, "speed": 0, "steps": 0, "warnings": [],
              "error": None, "verify": False, "sha256": None, "cancel": False, "log": "", "pct": None, "unit": "pfm-sdimager-" + jid,
-             "started": time.time(), "ended": None, "spec": spec, "img": os.path.join(ROOT, *spec["img"]) if spec.get("img") else None}
+             "started": time.time(), "ended": None, "spec": spec, "img": os.path.join(ROOT, *spec["img"]) if spec.get("img") else None, "out": made}
         with lock:
             image_prune(time.time())
             images[jid] = j
@@ -13867,7 +14548,7 @@ class H(BaseHTTPRequestHandler):
                                       "step", "item", "pct", "done", "total", "items", "itemsDone", "fails")}
 
     def api_versions_checknow(self, d=None):
-        """Check for updates on the Versions card (POST), and how far that is (GET). It needs no admin password: all it can do
+        """Check for updates on the Versions card, or Check now in Settings (POST), and how far that is (GET). It needs no admin password: all it can do
         is ask GitHub for version numbers and have apt read its lists again, and not while anything else is running."""
         if not ADMIN:
             raise Fail(503, "The admin helper isn't running.")

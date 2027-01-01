@@ -5,6 +5,56 @@ button) to show what's new before you update. Every new version adds its part at
 `## x.y.z` heading: first **Bug fixes**, then **Changes**, and under each one the parts of Pi-Manager in the order of the
 menu, with everything about a part together.
 
+## 2.30.0 (resize partitions by dragging, in images and on drives, with used, free and unallocated space)
+
+**Bug fixes**
+
+- **Versions**
+  - Updating Pi-Manager while SD Imager or ISOImager was working on an image file cut that off half-way. 2.29.4 only
+    prevented it when a drive was in use. The update is now refused until the job is finished.
+- **Partition Manager**
+  - On a phone, the chosen partition had two lines beside it.
+- **SD Imager**
+  - Stopping a job at just the wrong moment could leave its image attached to the Pi until the next restart.
+  - On a phone, a job's running time could split over two lines.
+- **General**
+  - On the sign-in page, "Keep me signed in" sat right against the button.
+  - After typing the admin password for one change to a drive or image, starting another within a few seconds was
+    refused. It now asks for the password again.
+
+**Changes**
+
+- **Storage**
+  - Space that's in no partition is now called "unallocated", as in GParted.
+- **Partition Manager**
+  - The **used**, **free** and **unallocated** space is shown with sizes, for the whole drive and for each partition, and
+    changes along while you resize. Where the used space isn't known (NTFS that isn't mounted, for example), it says so.
+  - To resize an ext4 or NTFS partition, drag its edge in the bar, use the slider, or type a size. This replaces the
+    **Resize** button. The change waits in the list, as before.
+  - **Undo last** keeps the partition you were working on chosen.
+- **SD Imager**
+  - New: **Edit image**. It shows the partitions in an image, with the used, free and unallocated space, and changes
+    their sizes the same way. FAT32 (the boot partition) can be made bigger, ext4 bigger or smaller, and what comes after
+    it moves along.
+  - Quick choices: make the system as small as its files allow plus the free space you pick, a boot partition of 256 MB,
+    512 MB or 1 GB, cut off unused space at the end, and grow to fill the card on first boot.
+  - The changes go into a new image, which is checked and compared with the original before it gets its name. You can
+    also let it replace the original, or make smaller changes in the image itself.
+  - It takes the place of the **Shrink** and **Auto-expand** tabs. Everything they did is in it.
+
+## 2.29.5 (check for updates in Settings, a notice on the drive tools that aren't fully tested)
+
+**Changes**
+
+- **Settings**
+  - The **Updates** tab lists the updates the last check found, each with the version you have and the new one, and says
+    when that check was. It's the same list as on the Versions card.
+  - **Check now** looks for updates right there. It installs nothing: that's still **Update** on the Versions card, and
+    a link takes you to it.
+- **General**
+  - Partition Manager, SD Imager, ISOImager and Ventoy now say at the top of their page that they're experimental, what
+    hasn't been fully tested, and what to watch out for.
+
 ## 2.29.4 (safer drive tools, choose when Pi-Manager checks for updates, a tidier changelog)
 
 **Bug fixes**
@@ -48,6 +98,8 @@ menu, with everything about a part together.
   - Stopping a write said that everything was cleaned up. It now says that the stick is incomplete.
 - **Ventoy**
   - It now stops if the stick is swapped just before it's written.
+- **General**
+  - Versions 2.29.3 and older could erase the wrong drive or partition, so update before using the drive tools.
 
 **Changes**
 

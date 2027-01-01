@@ -7,6 +7,7 @@
     admin: 0, adminAt: 0, adminAvailable: false, view: '', hist: { cpu: [], temp: [] }, poll: null,
     selecting: false, sel: new Set(), entries: [], listed: null,
     pr: { timer: null, data: null, sort: 'name', desc: false, paused: false, view: 'procs', svc: null } };
+  var ONCE_ENDS = /^((ventoy|sdimg|isoimager)\/start|ventoy\/download|disk\/apply|versions\/(isoimager|install|update|ventoy|self))$/;      // (the same as on the Pi)
   var ONCE = { on: false, last: 0, busy: 0 };   // admin unlocked for one change only (see unlockAdmin)
   var SVGNS = 'http://www.w3.org/2000/svg';
 
@@ -183,7 +184,10 @@
   var TOUCH = (navigator.maxTouchPoints || 0) > 1;
   function api(ep, body, opts) {
     if (!ONCE.on || ep === 'admin/lock') return api1(ep, body, opts);
-    var post = body !== undefined, done = function () { ONCE.busy--; if (post) ONCE.last = Date.now(); };
+    var post = body !== undefined, done = function () {
+      ONCE.busy--; if (post) ONCE.last = Date.now();
+      if (post && ONCE.on && ONCE_ENDS.test(ep)) onceLock();                 // the Pi has ended it already: the next change asks again
+    };
     ONCE.busy++;
     return api1(ep, body, opts).then(function (d) { done(); return d; }, function (e) { done(); throw e; });
   }
@@ -762,7 +766,8 @@
     if (/^settings(\/(users|updates|session))?$/.test(h)) { subTabs(ST, h.split('/')[1] || 'account'); setView('settings'); return; }
     if (h === 'imgw') { location.replace('#ventoy'); return; }        // Image Writer's old address (before 2.22.9)
     if (h === 'storage' || h === 'parts' || h === 'ventoy') { setView(h); return; }
-    if (/^sdimg(\/(backup|restore|shrink|expand|verify))?$/.test(h)) { sdSub(h.split('/')[1] || 'backup'); setView('sdimg'); return; }
+    if (/^sdimg\/(shrink|expand)$/.test(h)) { history.replaceState(null, '', '#sdimg/edit'); lastHash = location.hash; h = 'sdimg/edit'; }       // (their own tabs up to 2.29.5)
+    if (/^sdimg(\/(backup|restore|edit|verify))?$/.test(h)) { sdSub(h.split('/')[1] || 'backup'); setView('sdimg'); barPaint(); return; }
     if (/^isoimager(\/(write|verify|create|backup))?$/.test(h)) { isoSub(h.split('/')[1] || 'write'); setView('isoimager'); return; }
     if (h.indexOf('edit/') === 0) openEditor(h.slice(5));
     else list(h.replace(/^\/+/, '').replace(/\/+$/, ''));
@@ -793,7 +798,7 @@
   function barPaint() {
     var box = $('applyBar'), u = !S.csrf ? null : UNSAVED.filter(function (x) { return x.items && x.keeps(location.hash) && barCount(x) > 0; })[0] || null;
     BAR.u = u;
-    box.hidden = !u; document.body.classList.toggle('has-applybar', !!u);
+    box.hidden = !u || PE.on; document.body.classList.toggle('has-applybar', !!u);          // (not while a size is dragged: it could come up under the finger)
     if (!u) return;
     var n = barCount(u), x = $('applyExtra'), ol = $('applyList'), t = n + ' ' + u.name + (n === 1 ? ' change' : ' changes') + (u.where ? u.where() : '') + ' not applied yet';
     if ($('applyTxt').textContent !== t) $('applyTxt').textContent = t;                // (read out only when it says something new)
@@ -1495,6 +1500,7 @@
 
   // ---------------------------------------------------------------- drives: storage, partition manager, image writer
   var DV = { data: null, timer: null, view: '', sel: null, layout: null, job: null, jobTimer: null, img: null };
+  var MIB = 1048576;
   var FS_COLOR = { ext4: '#5b9bff', ext3: '#5b9bff', ext2: '#5b9bff', vfat: '#3fb950', exfat: '#e0af68', ntfs: '#bb9af7', swap: '#f18a59',
     btrfs: '#7dcfff', xfs: '#7dcfff', iso9660: '#f7768e' };
   var KIND = { sd: 'SD card', usb: 'USB drive', nvme: 'NVMe drive', sata: 'SATA drive', image: 'Image file', virtual: 'Virtual disk', disk: 'Drive' };
@@ -1569,8 +1575,8 @@
     if (v === 'sdimg') { sdLoad(); sdPollJobs(); }
     if (v === 'isoimager') { isoLoad(); isoPollJobs(); }
     if (!DV.timer) DV.timer = setInterval(function () {               // notice drives being plugged in or removed
-      if (document.hidden || !S.csrf || !DV.view || menuFrom || tipOpen || !$('dop').hidden) return;
-      driveLoad().then(function (d) { if (d) driveRender(true); });
+      if (document.hidden || !S.csrf || !DV.view || PE.on || menuFrom || tipOpen || !$('dop').hidden) return;
+      driveLoad().then(function (d) { if (d && !PE.on) driveRender(true); });
     }, 8000);
   }
   function driveHide() { DV.view = ''; if (DV.timer) { clearInterval(DV.timer); DV.timer = null; } }
@@ -1661,7 +1667,7 @@
       card.appendChild(diskFree(k));
       card.appendChild(diskBar(k, false));
       var tb = el('table', { cls: 'ptable2' }), body = el('tbody');
-      if (!k.parts.length) body.appendChild(el('tr', {}, [el('td', { cls: 'muted', text: k.pttype ? 'No partitions yet.' : 'Not partitioned. Use the Partition Manager to set it up.' })]));
+      if (!k.parts.length) body.appendChild(el('tr', {}, [el('td', { cls: 'muted', text: k.pttype ? 'No partitions yet.' : 'No partitions on it yet. Use the Partition Manager to set it up.' })]));
       k.parts.forEach(function (p) {
         var tr = el('tr', {}, partCells(p, k.name));
         var a = el('td', { cls: 'acts' });
@@ -1685,7 +1691,7 @@
     var unpart = k.free.reduce(function (a, f) { return a + (f.size >= 16 * 1048576 ? f.size : 0); }, 0);
     if (!m.length) {
       box.appendChild(el('div', { cls: 'df-n muted', text: 'Free space: not known' }));
-      box.appendChild(el('div', { cls: 'df-sub', text: (k.parts.length ? 'Mount a partition to see how much room is left on it.' : 'Nothing is stored on it yet.') + (unpart ? ' ' + fmt(unpart) + ' isn\u2019t partitioned.' : '') }));
+      box.appendChild(el('div', { cls: 'df-sub', text: (k.parts.length ? 'Mount a partition to see how much room is left on it.' : 'Nothing is stored on it yet.') + (unpart ? ' ' + fmt(unpart) + ' is unallocated.' : '') }));
       return box;
     }
     var free = 0, total = 0, used = 0;
@@ -1694,39 +1700,26 @@
     box.appendChild(el('div', { cls: 'df-n' }, [el('b', { text: fmt(free) }), ' free']));
     box.appendChild(el('div', { cls: 'df-sub', text: fmt(used) + ' used of ' + fmt(total) + ' (' + pct + '%)' + (m.length > 1 ? ' across ' + m.length + ' mounted partitions' : '') }));
     if (m.length < k.parts.length) box.appendChild(el('div', { cls: 'df-sub', text: (k.parts.length - m.length) + (k.parts.length - m.length === 1 ? ' partition isn\u2019t' : ' partitions aren\u2019t') + ' mounted' }));
-    if (unpart) box.appendChild(el('div', { cls: 'df-sub', text: fmt(unpart) + ' isn\u2019t partitioned' }));
+    if (unpart) box.appendChild(el('div', { cls: 'df-sub', text: fmt(unpart) + ' unallocated' }));
     var b = el('div', { cls: 'bar df-bar' + (pct >= 90 ? ' hot' : '') }), bi = el('span'); bi.style.width = pct + '%'; b.appendChild(bi); box.appendChild(b);
     return box;
   }
-  function diskBar(k, big) {
-    var bar = el('div', { cls: 'pbar' + (big ? ' big' : '') }), items = [];
+  function diskBar(k) {                            // the small bar on the Storage page (Partition Manager's own is peBar)
+    var bar = el('div', { cls: 'pbar' }), items = [];
     k.parts.forEach(function (p) { items.push({ start: p.start, size: p.size, p: p }); });
-    k.free.forEach(function (f) { if (f.size >= 1048576 * (big ? 1 : 16)) items.push({ start: f.start, size: f.size, free: f }); });
+    k.free.forEach(function (f) { if (f.size >= 16 * MIB) items.push({ start: f.start, size: f.size, free: f }); });
     items.sort(function (a, b) { return a.start - b.start; });
     if (!items.length) { var e = el('div', { cls: 'pseg free', text: k.pttype ? 'Nothing on it yet' : 'No partition table' }); e.style.flex = '1'; bar.appendChild(e); return bar; }
     items.forEach(function (it) {
-      var b = el(big ? 'button' : 'div', { cls: 'pseg' + (it.free ? ' free' : '') });
-      if (big) b.type = 'button';
-      b.style.flex = String(Math.max(it.size / k.size, big ? 0.05 : 0.025));   // small pieces stay visible and clickable
+      var b = el('div', { cls: 'pseg' + (it.free ? ' free' : '') });
+      b.style.flex = String(Math.max(it.size / k.size, 0.025));              // small pieces stay visible
       if (it.size / k.size < 0.12) b.classList.add('tiny');                  // too narrow for its words on a phone (the list under it has them)
       if (it.p) {
         var r = roomOf(it.p); seg(b, FS_COLOR[it.p.fstype] || '#6b7385');
-        if (big) {                             // the name on top, and under it a lane: what's used, and what's free in it
-          b.appendChild(el('span', { cls: 'pseg-n', text: partName(it.p) })); b.appendChild(el('small', { text: fsName(it.p) + ' \u00b7 ' + fmt(it.p.size) }));
-          var lane = r ? roomBar(r, FS_COLOR[it.p.fstype] || '#6b7385', 'lane') : el('div', { cls: 'room-bar lane none' });
-          if (r && r.avail / r.total > 0.3) lane.appendChild(el('span', { cls: 'room-n', text: fmt(r.avail) + ' free' }));
-          b.appendChild(lane);
-        } else {
-          b.appendChild(el('span', { text: partName(it.p) }));
-          if (r) { b.classList.add('has-room'); var f = el('span', { cls: 'fill' }); f.style.width = Math.max(1, Math.round(100 * r.used / r.total)) + '%'; b.insertBefore(f, b.firstChild); }
-        }
+        b.appendChild(el('span', { text: partName(it.p) }));
+        if (r) { b.classList.add('has-room'); var f = el('span', { cls: 'fill' }); f.style.width = Math.max(1, Math.round(100 * r.used / r.total)) + '%'; b.insertBefore(f, b.firstChild); }
         b.title = partName(it.p) + ' (' + it.p.path + '): ' + fsName(it.p) + ', ' + fmt(it.p.size) + (r ? ', ' + fmt(r.avail) + ' free' : '');
-      } else { b.appendChild(el('span', { cls: 'pseg-n', text: 'Not partitioned' })); b.appendChild(el('small', { text: fmt(it.size) })); b.title = 'Not partitioned: ' + fmt(it.size); }
-      if (big) {
-        var key = it.p ? 'p' + it.p.partn : 'f' + it.start;
-        if (DV.sel && DV.sel.key === key) b.classList.add('sel');
-        b.addEventListener('click', function () { DV.sel = { disk: k.name, key: key }; ptRender(); });
-      }
+      } else { b.appendChild(el('span', { cls: 'pseg-n', text: 'Unallocated' })); b.appendChild(el('small', { text: fmt(it.size) })); b.title = 'Unallocated: ' + fmt(it.size); }
       bar.appendChild(b);
     });
     return bar;
@@ -1818,27 +1811,195 @@
     return o;
   }
 
+  // ---------------------------------------------------------------- the partition view of Partition Manager and SD Imager's Edit image: a bar with a
+  // handle to drag, the space used, free and unallocated in words, and one size control (slider, buttons, a number)
+  var PE = { on: false };                          // a size is being dragged or slid: the page doesn't draw itself again under the finger
+  // t: {used, free, none (unallocated), odd: [{name, size, why}] (the used space isn't known)}: together they're the whole image or drive
+  function peTotals(box, t) {
+    box.textContent = '';
+    var odd = t.odd.reduce(function (a, x) { return a + x.size; }, 0);
+    [['used', 'Used', t.used, 'by files and the file systems'],
+      ['free', 'Free', t.free, 'inside the partitions'],
+      ['none', 'Unallocated', t.none, 'in no partition'],
+      odd ? ['odd', 'Not known', odd, 'used and free on ' + t.odd.slice(0, t.odd.length > 5 ? 4 : 5).map(function (x) { return x.name + ' (' + x.why + ')'; }).join(', ') + (t.odd.length > 5 ? ' and ' + (t.odd.length - 4) + ' more' : '')] : null].forEach(function (x) {
+      if (x) box.appendChild(el('div', { cls: 'pe-t ' + x[0] }, [el('span', { cls: 'pe-tl', text: x[1] }), el('b', { text: fmt(x[2]) }), el('small', { text: x[3] })]));
+    });
+  }
+  // The bar. c: {items(): [{key, start, size, name, text, color, used, free, kind: 'part' | 'none' | 'gone'}], sel(): key, pick(key), range(): what the
+  // chosen one's size can be ({lo, hi, step, was, size, name}) or null, start(), set(bytes), done()}
+  function peBar(host, c) {
+    var bar = el('div', { cls: 'pbar big' }), grip = el('button', { type: 'button', cls: 'pe-h' }), bub = el('div', { cls: 'pe-b' }), drag = null, per = 1;
+    host.textContent = ''; host.classList.add('pe'); bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', 'Partitions');
+    grip.setAttribute('role', 'slider'); grip.hidden = bub.hidden = true;
+    host.appendChild(bar); host.appendChild(grip); host.appendChild(bub);
+    function paint() {
+      var items = c.items(), wide = host.clientWidth || 600, gap = items.length > 12 ? 1 : 4, px = Math.max(items.length * 4, wide - gap * (items.length - 1));
+      var least = Math.min(wide < 500 ? 46 : 74, Math.floor(px / Math.max(1, items.length))), all = items.reduce(function (a, x) { return a + x.size; }, 0) || 1, small = 0, big = 0;
+      items.forEach(function (x) { x.min = x.kind === 'part' ? least : Math.min(26, least); x.fix = false; });
+      for (var again = true; again;) {             // the small ones get a width you can still see and tap, the rest is to scale
+        again = false; small = big = 0;
+        items.forEach(function (x) { if (x.fix) small += x.min; else big += x.size; });
+        per = big / Math.max(1, px - small);
+        items.forEach(function (x) { if (!x.fix && x.size / Math.max(1, per) < x.min) { x.fix = again = true; } });
+      }
+      var had = document.activeElement && bar.contains(document.activeElement) ? document.activeElement.dataset.key : '', left = 0, sel = c.sel(), at = null;
+      bar.textContent = '';
+      items.forEach(function (x) {
+        var w = x.fix ? x.min : x.size / per, part = x.kind === 'part', tap = x.kind !== 'gone', s = el(tap ? 'button' : 'div', { cls: 'pseg' + (part ? '' : ' free') + (x.kind === 'gone' ? ' gone' : '') + (w < 60 ? ' tiny' : '') });
+        if (tap) { s.type = 'button'; s.dataset.key = x.key; s.setAttribute('aria-pressed', String(x.key === sel)); s.addEventListener('click', function () { c.pick(x.key); }); }
+        if (x.key === sel) { s.classList.add('sel'); if (part && !x.fix) at = left + w; }
+        s.style.width = w + 'px'; s.style.marginLeft = left ? gap + 'px' : '0';
+        var words = x.kind === 'gone' ? 'No longer in the image' : part ? x.name : 'Unallocated';
+        if (w >= (part ? 40 : 66)) {
+          s.appendChild(el('span', { cls: 'pseg-n', text: words }));
+          s.appendChild(el('small', { text: part && w >= 100 ? x.text + ' \u00b7 ' + fmt(x.size) : fmt(x.size) }));
+        }
+        if (part) {
+          seg(s, x.color);
+          var lane = el('div', { cls: 'room-bar lane' + (x.used === null ? ' none' : '') });
+          if (x.used !== null) {
+            var u = seg(el('span', { cls: 'room-used' }), x.color), pc = Math.min(100, 100 * x.used / Math.max(1, x.size)); u.style.width = (x.used > 0 ? Math.max(1, pc) : 0) + '%'; lane.appendChild(u);
+            if (w * (1 - pc / 100) > 84) lane.appendChild(el('span', { cls: 'room-n', text: fmt(x.free) + ' free' }));
+          }
+          s.appendChild(lane);
+        }
+        s.title = words + ': ' + (part ? x.text + ', ' + fmt(x.size) + (x.used === null ? '' : ', ' + fmt(x.used) + ' used, ' + fmt(x.free) + ' free') : fmt(x.size));
+        if (tap) s.setAttribute('aria-label', s.title);
+        bar.appendChild(s); left += w + gap;
+      });
+      if (!items.length) bar.appendChild(el('div', { cls: 'pseg free all', text: c.none || 'No partition table' }));
+      if (had) { var f = bar.querySelector('[data-key="' + had + '"]'); if (f) f.focus(); }
+      var r = c.range();
+      grip.hidden = !drag && !(r && at !== null && r.hi > r.lo);
+      if (at !== null) grip.style.left = Math.min(at + gap / 2, wide - 5) + 'px';
+      if (r) {
+        grip.setAttribute('aria-label', 'Size of ' + r.name); grip.setAttribute('aria-valuetext', fmt(r.size));
+        grip.setAttribute('aria-valuemin', Math.round(r.lo / MIB)); grip.setAttribute('aria-valuemax', Math.round(r.hi / MIB)); grip.setAttribute('aria-valuenow', Math.round(r.size / MIB));
+      }
+      bub.hidden = !drag;
+      if (drag && r) { bub.textContent = fmt(r.size); bub.style.left = Math.max(40, Math.min(wide - 40, parseFloat(grip.style.left) || 0)) + 'px'; }
+    }
+    function stop() { if (!drag) return; drag = null; PE.on = false; c.done(); }
+    grip.addEventListener('pointerdown', function (ev) {
+      var r = c.range(); if (!r || drag || ev.button) return;
+      ev.preventDefault(); try { grip.setPointerCapture(ev.pointerId); } catch (e) { /* it's followed anyway */ }
+      drag = { id: ev.pointerId, x: ev.clientX, size: r.size, per: per, key: c.sel() }; PE.on = true; c.start(); paint();
+    });
+    grip.addEventListener('pointermove', function (ev) {
+      if (!drag || ev.pointerId !== drag.id) return;
+      if (c.sel() !== drag.key || !c.range()) { stop(); return; }          // (it isn't there any more)
+      c.set(peSnap(c.range(), drag.size + (ev.clientX - drag.x) * drag.per));
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (t) { grip.addEventListener(t, function (ev) { if (drag && ev.pointerId === drag.id) stop(); }); });
+    grip.addEventListener('touchstart', function (ev) { ev.preventDefault(); }, { passive: false });          // (iOS: the page doesn't scroll along)
+    grip.addEventListener('keydown', function (ev) {
+      var d = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageDown: -10, PageUp: 10 }[ev.key], r = c.range(); if (!r || drag || (!d && ev.key !== 'Home' && ev.key !== 'End')) return;
+      ev.preventDefault(); c.start(); c.set(ev.key === 'Home' ? r.lo : ev.key === 'End' ? r.hi : peStep(r, d)); c.done(); grip.focus();
+    });
+    return { paint: paint };
+  }
+  function peSnap(r, b) {                          // whole steps, and it catches on the size it had
+    b = Math.round(b / r.step) * r.step;
+    if (Math.abs(b - r.was) < r.step * 0.75) b = r.was;
+    return Math.max(r.lo, Math.min(r.hi, b));
+  }
+  function peStep(r, d) {
+    var b = d > 0 ? (Math.floor(r.size / r.step) + d) * r.step : (Math.ceil(r.size / r.step) + d) * r.step;
+    return Math.max(r.lo, Math.min(r.hi, b));
+  }
+  // The size control under it, for the chosen partition; the same c as the bar. note(): a line of help under it. -> show(): the size changed
+  function peSize(host, c, o) {
+    var r = c.range(), GB = 1024 * MIB, unit = Math.max(r.was, r.size) >= GB || r.lo >= GB ? GB : MIB, sliding = false;
+    var val = el('b'), room = el('span', { cls: 'pe-room' }), minus = el('button', { type: 'button', cls: 'btn', text: '\u2212' }), plus = el('button', { type: 'button', cls: 'btn', text: '+' });
+    var sl = el('input', { type: 'range', min: 0, max: 1000, step: 1 }), num = el('input', { type: 'text', autocomplete: 'off' }), note = el('p', { cls: 'pe-note' }), said = '';
+    minus.setAttribute('aria-label', 'Smaller'); plus.setAttribute('aria-label', 'Bigger'); sl.setAttribute('aria-label', 'Size of ' + r.name); num.inputMode = 'decimal';
+    host.appendChild(el('div', { cls: 'pe-size' }, [
+      el('div', { cls: 'pe-lab' }, [el('span', {}, ['Size ', val]), room]), el('div', { cls: 'pe-row' }, [minus, sl, plus]),
+      el('div', { cls: 'pe-ends' }, [el('span', { text: (o.about ? 'Smallest: about ' : 'Smallest: ') + fmt(r.lo) }), el('span', { text: (r.most ? 'Biggest: ' : 'Slider up to ') + fmt(r.hi) })]),
+      el('label', { cls: 'pe-type' }, ['Or type it ', num, el('span', { text: unit === GB ? 'GB' : 'MB' })]), note]));
+    function show() {
+      var x = c.range(); if (!x) return;
+      if (!sliding) sl.value = Math.round(1000 * (x.size - r.lo) / Math.max(1, r.hi - r.lo));
+      sl.style.setProperty('--v', Math.max(0, Math.min(100, 100 * (x.size - r.lo) / Math.max(1, r.hi - r.lo))) + '%'); sl.setAttribute('aria-valuetext', fmt(x.size));
+      val.textContent = fmt(x.size); room.textContent = o.room();
+      if (document.activeElement !== num) num.value = unit === GB ? String(+(x.size / GB).toFixed(2)) : String(Math.round(x.size / MIB));
+      minus.disabled = x.size <= x.lo; plus.disabled = x.size >= x.hi;
+      note.textContent = [said, o.note()].filter(Boolean).join(' '); note.hidden = !note.textContent;
+    }
+    function by(d) { return function () { c.start(); c.set(peStep(c.range(), d)); c.done(); var b = host.querySelectorAll('.pe-row .btn')[d < 0 ? 0 : 1]; if (b) b.focus({ preventScroll: true }); }; }
+    minus.addEventListener('click', by(-1)); plus.addEventListener('click', by(1));
+    sl.addEventListener('input', function () {
+      if (!sliding) { sliding = PE.on = true; said = ''; c.start(); }
+      var x = +sl.value; c.set(x <= 0 ? r.lo : x >= 1000 ? r.hi : peSnap(c.range(), r.lo + x / 1000 * (r.hi - r.lo)));
+    });
+    ['change', 'pointerup', 'touchend', 'blur', 'keyup'].forEach(function (t) { sl.addEventListener(t, function () { if (sliding) { sliding = PE.on = false; c.done(); } }); });
+    num.addEventListener('focus', function () { num.select(); });
+    num.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); num.blur(); } });
+    num.addEventListener('change', function () {
+      var m = /^\s*(\d+(?:[.,]\d+)?|[.,]\d+)\s*([mgt])?i?b?\s*$/i.exec(num.value), x = c.range(); if (!x) return;
+      if (!m) { said = 'Type a number, like ' + (unit === GB ? '7.5' : '512') + '.'; show(); return; }
+      var u = m[2] ? { m: MIB, g: GB, t: 1024 * GB }[m[2].toLowerCase()] : unit, b = Math.round(+m[1].replace(',', '.') * u / MIB) * MIB, top = x.top || x.hi, to = Math.max(x.lo, Math.min(top, b));
+      if (Math.abs(to - x.was) < u / 100) to = x.was;                       // (what it had, typed with two decimals)
+      said = b < x.lo - u / 100 ? 'It can\u2019t be smaller than ' + fmt(x.lo) + '.' : b > top + u / 100 ? 'It can\u2019t be bigger than ' + fmt(top) + '.' : '';
+      c.start(); c.set(to); c.said = said; c.done();
+    });
+    said = c.said || ''; c.said = '';
+    show();
+    return show;
+  }
+  // after a change the bar with the list of changes comes up: what was just changed stays in view
+  function peClear(host) {
+    var a = $('applyBar'); if (a.hidden) return;
+    var b = host.getBoundingClientRect(), d = b.bottom + 34 - a.getBoundingClientRect().top; if (d > 0 && b.top > 0) window.scrollBy(0, Math.max(0, Math.min(d, b.top - 70)));
+  }
+  window.addEventListener('resize', function () { if (PE.on) return; if (DV.view === 'parts' && DV.data) ptRender(true); else if (DV.view === 'sdimg' && ED.lay) edPaint(true); });
+
+  // a partition's used and free space for its row in the list, in words and as a bar. odd: why it isn't known
+  function peUse(it, odd) {
+    return el('td', { cls: 'use' }, it.used === null ? [el('div', { text: 'Used and free: not known' }), el('div', { cls: 'muted', text: odd })]
+      : [el('div', {}, [el('b', { cls: 'pfree', text: (it.fresh ? 'about ' : '') + fmt(it.free) + ' free' })]), el('div', { cls: 'muted', text: it.fresh ? 'empty once it\u2019s formatted' : fmt(it.used) + ' used of ' + fmt(it.size) }), roomBar({ used: it.used, total: it.size }, it.color)]);
+  }
+  function peNoneRow(it, note) {
+    return el('tr', { cls: 'free' }, [el('td', { cls: 'pnm' }, [el('span', { cls: 'swatch free' }), el('strong', { text: it.kind === 'gone' ? 'No longer in the image' : 'Unallocated' })]),
+      el('td', { cls: 'pfs' }, [el('div', { text: fmt(it.size) }), el('div', { cls: 'muted', text: note })]), el('td')]);
+  }
+  function peRow(tr, label, on, pick) {            // a row you can choose, like the bar's pieces
+    tr.tabIndex = 0; tr.setAttribute('role', 'button'); tr.setAttribute('aria-label', label + ': show what can be done with it');
+    if (on) { tr.classList.add('sel'); tr.setAttribute('aria-current', 'true'); }
+    tr.addEventListener('click', function (ev) { if (!ev.target.closest('button,a')) pick(); });
+    tr.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } });
+  }
+
   // partition manager. Like GParted, every change waits in a list (DV.qs[drive]) and the bar shows the drive as it
   // will be; Apply runs them all in order on the Pi after one warning. On a system drive (the Pi runs from it) Apply
   // asks for the admin password for just those changes; the partitions the running system uses stay locked even then.
   DV.qs = {};
-  var MIB = 1048576;
   function pmOps(k) { return (k && DV.qs[k.name]) || []; }
   function pmCount() { return Object.keys(DV.qs).reduce(function (n, x) { return n + DV.qs[x].length; }, 0); }
   function pmPartPath(k, n) { return k.path + (/\d$/.test(k.name) ? 'p' : '') + n; }
+  // What's used in a partition, as GParted counts it: everything that isn't free, with what the file system needs for itself, so used and
+  // free add up to its size. null: not known. (A file system much smaller than its partition: what's outside it counts as free.)
+  function pmUsed(p) {
+    var r = p.ext ? null : p.total ? { total: p.total, used: p.used } : p.room; if (!r) return null;
+    var rest = p.size - r.total;
+    return Math.max(0, Math.min(p.size, rest > Math.max(p.size / 20, 64 * MIB) ? r.used : r.used + Math.max(0, rest)));
+  }
+  function pmOdd(p) {                                // why it isn't known
+    return !p.fstype ? 'no file system' : p.fstype === 'swap' ? 'swap space' : /^(ntfs|exfat|btrfs|xfs)$/.test(p.fstype) && !p.mounts.length ? 'mount it to see' : 'can\u2019t be read from ' + fsName(p);
+  }
   function pmSim(k) {                       // the drive as it will be once the list has run
     var v = { name: k.name, path: k.path, model: k.model, size: k.size, logsec: k.logsec, pttype: k.pttype, fp: k.fp, protect: k.protect, sysEdit: k.sysEdit,
-      kind: k.kind, parts: k.parts.map(function (p) { return Object.assign({}, p); }) };
+      kind: k.kind, parts: k.parts.map(function (p) { return Object.assign({}, p, { usedNow: pmUsed(p) }); }) };
     pmOps(k).forEach(function (o) {
       var p = v.parts.filter(function (x) { return x.partn === o.partn; })[0];
       if (o.op === 'table') { v.pttype = o.table; v.parts = []; }
       else if (o.op === 'create') {
         var s = Math.ceil(Math.max(o.start, MIB) / MIB) * MIB, e = Math.floor((o.end + 1) / MIB) * MIB - 1;
         v.parts.push({ partn: o.want, name: pmPartPath(k, o.want).replace('/dev/', ''), path: pmPartPath(k, o.want), start: s, size: e - s + 1,
-          fstype: o.fs === 'fat32' ? 'vfat' : o.fs, label: o.label, mounts: [], pend: 'new' });
+          fstype: o.fs === 'fat32' ? 'vfat' : o.fs, label: o.label, mounts: [], pend: 'new', usedNow: o.fs ? 0 : null, fresh: !!o.fs });
       } else if (p && o.op === 'delete') v.parts.splice(v.parts.indexOf(p), 1);
-      else if (p && o.op === 'format') { p.fstype = o.fs === 'fat32' ? 'vfat' : o.fs; p.label = o.label; p.total = 0; p.used = 0; p.pend = p.pend || 'format'; }
-      else if (p && o.op === 'resize') { p.size = o.size; p.total = 0; p.pend = p.pend || 'resize'; }
+      else if (p && o.op === 'format') { p.fstype = o.fs === 'fat32' ? 'vfat' : o.fs; p.label = o.label; p.usedNow = 0; p.fresh = true; p.pend = p.pend || 'format'; }
+      else if (p && o.op === 'resize') { p.size = o.size; p.pend = p.pend || 'resize'; }
       else if (p && o.op === 'flag') { p.pend = p.pend || 'flag'; }
     });
     v.parts.sort(function (a, b) { return a.start - b.start; });
@@ -1918,6 +2079,7 @@
     ptRender();
   }
   function ptRender(quiet) {
+    if (PE.on) return;                               // (a size is being dragged: it draws itself, and again when that's done)
     var sel = $('ptDisk'), disks = DV.data.disks;
     var want = (DV.sel && DV.sel.disk) || sel.value;
     sel.textContent = '';
@@ -1933,8 +2095,8 @@
     });
     var k = diskByName(want);
     if (!k) k = diskByName(first);
-    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').textContent = ''; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptSys').hidden = true; return; }
-    sel.value = k.name;
+    if (!k) { $('ptInfo').textContent = 'No drive can be changed here. Plug in a USB drive or SD card reader.'; $('ptBar').hidden = $('ptTot').hidden = true; PT.v = PT.k = null; $('ptSel').textContent = ''; $('ptTable').hidden = true; $('ptList').textContent = ''; $('ptSys').hidden = true; return; }
+    sel.value = k.name; $('ptBar').hidden = false;
     if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };
     var v = pmSim(k), locked = pmLocked(k);
     $('ptSys').hidden = !k.protect;
@@ -1953,58 +2115,98 @@
       ['Partition table', (ptName(v.pttype) || 'none yet') + (pend && v.pttype !== k.pttype ? ' (after the pending changes)' : '')],
       ['Partitions', (v.parts.length ? String(v.parts.length) : 'none') + (pend ? ' (after the pending changes)' : '')],
       ['Drive ID', k.ptuuid && !pend ? idChip('ID', k.ptuuid, k.name, true) : null]]));
-    var bar = diskBar(v, true); $('ptBar').replaceWith(bar); bar.id = 'ptBar';
-    ptRoomPaint(v);
-    ptListPaint(k, v);
-    if (!quiet || !DV.sel.key) ptSelPaint(k, v);
+    ptViewPaint(k, v);
+    if (!quiet || !DV.sel.key || PT.fp !== k.fp) ptSelPaint(k, v);         // (another drive, or a changed one, in its place: never the old one's buttons)
     barPaint();
   }
-  // the free space on the Pi's own system partition (rootfs), big and on its own; and what the colours in the bar mean
-  function ptRoomPaint(v) {
-    var box = $('ptRoom'), root = v.parts.filter(function (p) { return isRootfs(p) && roomOf(p); })[0], any = v.parts.some(roomOf);
-    box.textContent = ''; box.hidden = !root;
-    $('ptLegend').hidden = !v.parts.length;
-    $('ptLgFree').hidden = !any;
-    if (!root) return;
-    var r = roomOf(root), pct = Math.round(100 * r.used / Math.max(1, r.total));
-    box.appendChild(el('div', { cls: 'pr-head' }, [el('span', { cls: 'pr-l', text: 'Free space on ' + partName(root) }), el('span', { cls: 'pm-tag', text: root.mounts.indexOf('/') >= 0 ? 'The system this Pi runs' : 'A Pi\u2019s system' })]));
-    box.appendChild(el('div', { cls: 'pr-n' }, [el('b', { text: fmt(r.avail) }), ' free of ' + fmt(r.total)]));
-    box.appendChild(roomBar(r, FS_COLOR[root.fstype] || '#6b7385', 'pr-bar'));
-    box.appendChild(el('div', { cls: 'pr-sub', text: fmt(r.used) + ' used (' + pct + '%)' + (root.mounts.length ? '' : ', read from the partition without mounting it') }));
+  var PT = { v: null, k: null, fp: '', show: null };         // the drive that's shown, with its changes
+  function ptViewPaint(k, v) {
+    PT.k = k; PT.v = v;
+    var used = 0, free = 0, sum = 0, odd = [];
+    v.parts.forEach(function (p) {
+      if (p.ext) return; sum += p.size;
+      if (p.usedNow === null) odd.push({ name: partName(p), size: p.size, why: pmOdd(p) }); else { used += p.usedNow; free += p.size - p.usedNow; }
+    });
+    $('ptTot').hidden = !v.pttype;
+    peTotals($('ptTot'), { used: used, free: free, none: Math.max(0, v.size - sum), odd: odd });
+    ptBar.paint();
+    ptRoomPaint(v);
+    ptListPaint(k, v);
   }
-  // the partitions and free space under the bar, one row each and readable on a phone; a row picks it like the bar does
+  function ptItems(all) {                            // the bar's pieces, from the start of the drive to the end
+    var a = PT.v.parts.filter(function (p) { return !p.ext; }).map(function (p) {
+      return { key: 'p' + p.partn, start: p.start, size: p.size, kind: 'part', name: partName(p), text: fsName(p), color: FS_COLOR[p.fstype] || '#6b7385', used: p.usedNow, free: p.usedNow === null ? null : p.size - p.usedNow, fresh: !!p.fresh, p: p };
+    });
+    PT.v.free.forEach(function (f) { if (all || f.size >= 16 * MIB) a.push({ key: 'f' + f.start, start: f.start, size: f.size, kind: 'none', f: f }); });
+    return a.sort(function (x, y) { return x.start - y.start; });
+  }
+  function ptPart() { return PT.v && PT.v.parts.filter(function (p) { return 'p' + p.partn === DV.sel.key; })[0]; }
+  function ptNoSize(k, p) {                          // why its size can't be changed, or ''
+    if (p.pend === 'new') return '';
+    if (!p.fstype) return 'It has no file system, so there\u2019s nothing to resize. Delete it and make a new one instead.';
+    return ['ext4', 'ext3', 'ext2', 'ntfs'].indexOf(p.fstype) < 0 ? 'Its size can\u2019t be changed here: that works for ext4 and NTFS, and this one is ' + fsName(p) + '.' : '';
+  }
+  function ptLimit(p) {                              // where the space after it ends
+    var v = PT.v, next = v.parts.filter(function (x) { return x.start > p.start && !(p.ext); }).map(function (x) { return x.start - (p.partn > 4 && v.pttype === 'msdos' && x.partn > 4 ? MIB : 0); });
+    var end = v.pttype === 'gpt' ? v.size - 34 * (v.logsec || 512) : v.size, x = extOf(v);
+    if (x && x.extEnd && p.start > x.start && p.start <= x.extEnd) end = Math.min(end, x.extEnd + 1);
+    return Math.floor(Math.min.apply(null, next.concat(end)) / MIB) * MIB;
+  }
+  function ptRange() {
+    var k = PT.k, p = ptPart(); if (!p || !k || p.ext || p.inUse || pmLocked(k) || ptNoSize(k, p)) return null;
+    if (p.pend === 'new' && (!p.fstype || ['ext4', 'ntfs'].indexOf(p.fstype) < 0)) return null;
+    var q = pmOps(k), last = q[q.length - 1], was = last && last.op === 'resize' && last.partn === p.partn ? last.from : p.size;
+    var hi = Math.max(p.size, was, ptLimit(p) - p.start), lo = Math.min(was, p.size, Math.max(8, Math.ceil(p.usedNow * 1.1 / MIB) + (p.usedNow ? 16 : 0)) * MIB);
+    return { lo: lo, hi: hi, most: true, step: (hi - lo > 6144 * MIB ? 128 : hi - lo > 1024 * MIB ? 16 : 1) * MIB, was: was, size: p.size, name: partName(p) };
+  }
+  // A size from the bar, the slider or the number: it joins the list as one change, and the same partition's last one is changed instead of added to
+  function ptSet(b) {
+    var k = PT.k, p = ptPart(), q = pmOps(k), last = q[q.length - 1]; if (!p || b === p.size) return;
+    if (last && last.op === 'resize' && last.partn === p.partn) {
+      if (b === last.from) { q.pop(); if (!q.length) delete DV.qs[k.name]; } else { last.size = b; last.desc = ptSizeText(p, last.from, b); }
+    } else { if (!DV.qs[k.name]) DV.qs[k.name] = []; DV.qs[k.name].fp = k.fp; DV.qs[k.name].push({ op: 'resize', partn: p.partn, size: b, from: p.size, desc: ptSizeText(p, p.size, b) }); }
+    ptViewPaint(k, pmSim(k)); if (PT.show) PT.show(); barPaint();
+  }
+  function ptSizeText(p, a, b) { return ['Size of ' + (partName(p) === p.name ? p.path : partName(p) + ' (' + p.path + ')'), fmt(a) + ' \u2192 ' + fmt(b)]; }
+  var ptC = { items: function () { return ptItems(); }, sel: function () { return DV.sel && DV.sel.key; }, range: ptRange, none: 'Nothing on it yet',
+    pick: function (key) { DV.sel = { disk: PT.k.name, key: key }; ptRender(); }, start: function () { /* (the list itself remembers) */ }, set: ptSet, done: function () { ptRender(); peClear($('ptBar')); } };
+  var ptBar = peBar($('ptBar'), ptC);
+  // the free space on the Pi's own system partition (rootfs), big and on its own
+  function ptRoomPaint(v) {
+    var box = $('ptRoom'), root = v.parts.filter(function (p) { return isRootfs(p) && p.usedNow !== null; })[0];
+    box.textContent = ''; box.hidden = !root;
+    if (!root) return;
+    var u = root.usedNow, f = root.size - u;
+    box.appendChild(el('div', { cls: 'pr-head' }, [el('span', { cls: 'pr-l', text: 'Free space on ' + partName(root) }), el('span', { cls: 'pm-tag', text: root.mounts.indexOf('/') >= 0 ? 'The system this Pi runs' : 'A Pi\u2019s system' })]));
+    box.appendChild(el('div', { cls: 'pr-n' }, [el('b', { text: fmt(f) }), ' free of ' + fmt(root.size)]));
+    box.appendChild(roomBar({ used: u, total: root.size }, FS_COLOR[root.fstype] || '#6b7385', 'pr-bar'));
+    box.appendChild(el('div', { cls: 'pr-sub', text: fmt(u) + ' used (' + Math.round(100 * u / Math.max(1, root.size)) + '%)' + (root.mounts.length || root.pend ? '' : ', read from the partition without mounting it') }));
+  }
+  // the partitions and unallocated space under the bar, one row each and readable on a phone; a row picks it like the bar does
   function ptListPaint(k, v) {
-    var tb = $('ptList'); tb.textContent = '';
-    var items = v.parts.map(function (p) { return { start: p.start, p: p }; });
-    v.free.forEach(function (f) { if (f.size >= 16 * 1048576) items.push({ start: f.start, f: f }); });   // (the small gaps that keep partitions aligned are only in the bar)
+    var tb = $('ptList'), body = el('tbody'), items = ptItems();
+    v.parts.forEach(function (p) { if (p.ext) items.push({ key: 'p' + p.partn, start: p.start, p: p, color: '#6b7385' }); });      // (the box for partitions 5 and up is only in the list)
     items.sort(function (a, b) { return a.start - b.start; });
-    var body = el('tbody');
     items.forEach(function (it) {
-      var key = it.p ? 'p' + it.p.partn : 'f' + it.start, tr;
-      if (it.p) {
-        tr = el('tr', {}, partCells(it.p, k.name));
-        var tag = it.p.pend === 'new' ? 'New' : it.p.pend ? 'Changed' : it.p.inUse ? 'In use' : '';
-        if (isRootfs(it.p)) tr.classList.add('rootfs');
-        if (tag) tr.firstChild.querySelector('strong').after(el('span', { cls: 'pm-tag' + (it.p.pend ? ' pend' : ''), text: tag }));
-      } else {
-        var n = el('td', { cls: 'pnm' }, [el('span', { cls: 'swatch free' }), el('strong', { text: 'Not partitioned' })]);
-        tr = el('tr', { cls: 'free' }, [n, el('td', { cls: 'pfs' }, [el('div', { text: fmt(it.f.size) }), el('div', { cls: 'muted', text: 'no partition uses it' })]), el('td'), el('td')]);
-      }
-      tr.tabIndex = 0; tr.setAttribute('role', 'button');
-      tr.setAttribute('aria-label', (it.p ? partName(it.p) + ' (' + it.p.path + ')' : 'Not partitioned, ' + fmt(it.f.size)) + ': show what can be done with it');
-      if (DV.sel && DV.sel.key === key) { tr.classList.add('sel'); tr.setAttribute('aria-current', 'true'); }
-      var pick = function () { DV.sel = { disk: k.name, key: key }; ptRender(); };
-      tr.addEventListener('click', function (ev) { if (!ev.target.closest('button,a')) pick(); });
-      tr.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } });
+      var tr, p = it.p;
+      if (p) {
+        var c = partCells(p, k.name), tag = p.pend === 'new' ? 'New' : p.pend ? 'Changed' : p.inUse ? 'In use' : '', was = k.parts.filter(function (x) { return x.partn === p.partn && x.start === p.start; })[0];
+        if (!p.ext) c[2] = peUse(it, pmOdd(p));
+        if (p.pend && was && was.size !== p.size && p.pend !== 'new') c[1].lastChild.textContent += ' (was ' + fmt(was.size) + ')';
+        tr = el('tr', {}, c);
+        if (isRootfs(p)) tr.classList.add('rootfs');
+        if (tag) tr.firstChild.querySelector('strong').after(el('span', { cls: 'pm-tag' + (p.pend ? ' pend' : ''), text: tag }));
+      } else { tr = peNoneRow(it, 'in no partition'); tr.appendChild(el('td')); }
+      peRow(tr, p ? partName(p) + ' (' + p.path + ')' : 'Unallocated, ' + fmt(it.size), DV.sel && DV.sel.key === it.key, function () { DV.sel = { disk: k.name, key: it.key }; ptRender(); });
       body.appendChild(tr);
     });
-    tb.appendChild(body);
+    tb.textContent = ''; tb.appendChild(body);
   }
   pickSelect($('ptDisk'), { cls: 'pick field-pick' });
   $('ptDisk').addEventListener('change', function () { DV.sel = { disk: $('ptDisk').value }; ptRender(); });
   $('ptRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
   function ptSelPaint(k, v) {
-    var box = $('ptSel'); box.textContent = '';
+    var box = $('ptSel'); box.textContent = ''; PT.show = null; PT.fp = k.fp;
     var key = DV.sel.key, p = null, f = null, locked = pmLocked(k), q = pmOps(k).length > 0;
     if (key && key[0] === 'p') p = v.parts.filter(function (x) { return 'p' + x.partn === key; })[0];
     if (key && key[0] === 'f') f = v.free.filter(function (x) { return 'f' + x.start === key; })[0];
@@ -2012,25 +2214,34 @@
     var b = function (label, fn, cls) { btns.appendChild(el('button', { type: 'button', cls: 'btn small ' + (cls || ''), text: label })).addEventListener('click', fn); };
     if (p) {
       box.appendChild(el('h4', { text: partName(p) + (p.pend === 'new' ? ' (new)' : p.pend ? ' (changed)' : '') }));
-      box.appendChild(kvList([['Device', p.path, 'mono'], ['File system', fsName(p)], ['Size', fmt(p.ext && p.extEnd ? p.extEnd + 1 - p.start : p.size)], ['Starts at', fmt(p.start)],
-        ['Free space', p.ext ? null : roomOf(p) ? el('b', { cls: 'pfree', text: fmt(roomOf(p).avail) }) : p.pend ? '\u2013' : (p.mounts.length ? '?' : 'mount it to see')],
-        ['Used', roomOf(p) ? fmt(roomOf(p).used) + ' of ' + fmt(roomOf(p).total) : p.pend ? '\u2013' : null],
+      box.appendChild(kvList([['Device', p.path, 'mono'], ['File system', fsName(p)], ['Size', ptRange() ? null : fmt(p.ext && p.extEnd ? p.extEnd + 1 - p.start : p.size)], ['Starts at', fmt(p.start)],
+        ['Used', p.ext || ptRange() ? null : p.usedNow === null ? 'not known (' + pmOdd(p) + ')' : fmt(p.usedNow)],
+        ['Free', p.ext || ptRange() || p.usedNow === null ? null : el('b', { cls: 'pfree', text: fmt(p.size - p.usedNow) })],
         ['Mounted at', p.ext ? null : p.mounts.join(', ') || 'not mounted', p.mounts.length ? 'mono' : ''], ['Label', p.label || '\u2013'],
         ['PARTUUID', !p.pend && p.partuuid ? idChip('PARTUUID', p.partuuid, k.name, true) : null],
         ['UUID', !p.pend && p.uuid ? idChip('UUID', p.uuid, k.name, true) : null]], 'pm-kv'));
       if (p.inUse) box.appendChild(el('p', { cls: 'pm-inuse', text: 'In use: the running system needs this partition (' + (p.mounts.join(', ') || 'swap') + '), so it can\u2019t be changed while the Pi runs from it.' }));
       else if (!locked) {
+        if (ptRange()) PT.show = peSize(box, ptC, { about: true, room: function () { var x = ptPart(); return !x || x.usedNow === null ? 'Used space not known' : x.fresh ? 'Empty once it’s formatted' : fmt(x.usedNow) + ' used, ' + fmt(x.size - x.usedNow) + ' free'; }, note: function () {
+          var r = ptRange(), x = ptPart(), t = []; if (!r || !x) return '';
+          if (x.usedNow === null) t.push('How much is used on it isn\u2019t known (' + pmOdd(x) + '). If its files need more than the size you choose, it stops before changing it.');
+          else if (x.size < r.was) t.push('The files are kept. Before it changes the size it checks that they fit.');
+          if (x.size > r.was) t.push('It grows into the unallocated space after it.');
+          else if (r.hi <= r.was) t.push('It can only get smaller: there\u2019s no unallocated space right after it.');
+          return t.join(' ');
+        } });
+        else if (!p.ext && ptNoSize(k, p)) box.appendChild(el('p', { cls: 'pe-note', text: ptNoSize(k, p) }));
         if (!p.pend && !q) { if (p.mounts.length) b('Unmount', function () { stMount(k, p, false); }, 'ghost'); else if (p.fstype) b('Mount', function () { stMount(k, p, true); }, 'ghost'); }
-        if (!p.ext) { b('Format\u2026', function () { ptFormat(k, v, p); }); b('Resize\u2026', function () { ptResize(k, v, p); }); }
+        if (!p.ext) b('Format\u2026', function () { ptFormat(k, v, p); });
         if (p.pend !== 'new') b('Flags\u2026', function () { ptFlags(k, v, p); });
         b('Delete\u2026', function () { ptDelete(k, v, p); }, 'ghost danger-text');
       }
     } else if (f) {
-      box.appendChild(el('h4', { text: 'Not partitioned' }));
+      box.appendChild(el('h4', { text: 'Unallocated space' }));
       box.appendChild(kvList([['Size', fmt(f.size)], ['From', fmt(f.start)], ['To', fmt(f.end + 1)], ['Drive', k.path, 'mono']], 'pm-kv'));
       if (!locked) b('New partition\u2026', function () { ptCreate(k, v, f); }, 'primary');
     } else {
-      box.appendChild(el('div', { cls: 'muted', text: v.pttype ? 'Pick a partition, or the part that isn\u2019t partitioned, in the bar or the list above.' : 'This drive has no partition table. Create one to start: GPT for most uses, MBR for older devices and some bootable sticks.' }));
+      box.appendChild(el('div', { cls: 'muted', text: v.pttype ? 'Pick a partition, or the unallocated space, in the bar or the list above.' : 'This drive has no partition table. Create one to start: GPT for most uses, MBR for older devices and some bootable sticks.' }));
       if (!v.pttype && !locked) b('New partition table\u2026', function () { ptTable(k, v); }, 'primary');
     }
     box.appendChild(btns);
@@ -2041,7 +2252,8 @@
     var k = pmHere(), q = k && DV.qs[k.name]; if (!q) return;
     if (!all) q.pop();
     if (all || !q.length) delete DV.qs[k.name];
-    DV.sel = { disk: k.name }; ptRender();
+    if (!DV.sel || DV.sel.disk !== k.name) DV.sel = { disk: k.name };                // (the same partition stays chosen)
+    ptRender();
   }
   async function pmApply(k) {
     var ops = pmOps(k); if (!ops.length) return true;
@@ -2059,7 +2271,7 @@
     if (k.protect) { flash('error', k.name + ' is locked: ' + k.protect + '.'); return false; }      // (never offered: protected drives are read-only)
     flash('ok', 'Applying ' + ops.length + (ops.length === 1 ? ' change' : ' changes') + ' to ' + k.name + '\u2026 this can take a while.');
     var id = Date.now().toString(16) + Math.floor(Math.random() * 0x100000000).toString(16);
-    var d = await api('disk/apply', { dev: k.name, fp: k.fp, id: id, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; return x; }) });
+    var d = await api('disk/apply', { dev: k.name, fp: k.fp, id: id, confirm: k.name, ops: ops.map(function (o) { var x = Object.assign({}, o); delete x.desc; delete x.fp; delete x.from; return x; }) });
     if (noAnswer(d)) {
       d = await driveWait(k.name, id); if (!d) return false;
       if (!d.status) d = { status: 0, error: 'The Pi\u2019s answer got lost, so it isn\u2019t known how far the changes on ' + k.name + ' got.' };
@@ -2127,20 +2339,6 @@
     DV.sel = { disk: k.name };
     pmQueue(k, { op: 'delete', partn: p.partn, desc: [p.path, fmt(p.size) + ', ' + fsName(p) + ' \u2192 ' + W('deleted')] });
   }
-  async function ptResize(k, v, p) {
-    if (['ext4', 'ext3', 'ext2', 'ntfs'].indexOf(p.fstype) < 0) { flash('error', 'Resizing works for ext4 and NTFS partitions' + (p.fstype ? ' (this one is ' + fsName(p) + ').' : '.')); return; }
-    var after = v.free.filter(function (f) { return f.start >= p.start + p.size && f.start - (p.start + p.size) < 2 * MIB; })[0];
-    var cur = Math.floor(p.size / MIB), max = cur + (after ? Math.floor((after.end + 1 - (p.start + p.size)) / MIB) : 0);
-    var min = p.used ? Math.ceil(p.used * 1.1 / MIB) + 16 : 8;
-    var size = fSize('New size', Math.min(min, cur), max, cur), note = el('p', { cls: 'dop-note' });
-    var upd = function () { var x = size.value(); note.textContent = x > cur ? 'Grows by ' + (x - cur) + ' MiB into the free space after it.' : x < cur ? 'Shrinks by ' + (cur - x) + ' MiB. The files are kept; it checks there is room first.' : 'Same size.'; };
-    size.addEventListener('change', upd); upd();
-    if (max === cur) note.textContent = 'There is no free space right after this partition, so it can only shrink.';
-    if (!(await dop({ title: 'Resize ' + partName(p) + ' (' + p.path + ')', fields: [size, note], ok: 'Add to the list',
-      warn: 'When applied, resizing rewrites the partition table and the file system. Files are kept, but ' + W('back up anything important first.'),
-      check: function () { var x = size.value(); return x === cur ? 'Choose a different size.' : x > max ? 'At most ' + max + ' MiB.' : x < 8 ? 'That\u2019s too small.' : ''; } }))) return;
-    pmQueue(k, { op: 'resize', partn: p.partn, size: size.value() * MIB, desc: ['Size of ' + p.path, fmt(p.size) + ' \u2192 ' + fmt(size.value() * MIB)] });
-  }
   async function ptFlags(k, v, p) {
     if (!k.protect && !(await needAdmin('Reading the flags'))) return;      // (a system drive's flags can be read without it)
     var lay = await get('disk/layout?dev=' + encodeURIComponent(k.name) + '&fp=' + encodeURIComponent(k.fp));
@@ -2190,22 +2388,21 @@
   }
   $('pickCancel').addEventListener('click', function () { $('pick').hidden = true; });
   $('pick').addEventListener('keydown', function (ev) { if (ev.key === 'Escape') $('pick').hidden = true; });
-  // ---------------------------------------------------------------- SD Imager: its five tabs under Drives. It's part of Pi-Manager and drives parted, resize2fs,
+  // ---------------------------------------------------------------- SD Imager: its four tabs under Drives. It's part of Pi-Manager and drives parted, resize2fs,
   // e2fsck and e2image itself, the tools GParted uses
   var SD = { op: 'backup', info: null, job: null, timer: null, picks: {} };
-  var SD_TABS = ['backup', 'restore', 'shrink', 'expand', 'verify'];
-  var SD_PAGES = {                                 // one page, five tabs
+  var SD_TABS = ['backup', 'restore', 'edit', 'verify'];
+  var SD_PAGES = {                                 // one page, four tabs
     backup: ['Back up a card', 'Copies a Pi card or USB drive (in a USB reader or port) to an image file. Only the space in use is copied, and the image is made as small as GParted would make it, plus the free space you choose. (A card that isn\u2019t ext4, or wasn\u2019t shut down cleanly, is copied in full.) With Verify on, it\u2019s then compared with the card. The backup only reads the drive and never changes it.'],
     restore: ['Restore a card', 'Writes an image (made here or anywhere else) to a card or USB drive. With the boxes ticked, it reads it back to check it and expands the Pi\u2019s main partition to fill the drive.'],
-    shrink: ['Shrink an image', 'Makes a full-size .img (from dd, Win32DiskImager\u2026) small, in place: the image\u2019s main partition is shrunk to the smallest size resize2fs allows, like in GParted, plus the free space you choose.'],
-    expand: ['Add auto-expand to an image', 'Makes the Pi grow its main partition to fill the card the first time it starts from this image, and changes nothing else in it.'],
+    edit: ['Edit an image', 'Changes the size of the partitions in an image, like in GParted: make it as small as its files allow, give the boot partition more room, or have the Pi grow its system to fill the card the first time it starts. The changes wait in a list until you apply them. They go into a new image, which is checked before it gets its name, and the original is only read. Choosing to change the image itself is quicker, but there\u2019s no going back.'],
     verify: ['Verify an image', 'Checks an image\u2019s filesystems and boot settings, and its checksum if it has one, and can compare it byte for byte with a card or USB drive. Nothing is written.'] };
   function sdSub(op) {
     SD.op = op;
     SD_TABS.forEach(function (x) { $('sd' + x[0].toUpperCase() + x.slice(1)).hidden = x !== op; });
     $('sdLead').textContent = SD_PAGES[op][1];
     SD_TABS.forEach(function (x) { $('sdTab' + x[0].toUpperCase() + x.slice(1)).classList.toggle('active', x === op); });
-    sdCheck();
+    sdCheck(); if (op === 'edit' && ED.lay) edPaint();
   }
   // The card at the top of the ISOImager page, like Ventoy's "Ventoy on this Pi": the version that's
   // ready, or that it isn't installed yet, and Install / Update when GitHub has one to install.
@@ -2261,29 +2458,26 @@
     });
   }
   // the free space to leave: None, one of the sizes, or your own number of MB or GB. -> MB, or null when it isn't a number
-  function sdExtra(name) {
-    var v = sdVal(name); if (v !== 'custom') return +v;
-    var b = name === 'sdbkextra' ? 'sdBkExtra' : 'sdShExtra', t = $(b + 'N').value.trim().replace(',', '.');
+  function sdExtra() {
+    var v = sdVal('sdbkextra'); if (v !== 'custom') return +v;
+    var t = $('sdBkExtraN').value.trim().replace(',', '.');
     if (!/^\d+(\.\d+)?$|^\.\d+$/.test(t)) return null;
-    var mb = Math.round(+t * +sdVal(name + 'u')); return mb >= 0 && mb <= 1048576 ? mb : null;
+    var mb = Math.round(+t * +sdVal('sdbkextrau')); return mb >= 0 && mb <= 1048576 ? mb : null;
   }
   function sdExtraText(mb) { return mb === 0 ? 'no free space' : fmt(mb * 1048576) + ' of free space'; }
-  function sdExtraPaint(name) {
-    var b = name === 'sdbkextra' ? 'sdBkExtra' : 'sdShExtra', custom = sdVal(name) === 'custom', x = sdExtra(name), n = $(b + 'Note');
-    $(b + 'Box').hidden = !custom;
-    n.textContent = custom && x === null ? ($(b + 'N').value.trim() ? 'Enter a number from 0 to 1 TB.' : 'How much?')
+  function sdExtraPaint() {
+    var custom = sdVal('sdbkextra') === 'custom', x = sdExtra(), n = $('sdBkExtraNote');
+    $('sdBkExtraBox').hidden = !custom;
+    n.textContent = custom && x === null ? ($('sdBkExtraN').value.trim() ? 'Enter a number from 0 to 1 TB.' : 'How much?')
       : x === 0 ? 'The image is as small as it can be. A Pi can\u2019t start properly on a completely full system, so grow it when you use it: Restore does that here, or tick the box below for other tools.' : '';
     n.hidden = !n.textContent;
     sdCheck();
   }
-  ['sdbkextra', 'sdshextra'].forEach(function (name) {
-    var b = name === 'sdbkextra' ? 'sdBkExtra' : 'sdShExtra';
-    document.querySelectorAll('input[name="' + name + '"],input[name="' + name + 'u"]').forEach(function (r) {
-      r.addEventListener('change', function () { sdExtraPaint(name); if (r.value === 'custom') $(b + 'N').focus(); });
-    });
-    $(b + 'N').addEventListener('input', function () { sdExtraPaint(name); });
-    sdExtraPaint(name);
+  document.querySelectorAll('input[name="sdbkextra"],input[name="sdbkextrau"]').forEach(function (r) {
+    r.addEventListener('change', function () { sdExtraPaint(); if (r.value === 'custom') $('sdBkExtraN').focus(); });
   });
+  $('sdBkExtraN').addEventListener('input', sdExtraPaint);
+  sdExtraPaint();
   function sdDiskList(box, name, opt) {     // opt: {none, write: it will be erased}. Protected drives are never offered.
     var disks = DV.data ? DV.data.disks.filter(function (k) { return !k.protect; }) : [];
     var cur = (box.querySelector('input:checked') || {}).value;
@@ -2323,28 +2517,25 @@
   function sdCheck() {
     var inst = !!(SD.info && !SD.info.missing.length), run = !!(SD.job && SD.job.state === 'running');
     var img = /\.img(\.(gz|xz|zst))?$/i;
-    $('sdBkGo').disabled = !inst || run || !sdDisk('sdbkdisk') || !/\.img$/i.test($('sdBkName').value.trim()) || sdExtra('sdbkextra') === null;
+    $('sdBkGo').disabled = !inst || run || !sdDisk('sdbkdisk') || !/\.img$/i.test($('sdBkName').value.trim()) || sdExtra() === null;
     $('sdRsGo').disabled = !inst || run || !sdDisk('sdrsdisk') || !img.test($('sdRsImg').value.trim());
-    $('sdShGo').disabled = !inst || run || !/\.img$/i.test($('sdShImg').value.trim()) || sdExtra('sdshextra') === null;
-    $('sdExGo').disabled = !inst || run || !/\.img$/i.test($('sdExImg').value.trim());
     $('sdVfGo').disabled = !inst || run || !img.test($('sdVfImg').value.trim());
   }
-  ['sdBkName', 'sdBkDir', 'sdRsImg', 'sdShImg', 'sdExImg', 'sdVfImg'].forEach(function (id) { $(id).addEventListener('input', sdCheck); });
+  ['sdBkName', 'sdBkDir', 'sdRsImg', 'sdVfImg'].forEach(function (id) { $(id).addEventListener('input', sdCheck); });
   function sdPick(input, title, re, folder) {
-    PICK = { title: title, re: re, folder: folder, cb: function (rel) { $(input).value = show(rel); sdCheck(); } };
+    PICK = { title: title, re: re, folder: folder, cb: function (rel) { $(input).value = show(rel); sdCheck(); if (input === 'sdEdImg') edLoad(); } };
     var v = sdRel($(input).value);
     pickOpen(folder ? v : parent(v) || (S.home || ''));
   }
   $('sdBkRefresh').addEventListener('click', function () { driveLoad().then(function () { driveRender(); }); });
   $('sdBkBrowse').addEventListener('click', function () { sdPick('sdBkDir', 'Choose a folder for the backup', null, true); });
   $('sdRsBrowse').addEventListener('click', function () { sdPick('sdRsImg', 'Choose the image to restore', /\.img(\.(gz|xz|zst))?$/i); });
-  $('sdShBrowse').addEventListener('click', function () { sdPick('sdShImg', 'Choose the image to shrink', /\.img$/i); });
-  $('sdExBrowse').addEventListener('click', function () { sdPick('sdExImg', 'Choose the image', /\.img$/i); });
+  $('sdEdBrowse').addEventListener('click', async function () { if (edBusy() || (edWaits().length && !(await leaveOk('')))) return; sdPick('sdEdImg', 'Choose the image to edit', /\.img$/i); });
   $('sdVfBrowse').addEventListener('click', function () { sdPick('sdVfImg', 'Choose the image to check', /\.img(\.(gz|xz|zst))?$/i); });
   async function sdStart(body) {
     var d = await api('sdimg/start', body);
-    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return; }
-    SD.job = d; sdJobPaint(); sdPoll();
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); if (d.refresh) { await driveLoad(); driveRender(); } return false; }
+    SD.job = d; sdJobPaint(); sdPoll(); return true;
   }
   $('sdBkGo').addEventListener('click', async function () {
     var k = sdDisk('sdbkdisk'); if (!k) return;
@@ -2352,8 +2543,8 @@
     k = diskByName(k.name); if (!k || k.protect) { flash('error', 'That drive can\u2019t be backed up here.'); sdRender(); return; }
     var name = $('sdBkName').value.trim(), dir = sdRel($('sdBkDir').value);
     if (!(await ask({ title: 'Back up ' + k.model + ' (' + k.name + ')?', input: false, ok: 'Back up',
-      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + ', with ' + sdExtraText(sdExtra('sdbkextra')) + ' in it. The card is only read, never written, and its partitions are unmounted first. This can take a while on a slow card reader.' }))) return;
-    sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: sdExtra('sdbkextra'), compress: sdVal('sdbkcomp') || '',
+      text: 'Saves ' + k.name + ' (' + fmt(k.size) + ') as ' + show(join(dir, name)) + ', with ' + sdExtraText(sdExtra()) + ' in it. The card is only read, never written, and its partitions are unmounted first. This can take a while on a slow card reader.' }))) return;
+    sdStart({ op: 'backup', dev: k.name, fp: k.fp, p: dir, name: name, extra: sdExtra(), compress: sdVal('sdbkcomp') || '',
       compare: $('sdBkCompare').checked, autoexpand: $('sdBkAuto').checked, overwrite: $('sdBkOver').checked });
   });
   $('sdRsGo').addEventListener('click', async function () {
@@ -2365,27 +2556,13 @@
       warn: warnText(k, W('EVERYTHING on ' + k.name + ' (' + fmt(k.size) + (k.parts.length ? ': ' + k.parts.map(partName).join(', ') : '') + ') is replaced by the image.')) }))) return;
     sdStart({ op: 'restore', img: img, dev: k.name, fp: k.fp, confirm: k.name, expand: $('sdRsExpand').checked, verify: $('sdRsVerify').checked });
   });
-  $('sdShGo').addEventListener('click', async function () {
-    if (!(await needAdmin('SD Imager'))) return;
-    var img = sdRel($('sdShImg').value);
-    if (!(await ask({ title: 'Shrink ' + img.split('/').pop() + '?', input: false, ok: 'Shrink',
-      text: W('The image is changed in place (its system is made smaller and the file is cut). Keep a copy first if it\u2019s the only one.') + ' It keeps ' + sdExtraText(sdExtra('sdshextra')) + '.' }))) return;
-    sdStart({ op: 'shrink', img: img, extra: sdExtra('sdshextra'), autoexpand: $('sdShAuto').checked });
-  });
-  $('sdExGo').addEventListener('click', async function () {
-    if (!(await needAdmin('SD Imager'))) return;
-    var img = sdRel($('sdExImg').value);
-    if (!(await ask({ title: 'Add auto-expand to ' + img.split('/').pop() + '?', input: false, ok: 'Add it',
-      text: 'The first time a Pi starts from this image, it grows its main partition to fill the card. Nothing else in the image changes.' }))) return;
-    sdStart({ op: 'expand', img: img });
-  });
   $('sdVfGo').addEventListener('click', async function () {
     if (!(await needAdmin('SD Imager'))) return;
     var k = sdDisk('sdvfdisk'), b = { op: 'verify', img: sdRel($('sdVfImg').value) };
     if (k) { b.dev = k.name; b.fp = k.fp; }
     sdStart(b);
   });
-  var SD_OP = { backup: 'Back up', restore: 'Restore', shrink: 'Shrink', expand: 'Add auto-expand to', verify: 'Verify' };
+  var SD_OP = { backup: 'Back up', restore: 'Restore', shrink: 'Shrink', expand: 'Add auto-expand to', edit: 'Edit', verify: 'Verify' };
   function sdJobPaint() {
     var j = SD.job; $('sdJob').hidden = !j; if (!j) return;
     var run = j.state === 'running', what = SD_OP[j.op] + ' ' + (j.op === 'backup' ? j.dev : (j.src || '').split('/').pop());
@@ -2407,7 +2584,7 @@
       }))));
     }
     $('sdCancel').hidden = !run || (j.nostop && (j.op === 'shrink' || j.op === 'expand'));
-    sdCheck();
+    sdCheck(); edJobDone(j);
     actImage(j);
   }
   function sdProgress(j) {                       // "42% · 3.1 GB of 7.4 GB · 88 MB/s · about 1 min left"
@@ -2418,6 +2595,7 @@
     return t.join(' \u00b7 ');
   }
   function sdDoneText(j) {
+    if (j.op === 'edit') { var a = (j.src || '').split('/').pop(), b = (j.dest || '').split('/').pop(); return (a === b ? a + ' is replaced by the edited image' : b + ' is made from ' + a) + (j.size ? ' (' + fmt(j.size) + ')' : '') + '.'; }
     return j.op === 'backup' ? j.dev + ' is saved as ' + show((j.dest || '').replace(/^\//, '')) + (j.size ? ' (' + fmt(j.size) + ')' : '') + '.' : j.op === 'restore' ? (j.src || '').split('/').pop() + ' is on ' + j.dest + '.'
       : j.op === 'shrink' ? (j.src || '').split('/').pop() + ' is shrunk' + (j.size ? ' to ' + fmt(j.size) : '') + '.' : j.op === 'expand' ? (j.src || '').split('/').pop() + ' grows to fill the card the first time a Pi starts from it.' : (j.src || '').split('/').pop() + ' checks out' + (j.dev2 ? ' and matches ' + j.dev2 : '') + '.';
   }
@@ -2448,10 +2626,237 @@
   async function sdCancelJob(id) {
     var j = SD.job && SD.job.id === id ? SD.job : null;
     if (!(await ask({ title: 'Stop SD Imager?', input: false, danger: true, ok: 'Stop',
-      text: j && j.op === 'restore' ? W('The card will be left half-written and won\u2019t start until you restore it again or format it.') : j && j.op === 'shrink' ? 'If it has started moving data, it finishes that first, so the image stays usable.' : j && j.op === 'expand' ? 'The image stays usable.' : j && j.op === 'verify' ? 'Nothing has been changed: it only reads.' : 'An unfinished image is deleted. A card that was only read isn\u2019t changed.' }))) return;
+      text: j && j.op === 'restore' ? W('The card will be left half-written and won\u2019t start until you restore it again or format it.') : j && j.op === 'shrink' ? 'If it has started moving data, it finishes that first, so the image stays usable.' : j && j.op === 'expand' ? 'The image stays usable.' : j && j.op === 'edit' ? 'The original image isn\u2019t touched, and the unfinished new one is deleted.' : j && j.op === 'verify' ? 'Nothing has been changed: it only reads.' : 'An unfinished image is deleted. A card that was only read isn\u2019t changed.' }))) return;
     await api('image/cancel', { id: id });
   }
 
+  // ---------------------------------------------------------------- SD Imager > Edit image: the partitions in an image. The changes wait in the list until
+  // Apply, and then go into a new image made from this one, which is only read; or, for what can be done safely, into the image itself.
+  var ED = { lay: null, path: '', sizes: {}, auto: false, trim: false, undo: [], sel: 0, job: '', n: 0, show: null };
+  var ED_TAIL = 16 * MIB;                          // less than this unused at the end isn't worth a word
+  function edPlan(sizes) {                         // where everything goes: the same sums as img_plan() on the Pi, which has the last word
+    var out = [], prev = null, was = null, end;
+    ED.lay.parts.forEach(function (p) {
+      var start = p.start, size = sizes[p.n] || p.size;
+      if (prev !== null) { var d = prev - was; start += d < 0 ? -Math.floor(-d / MIB) * MIB : Math.ceil(Math.max(0, d - (p.start - was)) / MIB) * MIB; }
+      out.push({ n: p.n, p: p, start: start, size: size, moved: start !== p.start }); prev = start + size; was = p.start + p.size;
+    });
+    end = prev; if (ED.lay.table === 'gpt') end = Math.ceil(end / MIB) * MIB + MIB;
+    return { parts: out, end: end };
+  }
+  function edBusy() { return !!(ED.job && SD.job && SD.job.id === ED.job && SD.job.state === 'running'); }
+  function edSized() { return ED.lay ? ED.lay.parts.filter(function (p) { return ED.sizes[p.n] && ED.sizes[p.n] !== p.size; }) : []; }
+  function edAny() { return !!ED.lay && !edBusy() && (edSized().length > 0 || ED.auto || ED.trim); }
+  function edTail() { return Math.max(0, ED.lay.size - edPlan({}).end); }        // unused at the end of the image as it is
+  function edLast() { return ED.lay.parts[ED.lay.parts.length - 1]; }
+  function edRoot() { return /^ext/.test(edLast().fs || '') && edLast().can === 'both' ? edLast() : null; }        // what shrinking and growing by itself are about
+  function edBoot() { var i = ED.lay.parts.filter(function (p) { return p.fs === 'vfat' && p.can; })[0]; return i && i !== edLast() && !ED.lay.why ? i : null; }
+  function edSelfOk() {                            // small enough a change to make in the image itself: nothing has to move
+    var z = edSized(), last = edLast(), root = edRoot();
+    return !!root && z.every(function (p) { return p === last && ED.sizes[p.n] < p.size; });
+  }
+  function edSave() { return sdVal('sdedsave') || 'new'; }
+  function edEnd() {                               // how big the image comes out
+    if (!edSized().length && !ED.trim && (!ED.auto || edSave() === 'self')) return ED.lay.size;
+    return Math.min(edPlan(ED.sizes).end, edSized().length ? Infinity : ED.lay.size);
+  }
+  function edName(p) { return p.label || p.name || 'Partition ' + p.n; }
+  function edBase() { return ED.path.split('/').pop(); }
+  function edOdd(p) { return p.fs ? 'can\u2019t be read from ' + (p.fs === 'swap' ? 'swap space' : fsName({ fstype: p.fs })) + ' in an image' : 'no file system that can be read'; }
+  function edItems() {                             // what the bar shows, from the start of the image to the end
+    var pl = edPlan(ED.sizes), end = edEnd(), at = 0, a = [];
+    pl.parts.forEach(function (x) {
+      if (x.start - at >= ED_TAIL) a.push({ key: 'f' + at, start: at, size: x.start - at, kind: 'none' });
+      a.push({ key: 'p' + x.n, start: x.start, size: x.size, kind: 'part', name: edName(x.p), text: fsName({ fstype: x.p.fs }), color: FS_COLOR[x.p.fs] || '#6b7385', used: x.p.used, free: x.p.used === null ? null : x.size - x.p.used });
+      at = x.start + x.size;
+    });
+    if (end - at >= ED_TAIL) a.push({ key: 'f' + at, start: at, size: end - at, kind: 'none' });
+    if (ED.lay.size - end >= ED_TAIL) a.push({ key: 'gone', start: end, size: ED.lay.size - end, kind: 'gone' });
+    return a;
+  }
+  function edPart(key) { return ED.lay && ED.lay.parts.filter(function (p) { return 'p' + p.n === key; })[0]; }
+  function edWhy(p) {                              // why its size can't be changed, or ''
+    if (edBusy()) return 'It can be changed again when the job below is done.';
+    if (ED.lay.why && p !== edRoot()) return 'Only the last partition can be changed in this image, because ' + ED.lay.why + '.';
+    if (!p.can) return 'Its size can\u2019t be changed: ' + p.why + '.';
+    return ED.lay.why && p.min >= p.size ? 'It\u2019s as small as its files allow, and in this image it can only be made smaller, because ' + ED.lay.why + '.' : '';
+  }
+  function edRange() {
+    var p = edPart(ED.sel); if (!p || edWhy(p)) return null;
+    var GB = 1024 * MIB, size = ED.sizes[p.n] || p.size, lo = p.can === 'both' ? Math.min(p.min, p.size) : p.size, top = ED.lay.why ? p.size : 2048 * GB - (edPlan(ED.sizes).end - size);
+    var hi = ED.lay.why ? p.size : Math.min(top, Math.max(size, 2 * p.size, (p.fs === 'vfat' ? 2 : 16) * GB));
+    hi = Math.floor(hi / MIB) * MIB; if (hi < p.size) hi = p.size;
+    return { lo: lo, hi: hi, top: Math.max(hi, Math.floor(top / MIB) * MIB), most: !!ED.lay.why, step: (hi - lo > 6 * GB ? 128 : hi - lo > GB ? 32 : 16) * MIB, was: p.size, size: size, name: edName(p) };
+  }
+  function edSnap() { ED.undo.push({ sizes: Object.assign({}, ED.sizes), auto: ED.auto, trim: ED.trim }); }
+  function edTidy() {                              // a step that changed nothing isn't one
+    var u = ED.undo[ED.undo.length - 1]; if (u && JSON.stringify([u.sizes, u.auto, u.trim]) === JSON.stringify([ED.sizes, ED.auto, ED.trim])) ED.undo.pop();
+  }
+  function edSet(p, b) { if (b === p.size) delete ED.sizes[p.n]; else ED.sizes[p.n] = b; }
+  var edC = { items: edItems, sel: function () { return ED.sel; }, range: edRange, none: '',
+    pick: function (key) { if (key === ED.sel) return; ED.sel = key; edPaint(); },
+    start: edSnap, set: function (b) { edSet(edPart(ED.sel), b); edPaint(true); }, done: function () { edTidy(); edPaint(); peClear($('sdEdBar')); } };
+  var edBar = peBar($('sdEdBar'), edC);
+  function edChange(fn) { if (edBusy()) return; edSnap(); fn(); edTidy(); edPaint(); }           // one of the quick choices
+  function edNeed() {                              // room to make the new image: the same sums as img_need() on the Pi
+    var pl = edPlan(ED.sizes), n = ED.lay.parts[0].start + 64 * MIB;
+    if (!ED.lay.room.sparse) return Math.max.apply(null, [pl.end].concat(pl.parts.map(function (x) { return x.start + Math.max(x.size, x.p.size); }))) + 64 * MIB;
+    pl.parts.forEach(function (x) { n += x.p.used !== null && /^ext/.test(x.p.fs || '') && !x.p.dirty ? x.p.used + Math.floor(Math.max(0, x.size - x.p.size) / 50) : x.p.size; });
+    return n;
+  }
+  function edNoRoom() {                            // why it can't be made there, or ''
+    if (edSave() === 'self') return '';
+    var need = edNeed();
+    if (ED.lay.why) return 'A new image can\u2019t be made from this one, because ' + ED.lay.why + '. The last partition can be made smaller in the image itself.';
+    if (ED.lay.room.fat32 && need - 64 * MIB >= 4096 * MIB) return 'This drive is FAT32, which can\u2019t hold a file over 4 GB. Move the image to an ext4, NTFS or exFAT drive first.';
+    return need > ED.lay.room.free ? 'There isn\u2019t enough room for a new image next to this one: it needs about ' + fmt(need) + ' and ' + fmt(ED.lay.room.free) + ' is free.' +
+      (edSelfOk() ? ' You can change the image itself instead.' : ' Free some space, or move the image to a bigger drive.') : '';
+  }
+  function edPaint(live) {
+    var L = ED.lay; $('sdEdMain').hidden = !L; if (!L) { barPaint(); return; }
+    var pl = edPlan(ED.sizes), end = edEnd(), used = 0, free = 0, sum = 0, odd = [];
+    pl.parts.forEach(function (x) {
+      sum += x.size; if (x.p.used === null) odd.push({ name: edName(x.p), size: x.size, why: x.p.fs === 'swap' ? 'swap space' : fsName({ fstype: x.p.fs }) }); else { used += x.p.used; free += x.size - x.p.used; }
+    });
+    var s = $('sdEdSum'); s.textContent = '';
+    s.appendChild(el('span', {}, [el('b', { text: fmt(end) }), edAny() ? ' image size after the changes' : ' image size'])); if (Math.abs(end - L.size) >= MIB) s.appendChild(el('span', { cls: 'was', text: 'was ' + fmt(L.size) }));
+    s.appendChild(el('span', { cls: 'was', text: ptName(L.table) + ', ' + L.parts.length + (L.parts.length === 1 ? ' partition' : ' partitions') }));
+    peTotals($('sdEdTot'), { used: used, free: free, none: Math.max(0, end - sum), odd: odd, where: 'image' });
+    edBar.paint(); edList(pl, end);
+    if (live && ED.show) ED.show(); else edSelPaint();
+    edSavePaint(); edQuick();
+    barPaint();
+  }
+  function edList(pl, end) {
+    var tb = el('tbody'), t = $('sdEdList');
+    edItems().forEach(function (it) {
+      var x = pl.parts.filter(function (y) { return 'p' + y.n === it.key; })[0], tr;
+      if (x) {
+        var n = el('td', { cls: 'pnm' }, [seg(el('span', { cls: 'swatch' }), it.color), el('strong', { text: it.name })]), was = x.size !== x.p.size;
+        if (was || x.moved) n.appendChild(el('span', { cls: 'pm-tag pend', text: was ? 'Changed' : 'Moves along' }));
+        if (x.p.label || x.p.name) n.appendChild(el('div', { cls: 'muted', text: 'Partition ' + x.n }));
+        tr = el('tr', {}, [n, el('td', { cls: 'pfs' }, [el('div', { text: it.text }), el('div', { cls: 'muted', text: fmt(x.size) + (was ? ' (was ' + fmt(x.p.size) + ')' : '') })]), peUse(it, edOdd(x.p))]);
+      } else tr = peNoneRow(it, it.kind === 'gone' ? 'cut off the end' : 'in no partition');
+      if (it.kind === 'part') peRow(tr, it.name + ', partition ' + x.n, it.key === ED.sel, function () { if (ED.sel !== it.key) { ED.sel = it.key; edPaint(); } });
+      tb.appendChild(tr);
+    });
+    t.textContent = ''; t.appendChild(tb);
+  }
+  function edSelPaint() {
+    var box = $('sdEdSel'), p = edPart(ED.sel); box.textContent = ''; ED.show = null; if (!p) { box.appendChild(el('div', { cls: 'muted', text: 'Pick a partition in the bar or the list above to change its size.' })); return; }
+    box.appendChild(el('h4', { text: edName(p) + (p.label || p.name ? ' (partition ' + p.n + ')' : '') }));
+    var why = edWhy(p);
+    if (why) { box.appendChild(el('p', { cls: 'pe-note', text: why })); return; }
+    ED.show = peSize(box, edC, { room: function () { var z = ED.sizes[p.n] || p.size; return p.used === null ? 'Used space not known' : fmt(p.used) + ' used, ' + fmt(z - p.used) + ' free'; }, note: function () {
+      var z = ED.sizes[p.n] || p.size, i = ED.lay.parts.indexOf(p), t = [];
+      if (p.can === 'grow') t.push('FAT32 can only be made bigger here.');
+      if (z !== p.size && i < ED.lay.parts.length - 1) t.push('What comes after it moves along, with the same size and files.');
+      if (p.can === 'both' && z <= p.min) t.push('That\u2019s the smallest size its files fit in.' + (p === edRoot() && !ED.auto && !ED.lay.grows ? ' A Pi can\u2019t start properly on a completely full system, so grow it when you use it: Restore does that here, or tick Grow to fill the card below.' : ''));
+      if (p.dirty && z !== p.size) t.push('It wasn\u2019t shut down cleanly, so its file system is repaired first' + (edSave() === 'self' ? '.' : ', in the new image. Its files can\u2019t be compared with the original then.'));
+      return t.join(' ');
+    } });
+  }
+  function edQuick() {
+    var root = edRoot(), boot = edBoot(), tail = edTail(), off = edBusy(), q;
+    $('sdEdQs').hidden = !root; $('sdEdQb').hidden = !boot; $('sdEdQt').hidden = tail < ED_TAIL || !root && !!ED.lay.why;
+    if (root) {
+      $('sdEdQsN').textContent = 'Size of ' + edName(root) + ': what its files need, plus';
+      q = $('sdEdShrink'); q.textContent = '';
+      [['Nothing', 0], ['512 MB', 512], ['1 GB', 1024], ['2 GB', 2048], ['4 GB', 4096]].forEach(function (x) {
+        var want = Math.min(root.min, root.size) + x[1] * MIB, is = (ED.sizes[root.n] || root.size) === want, b = el('button', { type: 'button', cls: is ? 'on' : '', text: x[0] });
+        b.setAttribute('aria-pressed', String(is)); b.disabled = off || !!ED.lay.why && want > root.size;
+        b.addEventListener('click', function () { edChange(function () { ED.sel = 'p' + root.n; edSet(root, want); }); }); q.appendChild(b);
+      });
+    }
+    if (boot) {
+      q = $('sdEdBoot'); q.textContent = ''; $('sdEdQbN').textContent = 'Size of ' + edName(boot);
+      [256, 512, 1024].forEach(function (x) {
+        var is = Math.abs((ED.sizes[boot.n] || boot.size) - x * MIB) < MIB, b = el('button', { type: 'button', cls: is ? 'on' : '', text: x < 1024 ? x + ' MB' : '1 GB' });
+        b.setAttribute('aria-pressed', String(is)); b.disabled = off || !is && x * MIB < boot.size; if (b.disabled && !off) b.title = 'It\u2019s bigger than that already, and FAT32 can only be made bigger here';
+        b.addEventListener('click', function () { edChange(function () { ED.sel = 'p' + boot.n; edSet(boot, Math.abs(boot.size - x * MIB) < MIB ? boot.size : x * MIB); }); }); q.appendChild(b);
+      });
+    }
+    $('sdEdAuto').checked = ED.auto || !!ED.lay.grows; $('sdEdAuto').disabled = off || !root || !!ED.lay.grows;
+    $('sdEdAutoN').textContent = !root ? 'Not for this image: its last partition has to be ext4.' : ED.lay.grows ? 'This image already does that.' : ''; $('sdEdAutoN').hidden = !$('sdEdAutoN').textContent;
+    $('sdEdQtN').textContent = 'Unallocated space at the end: ' + fmt(tail);
+    var z = edSized().length > 0 || (ED.auto && edSave() !== 'self');
+    $('sdEdTrim').checked = ED.trim || z; $('sdEdTrim').disabled = off || z;
+  }
+  function edSavePaint() {
+    var ok = edSelfOk() && !(ED.auto && !edRoot()), n = edBase(), off = edBusy();
+    var self = document.querySelector('input[name="sdedsave"][value="self"]');
+    self.disabled = off || !ok; if (!ok && self.checked) { document.querySelector('input[name="sdedsave"][value="new"]').checked = true; }
+    document.querySelectorAll('input[name="sdedsave"]').forEach(function (r) { if (r !== self) r.disabled = off || !!ED.lay.why; });
+    if (ED.lay.why && ok && !self.checked) self.checked = true;
+    self.parentNode.classList.toggle('off', self.disabled);
+    $('sdEdNewT').textContent = n + ' stays exactly as it is.'; $('sdEdRepT').textContent = 'Replace ' + n; $('sdEdSelfT').textContent = 'Change ' + n + ' itself';
+    var m = edSave(), bad = edNoRoom(); $('sdEdNameBox').hidden = m !== 'new'; $('sdEdName').disabled = off;
+    var r = $('sdEdRoom'); r.classList.toggle('bad', !!bad);
+    r.textContent = bad || (m === 'self' ? 'It needs no extra room. There\u2019s no second copy while it works, so keep one if it\u2019s the only one.' :
+      'It needs about ' + fmt(edNeed()) + ' free while it works, and this drive has ' + fmt(ED.lay.room.free) + ' free.' + (m === 'rep' ? ' The new image is made next to the old one first.' : ''));
+  }
+  function edWaits() {                             // what waits in the list
+    if (!edAny()) return [];
+    var a = edSized().map(function (p) { return ['Size of ' + edName(p) + ' (partition ' + p.n + ')', fmt(p.size) + ' \u2192 ' + fmt(ED.sizes[p.n])]; }), tail = edTail();
+    if (tail >= ED_TAIL && edEnd() < ED.lay.size && (ED.trim || edSized().length || ED.auto && edSave() !== 'self')) a.push(['Unallocated space at the end', fmt(tail) + ' \u2192 cut off']);
+    if (ED.auto) a.push(['Grow to fill the card on first boot', 'off \u2192 on']);
+    return a;
+  }
+  function edDrop() { ED.sizes = {}; ED.auto = ED.trim = false; ED.undo = []; if (ED.lay) edPaint(); }
+  async function edApply() {
+    if (!edAny()) return true;
+    var n = edBase(), m = edSave(), name = $('sdEdName').value.trim(), bad = edNoRoom(), b;
+    if (SD.job && SD.job.state === 'running') { flash('error', 'SD Imager is busy. Wait until its job is done, or stop it.'); return false; }
+    if (!bad && m === 'new' && (!/\.img$/i.test(name) || /[\/\\]/.test(name) || /^\.img$/i.test(name))) bad = 'Give the new image a name that ends in .img.';
+    if (!bad && m === 'new' && name === n) bad = 'That\u2019s the image\u2019s own name. Choose another one, or Replace.';
+    if (bad) { flash('error', bad); $('sdEdSaveCard').scrollIntoView({ block: 'center' }); return false; }
+    if (!(await needAdmin('SD Imager'))) return false;
+    var ol = el('ol', { cls: 'pm-qlist' }), end = edEnd(); edWaits().forEach(function (x) { ol.appendChild(changeLi(x)); });
+    if (!(await dop({ title: m === 'new' ? 'Make ' + name + '?' : m === 'rep' ? 'Replace ' + n + '?' : 'Change ' + n + ' itself?', ok: 'Apply changes', danger: m !== 'new', fields: [ol, el('p', { cls: 'dop-note', text: Math.abs(end - ED.lay.size) < MIB ? 'The image stays ' + fmt(end) + '.' : 'Image size: ' + fmt(ED.lay.size) + ' \u2192 ' + fmt(end) + '.' })],
+      warn: m === 'new' ? n + ' is only read. The new image is checked before it gets its name.' : m === 'rep' ? 'The new image is made and checked next to ' + n + ' first, and takes its place at the very end. ' + W('After that the old one is gone.')
+        : W('The image is changed in place, so there\u2019s no going back.') + ' Keep a copy first if it\u2019s the only one.' }))) return false;
+    if (!edAny()) return false;
+    var z = {}; edSized().forEach(function (p) { z[p.n] = ED.sizes[p.n]; });
+    if (m === 'self') {
+      var last = edLast(); b = z[last.n] || ED.trim ? { op: 'shrink', img: ED.path, fp: ED.lay.fp, extra: 0, size: z[last.n] || last.size, autoexpand: ED.auto } : { op: 'expand', img: ED.path, fp: ED.lay.fp };
+    } else {
+      if (ED.trim && !Object.keys(z).length && !ED.auto) z[edLast().n] = edLast().size;
+      b = { op: 'edit', img: ED.path, fp: ED.lay.fp, sizes: z, autoexpand: ED.auto, replace: m === 'rep', name: name };
+    }
+    if (!(await sdStart(b))) return false;
+    ED.job = SD.job.id; edPaint(); $('sdJob').scrollIntoView({ block: 'center' });
+    return true;
+  }
+  function edJobDone(j) {                          // the changes are in: show how the image is now. Not: they're still in the list
+    if (j.id !== ED.job || j.state === 'running') return;
+    ED.job = '';
+    if (j.state === 'done') { ED.sizes = {}; ED.auto = ED.trim = false; ED.undo = []; edLoad(false); } else edLoad(true);
+  }
+  async function edLoad(keep) {                    // keep: the same image again; its changes stay if it's still what it was
+    var path = keep === undefined ? sdRel($('sdEdImg').value) : ED.path, msg = $('sdEdMsg'), my = ++ED.n, was = ED.lay;
+    if (!/\.img$/i.test(path)) {
+      ED.lay = null; msg.textContent = path ? (/\.img\.(gz|xz|zst)$/i.test(path) ? 'It\u2019s compressed. Unpack it in Files first, then choose the .img.' : 'Choose a file that ends in .img.') : ''; msg.className = 'pe-note' + (path ? ' bad' : ''); msg.hidden = !path; edPaint(); return;
+    }
+    msg.hidden = false; msg.className = 'pe-note'; msg.textContent = 'Reading the partitions\u2026';
+    if (path !== ED.path) { ED.lay = null; ED.sizes = {}; ED.auto = ED.trim = false; ED.undo = []; edPaint(); }
+    var d = await get('sdimg/layout' + q(path), { timeout: 120000 });
+    if (my !== ED.n) return;
+    if (d.status !== 200) { ED.lay = null; ED.path = ''; ED.sizes = {}; ED.auto = ED.trim = false; ED.undo = []; msg.className = 'pe-note bad'; msg.textContent = d.status === 401 ? 'Sign in again to see it.' : d.error || 'It couldn\u2019t be read.'; edPaint(); return; }
+    msg.hidden = true;
+    var same = keep && was && was.fp === d.fp, fresh = path !== ED.path;
+    ED.lay = d; ED.path = path;
+    if (!same) { if (keep && (Object.keys(ED.sizes).length || ED.auto || ED.trim)) flash('error', 'The image changed, so the changes that were waiting were dropped.'); ED.sizes = {}; ED.auto = ED.trim = false; ED.undo = []; }
+    if (fresh) { $('sdEdName').value = edBase().replace(/(-edited(-\d+)?)?\.img$/i, '') + '-edited.img'; document.querySelector('input[name="sdedsave"][value="new"]').checked = true; }
+    if (fresh || !edPart(ED.sel)) ED.sel = 'p' + (edRoot() || edLast()).n;
+    edPaint();
+  }
+  $('sdEdImg').addEventListener('change', function () { edLoad(); });
+  $('sdEdImg').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); this.blur(); } });
+  $('sdEdAuto').addEventListener('change', function () { var on = this.checked; edChange(function () { ED.auto = on; }); });
+  $('sdEdTrim').addEventListener('change', function () { var on = this.checked; edChange(function () { ED.trim = on; }); });
+  document.querySelectorAll('input[name="sdedsave"]').forEach(function (r) { r.addEventListener('change', function () { edPaint(); }); });
+  UNSAVED.push({ name: 'image', count: function () { return edWaits().length; }, items: edWaits, where: function () { return ' to ' + edBase(); }, save: edApply, discard: edDrop,
+    extra: { text: 'Undo last', fn: function () { var u = ED.undo.pop(); if (!u) { edDrop(); return; } ED.sizes = u.sizes; ED.auto = u.auto; ED.trim = u.trim; edPaint(); } }, keeps: function (h) { return h === '#sdimg/edit'; } });
 
   // ---------------------------------------------------------------- ISOImager (isoimager, since 2.26.0): its four tabs under Drives
   // The same recipe as SD Imager: ISOImager comes from its own GitHub repo, every job runs in the root service and needs
@@ -3816,10 +4221,10 @@
   // ---------------------------------------------------------------- versions and updates
   // The short view (verKv) is the normal one. "Check for updates" opens the full list (verList), which goes back to
   // the short view 15 s later, unless an update is running or a dialog is open. Both views show what the last check
-  // found: the Pi checks at the times chosen under Settings, Updates, and when Check for updates is pressed.
-  // check: the check this page started, while it runs ({phase}); seen: the end of the last check the page has shown
-  var VER = { data: null, polling: false, v: null, view: 'kv', sig: '', back: null, asked: false, check: null, seen: null };
-  $('verCheck').addEventListener('click', verCheck);
+  // found: the Pi checks at the times chosen under Settings, Updates, and when Check for updates (or Check now there) is
+  // pressed. asking: this page is checking; check: how far the Pi is with it ({phase}); seen: the end of the last check the page has shown
+  var VER = { data: null, polling: false, v: null, view: 'kv', sig: '', back: null, asked: false, check: null, seen: null, asking: false, err: null };
+  $('verCheck').addEventListener('click', function () { verCheck(); });
   $('verInfo').addEventListener('click', async function () {
     // what each item is for, from the last check: nothing is looked up again
     if (VER.view === 'info') { verShort(); return; }
@@ -3836,6 +4241,7 @@
     var d = await api('versions/check' + (how ? '?' + how + '=1' : ''), undefined, { timeout: 60000 }).catch(function () { return { status: 0, error: 'The Pi didn\u2019t answer.' }; });
     d.stale = n !== verSeq;                       // a newer check was asked for while this one ran: its answer wins
     if (d.status === 200 && !d.stale) VER.data = d;
+    if (!d.stale) { VER.err = d.status === 200 ? null : d.error || 'The Pi didn\u2019t answer.'; updFetched(d); }
     if (d.status === 200 && !(d.sizes && d.sizes.pending)) verSizeTries = 0;   // sizes known: a later change may ask again
     return d;
   }
@@ -3843,26 +4249,31 @@
     var d = await verFetch(auto ? 'auto' : ''); if (d.stale) return;
     if (VER.view === 'kv' || !VER.data) { VER.sig = ''; verKvPaint(); } else verPaint();
   }
-  async function verCheck() {      // the Pi asks GitHub first, which is quick: the list opens then, and apt's part follows
-    if (VER.check) return;
-    var b = $('verCheck'); b.disabled = true; b.textContent = 'Checking\u2026';
-    var c = await api('versions/checknow', {}, { timeout: 20000 });
-    if (c.status === 401) { b.disabled = false; verBtns(); return; }
+  // One check for both places: Check for updates on the Versions card, and Check now under Settings, Updates (set: the card
+  // stays as it is, and the updates show there).
+  async function verCheck(set) {
+    if (VER.asking) return;
+    var b = $('verCheck'); VER.asking = true; b.disabled = true; b.textContent = 'Checking\u2026'; updPaint();
+    try { await verCheckRun(set); } finally { VER.asking = false; VER.check = null; b.disabled = false; verBtns(); updPaint(); }
+    if (VER.view === 'list') verBackLater();
+  }
+  async function verCheckRun(set) {      // the Pi asks GitHub first, which is quick: the list opens then, and apt's part follows
+    function paint() { if (VER.view === 'kv') { VER.sig = ''; verKvPaint(); } else verPaint(); }
+    var c = await api('versions/checknow', {}, { timeout: 20000 }).catch(function () { return { status: 0 }; });
+    if (c.status === 401) return;
     VER.check = c.status === 200 && c.run ? c : null;
     if (VER.check) await verCheckWait(true);
     var d = await verFetch(c.status === 200 ? '' : 'fresh');
-    if (d.status !== 200) { VER.check = null; b.disabled = false; verBtns(); if (d.status !== 401) errorFlash(d); return; }
-    if (VER.view !== 'list') { VER.view = 'list'; }
-    verPaint(); verKvPaint();   // (the short view, hidden for now, gets the new answer too)
+    if (d.status !== 200) { if (d.status !== 401) errorFlash(d); return; }
+    if (!set) VER.view = 'list';
+    paint();
     if (VER.check) {
       await verCheckWait(false);
       VER.check = null;
       await verFetch();
       if (VER.data) VER.seen = VER.data.check.done;
-      VER.sig = '';
-      if (VER.view === 'kv') verKvPaint(); else verPaint();
+      paint();
     }
-    b.disabled = false; verBtns(); if (VER.view === 'list') verBackLater();
   }
   async function verCheckWait(github) {     // until the check has ended, or (github) until GitHub's part has
     for (var miss = 0; VER.check && miss < 20;) {
@@ -3873,6 +4284,7 @@
       if (!c || c.status !== 200) { miss++; continue; }
       miss = 0; VER.check = c.run ? c : null;
       var n = $('verRun'); if (n && c.run) n.textContent = c.phase;
+      updPaint();
     }
     VER.check = null;
   }
@@ -3960,7 +4372,7 @@
   function verSchedPaint() {
     var c = VER.data && VER.data.check, box = $('verSched'); box.hidden = !c; box.textContent = ''; if (!c) return;
     var man = c.sched.mode === 'manual', me = VER.data.self || {};
-    box.appendChild(el('span', { text: (man ? 'Checks for updates only when you press Check for updates.' : 'Checks for updates ' + c.words + '.') + ' ' +
+    box.appendChild(el('span', { text: (man ? 'Checks for updates only when you press Check for updates, or Check now in Settings.' : 'Checks for updates ' + c.words + '.') + ' ' +
       (c.done ? 'Last checked ' + ago(c.done) + '.' : 'Not checked yet.') +
       (man ? '' : c.next ? ' Next check: ' + c.next + '.' : ' These checks aren\u2019t running now, because the root helper (pi-manager-admin) isn\u2019t.') +
       ' It only checks: nothing is installed until you press Update. ' }));
@@ -4409,6 +4821,7 @@
     $('setErr').textContent = '';
     if (d.status !== 200) { $('setErr').appendChild(el('div', { cls: 'flash error', text: d.error || 'Couldn\u2019t read the settings.' })); return; }
     ST.data = d; setAccount(); setUsers(); setUpdates(); setSession(); barPaint();
+    if (ST.sub === 'updates' && !VER.asking) verQuiet(true);    // what the last check found (nobody is asked)
   }
   function whoName(n) { return n || 'Main account'; }
   function setAccount() {
@@ -4664,19 +5077,79 @@
     if (body.days) S.days = body.days;
     ST.form = {};
     flash('ok', 'Settings changed.' + (body.days ? ' The sign-out times count for everyone from now on.' : '') + (keep ? ' The Pi keeps the private half of keys you make from now on for ' + minSec(keep.t) + '.' : '') +
-      (up ? up.mode === 'manual' ? ' The Pi checks for updates only when you press Check for updates.' : ' The Pi checks for updates ' + updWords(up).replace(/^E/, 'e') + '. You still install them yourself.' : ''));
+      (up ? up.mode === 'manual' ? ' The Pi checks for updates only when you press Check now, or Check for updates on the dashboard.' : ' The Pi checks for updates ' + updWords(up).replace(/^E/, 'e') + '. You still install them yourself.' : ''));
     if (up) verQuiet();
     await setLoad(); return true;
   }
   UNSAVED.push({ name: 'settings', count: function () { return setChanged().length; }, items: setItems, save: setApply,
     discard: function () { ST.form = {}; if (ST.data) { setSession(); setUpdates(); } }, keeps: function (h) { return h.indexOf('#settings') === 0; } });
-  // Updates: when the Pi looks for them. It never installs one by itself.
+  // Updates: what the last check found, and when the Pi looks for them. It never installs one by itself. The list is the
+  // Versions card's own data (VER.data), so the two always say the same.
+  function updRows() {
+    var d = VER.data, u = verUpdates(), r = [];
+    if (u.self) r.push(['Pi-Manager', d.fileManager, u.self]);
+    if (u.ventoy) r.push(['Ventoy', d.ventoy.installed, u.ventoy]);
+    if (u.isoimager) r.push(['ISOImager', d.isoimager.installed, u.isoimager]);
+    (d && d.packages || []).forEach(function (p) {
+      if (u.pkgs.indexOf(p.pkg) < 0) return;
+      var a = verShortVer(p.installed), b = verShortVer(p.candidate);
+      r.push(a === b ? [p.label, p.installed, p.candidate] : [p.label, a, b]);     // only the packaging changed: apt's full versions
+    });
+    return r;
+  }
+  function updPaint() {
+    var box = ST.updBox, d = VER.data, up = ST.data && ST.data.updates; if (!box || !up) return;
+    ST.updBtn.disabled = VER.asking; ST.updBtn.textContent = VER.asking ? 'Checking\u2026' : 'Check now';
+    ST.updSt.textContent = VER.asking ? (VER.check && VER.check.phase) || 'Checking\u2026' : up.done ? 'Last checked ' + ago(up.done) + '.' : 'Not checked yet.';
+    ST.updNext.textContent = ''; ST.updNext.appendChild(updKv(up));
+    box.textContent = '';
+    if (!d) { box.appendChild(el('p', { cls: 'muted', text: VER.err || 'Loading\u2026' })); return; }
+    var rows = updRows(), me = d.self || {}, vt = d.ventoy || {}, isi = d.isoimager || {}, bad = [me.error, d.check.aptErr];
+    if (!me.error) bad.push(vt.installed && vt.error, isi.installed && isi.latestErr);     // (no internet: once is enough)
+    bad = bad.filter(function (x, i) { return x && bad.indexOf(x) === i; });
+    if (rows.length) {
+      box.appendChild(el('div', { cls: 'set-list' }, rows.map(function (r) {
+        return el('div', { cls: 'set-row upd-row' }, [el('b', { text: r[0] }), el('span', { cls: 'upd-v' }, [r[1] + ' \u2192 ', el('b', { text: r[2] })])]);
+      })));
+    } else if (up.done) box.appendChild(el('p', { text: bad.length ? 'No updates found, but not everything could be checked.' : 'No updates found.' }));
+    else if (!VER.asking) box.appendChild(el('p', { cls: 'muted', text: 'The updates it finds show here.' }));
+    bad.forEach(function (x) { box.appendChild(el('span', { cls: 'ver-warn', text: x })); });
+    if (!d.packages) box.appendChild(el('p', { cls: 'muted', text: 'apt isn\u2019t available here, so packages can\u2019t be checked.' }));
+    if (verBusy()) box.appendChild(el('p', { cls: 'muted', text: 'Something is being installed right now.' }));
+    else if (rows.length) {
+      var a = el('a', { href: '#dash', text: 'Versions card' }); a.addEventListener('click', updGo);
+      box.appendChild(el('p', {}, ['To install ' + (rows.length === 1 ? 'it' : 'them') + ', press Update on the ', a, ' of the dashboard.']));
+    }
+  }
+  function updKv(up) {
+    return kvList([['Now', ST.data.me.admin ? null : updWords(up.sched)],
+      ['Next check', up.sched.mode === 'manual' ? 'When you press Check now' : up.next || 'Not known: the root helper (pi-manager-admin) isn\u2019t running'], ['Time on the Pi', up.clock]]);
+  }
+  function updFetched(d) {               // the Pi answered (for whichever page asked): the last and next check here too
+    if (!ST.data || !ST.updBox) return;
+    if (d.status === 200) {
+      var was = updWords(ST.data.updates.sched); ST.data.updates = d.check;
+      if (was !== updWords(d.check.sched) && ST.form.updates === undefined) { setUpdates(); return; }      // changed on another device
+    }
+    updPaint();
+  }
+  function updGo() {                     // to the Versions card, once the dashboard is there
+    var n = 0, t = setInterval(function () {
+      if (++n > 40) clearInterval(t);
+      if (S.view === 'dash' && !$('dash').hidden && VER.v) { clearInterval(t); setTimeout(function () { $('verCard').scrollIntoView({ block: 'start' }); }, 50); }
+    }, 100);
+  }
+  // left open, the page still shows a check that ran meanwhile (it asks the Pi only, and doesn't keep you signed in)
+  setInterval(function () { if (S.csrf && S.view === 'settings' && ST.sub === 'updates' && !document.hidden && !VER.asking) verQuiet(true); }, 60000);
   function setUpdates() {
     var d = ST.data, up = d.updates, box = $('setUpdates'); box.textContent = '';
-    var note = el('p', {}, [el('b', { text: 'This only checks. It never installs anything.' }), ' When there is an update, the Versions card on the ', el('a', { href: '#dash', text: 'dashboard' }), ' shows it, and you press Update there.']);
-    var last = kvList([['Now', d.me.admin ? null : updWords(up.sched)], ['Last checked', up.done ? ago(up.done) : 'Not yet'],
-      ['Next check', up.sched.mode === 'manual' ? 'When you press Check for updates' : up.next || 'Not known: the root helper (pi-manager-admin) isn\u2019t running'], ['Time on the Pi', up.clock]]);
-    var tip = 'The Pi asks GitHub for the newest version of Pi-Manager, ISOImager and Ventoy, and has apt read the lists of its package servers again. Opening the page doesn\u2019t check: it shows what the last check found.\nThe time is the Pi\u2019s own. If the Pi was off then, it checks a few minutes after it starts. If it couldn\u2019t reach the internet, it tries up to 3 more times, half an hour apart.\nCheck for updates on the Versions card works at any time. Installing or updating a package reads the lists again too, so you get the newest one.';
+    ST.updBtn = setBtn('Check now', function () { verCheck(true); });
+    ST.updSt = el('p', { cls: 'muted upd-st' }); ST.updSt.setAttribute('role', 'status'); ST.updBox = el('div', { cls: 'upd-box' }); ST.updNext = el('div');
+    box.appendChild(setCard('Updates', [ST.updSt, ST.updBox], 'The newer versions the last check found, of Pi-Manager and of what it uses and is installed: the same as on the Versions card of the dashboard.\nCheck now looks for them right away. It does the same as Check for updates on that card, needs no admin password and installs nothing.', ST.updBtn));
+    updPaint();
+    var note = el('p', {}, [el('b', { text: 'This only checks. It never installs anything.' }), ' You do that yourself, with Update on the Versions card of the dashboard.']);
+    var last = ST.updNext;
+    var tip = 'The Pi asks GitHub for the newest version of Pi-Manager, ISOImager and Ventoy, and has apt read the lists of its package servers again. Opening the page doesn\u2019t check: it shows what the last check found.\nThe time is the Pi\u2019s own. If the Pi was off then, it checks a few minutes after it starts. If it couldn\u2019t reach the internet, it tries up to 3 more times, half an hour apart.\nYou can also check at any time with the button, whatever you choose here. Installing or updating a package reads the lists again too, so you get the newest one.';
     if (!d.me.admin) { box.appendChild(setCard('Checking for updates', [note, last], tip)); return; }
     var f = Object.assign({}, up.sched, ST.form.updates), err = el('div', { cls: 'set-err', role: 'alert' }); ST.updErr = err;
     var put = function (o, again) { ST.form.updates = Object.assign(f, o); if (f.mode === 'manual' || !f.noTime) delete f.noTime; err.textContent = ''; barPaint(); if (again) setUpdates(); };
@@ -4684,7 +5157,7 @@
       var w = setPick(opts, f[k], label); w.sel.disabled = !d.helper;
       w.sel.addEventListener('change', function () { var o = {}; o[k] = k === 'mode' ? w.sel.value : +w.sel.value; put(o, again); }); return w;
     };
-    var kids = [setField('How often', pick([['daily', 'Every day'], ['weekly', 'Every week'], ['monthly', 'Every month'], ['manual', 'Only when I press Check for updates']], 'mode', 'How often', true))];
+    var kids = [setField('How often', pick([['daily', 'Every day'], ['weekly', 'Every week'], ['monthly', 'Every month'], ['manual', 'Only when I check myself']], 'mode', 'How often', true))];
     if (f.mode === 'weekly') kids.push(setField('Day of the week', pick(UPD_DAYS.map(function (x, i) { return [i, x]; }), 'wday', 'Day of the week')));
     if (f.mode === 'monthly') kids.push(setField('Day of the month', pick(Array.apply(null, Array(31)).map(function (x, i) { return [i + 1, String(i + 1)]; }), 'mday', 'Day of the month', true), f.mday > 28 ? 'In a month without that day, it checks on the last day.' : null));
     if (f.mode !== 'manual') {
